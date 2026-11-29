@@ -1229,6 +1229,7 @@ func (stream *streamedExecution) holdInput(series execution.SeriesIdentityDigest
 		stream.inputHolds[series] = hold
 	}
 	hold.bytes += bytes
+	stream.heldInput += bytes
 	stream.fill.largestSeries = max(stream.fill.largestSeries, hold.bytes)
 	return hold
 }
@@ -1318,6 +1319,7 @@ func (stream *streamedExecution) dropSeriesInputs(plan execution.PlanIdentity, s
 			}
 			delete(stream.inputHolds, series)
 			released += hold.bytes
+			stream.heldInput -= min(stream.heldInput, hold.bytes)
 		}
 	}
 	if overlays := stream.hostOverlays[plan]; overlays != nil {
@@ -1431,6 +1433,7 @@ func (apply *slotApply) windowedTail(ctx context.Context, stream *streamedExecut
 	for plan, resumed := range stream.fill.resumed {
 		if due, ok := duePlan(apply.header.DuePlans, plan); ok && resumed > 0 {
 			apply.shadow.retried(due)
+			apply.noteEarlyResumed(due.Identity)
 		}
 	}
 	census := stream.seriesCensus

@@ -28,6 +28,16 @@ const ProviderRealtime ProviderKind = "realtime"
 // other refused REALTIME_INTERVAL_UNSUPPORTED).
 const RealtimePeriodSeconds = 60
 
+// RealtimeCompletionDeadlineOffsetSeconds is how long after its evaluation
+// time a realtime Plan's Slot is due (ScheduleSpec.CompletionDeadlineOffsetSeconds),
+// two of its periods: its period [s, s+60) closes by the
+// clock at s+150 at the latest (realtimeperiod.PeriodClosing, L 30 s and
+// Lmax 60 s), which for a Slot T reading [T-60, T) is T+90, past the T+60
+// a period's offset would leave it. Due by T+120 it still reads that period
+// as a live round, the downstream reserve and the evaluation within the
+// 30 s left, rather than past its deadline as a replay or not at all.
+const RealtimeCompletionDeadlineOffsetSeconds = 2 * RealtimePeriodSeconds
+
 // RealtimeInputFacts is a realtime Query Group's input
 // (QueryPlanFacts.Realtime): the topic of one result table.
 type RealtimeInputFacts struct {
@@ -84,3 +94,41 @@ func (facts QueryPlanFacts) realtimeFacts() error {
 	}
 	return facts.Realtime.Validate()
 }
+
+// The proof a realtime Plan's point-threshold levels carry (016 section 11,
+// first item): a level that judges each point against its thresholds alone
+// proves a point abnormal from the points that arrived, whatever did not
+// arrive, so a period its source read PARTIAL still opens its alert. The
+// period source's PARTIAL evidence is the kind already defined for that
+// claim - only points that did not arrive are missing, and the records that
+// did will not change (PartialEvidenceOmissionStable) - at
+// RealtimePartialEvidenceVersion; the period source and the compile both read
+// these, so the proof and the evidence agree by construction.
+const (
+	RealtimePointThresholdRuleID      = "realtime_point_threshold"
+	RealtimePointThresholdRuleVersion = 1
+	RealtimePartialEvidenceVersion    = 1
+	realtimePartialProofDomain        = "alarmd-realtime-partial-proof-v1"
+)
+
+// realtimePartialProof is the proof, its digest over the rule and the
+// evidence it is checked against.
+var realtimePartialProof = func() PartialProofRef {
+	proof := PartialProofRef{EvidenceKind: PartialEvidenceOmissionStable, EvidenceVersion: RealtimePartialEvidenceVersion,
+		RuleID: RealtimePointThresholdRuleID, RuleVersion: RealtimePointThresholdRuleVersion}
+	digest, err := contract.DeriveCanonicalDigestV2(realtimePartialProofDomain, struct {
+		RuleID          string `json:"rule_id"`
+		RuleVersion     uint32 `json:"rule_version"`
+		EvidenceKind    string `json:"evidence_kind"`
+		EvidenceVersion uint32 `json:"evidence_version"`
+	}{proof.RuleID, proof.RuleVersion, proof.EvidenceKind, proof.EvidenceVersion})
+	if err != nil {
+		panic("alarmd execution: realtime partial proof: " + err.Error())
+	}
+	proof.ProofDigest = digest
+	return proof
+}()
+
+// RealtimePointThresholdProof is the proof a realtime Plan's point-threshold
+// level carries with PartialProvableAbnormalOnly.
+func RealtimePointThresholdProof() PartialProofRef { return realtimePartialProof }

@@ -36,14 +36,24 @@ func windowedSeries(letters ...string) []string {
 // series are three windows of two: a b | c d | e f.
 func windowedSlot(t *testing.T, extra []string) (*recordingPorts, *persistedRetryState, *worker.SlotExecutionCoordinator, *memoryEvidenceStore) {
 	t.Helper()
+	return windowedSlotWith(t, extra, nil)
+}
+
+// windowedSlotWith is windowedSlot with its coordinator's ports edited.
+func windowedSlotWith(t *testing.T, extra []string, edit func(*worker.Ports)) (*recordingPorts, *persistedRetryState, *worker.SlotExecutionCoordinator, *memoryEvidenceStore) {
+	t.Helper()
 	trace := make([]string, 0)
 	ports := &recordingPorts{trace: &trace, ready: true, extraSeries: extra}
 	state := &persistedRetryState{recordingPorts: ports, saved: map[execution.StateKeyIdentity]execution.StateMutation{}}
 	evidence := newMemoryEvidenceStore()
-	coordinator, err := worker.NewSlotExecutionCoordinator(worker.Ports{OpenAlerts: ports, Finalization: ports, Activation: ports,
+	workerPorts := worker.Ports{OpenAlerts: ports, Finalization: ports, Activation: ports,
 		Query: ports, Sequencer: ports, Evaluator: ports, Admission: ports, GapGuard: ports, NoData: worker.SharedNoDataStore,
 		Hosts: worker.SharedHostBusiness, Events: ports, State: state, Progress: ports, ExecutionEvidence: evidence,
-		Observer: observability.ObserverFunc(func(context.Context, observability.Observation) {})},
+		Observer: observability.ObserverFunc(func(context.Context, observability.Observation) {})}
+	if edit != nil {
+		edit(&workerPorts)
+	}
+	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts,
 		worker.ProvisionalBudget{MaxSeries: 100, MaxRetainedBytes: 1 << 20, MaxStateMutations: 4, MaxEvents: 100, MaxGapMutations: 10})
 	if err != nil {
 		t.Fatal(err)

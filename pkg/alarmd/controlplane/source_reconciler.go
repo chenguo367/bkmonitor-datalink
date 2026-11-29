@@ -233,6 +233,13 @@ type SourceReconciler struct {
 	// declare the capability gets those Plans on the next round, whatever
 	// the documents did. Nil admits none.
 	multiDetect func(context.Context) MultiDetectAdmission
+	// realtime is the round's realtime input - whether it is admitted and
+	// the channel records - read once per round as multiDetect is and for
+	// the same reason: the round key covers it, so an item its channel
+	// applies, or an admission that opens, reaches the Catalog on the next
+	// round whatever the documents did. Nil reads every REAL_TIME item
+	// polled.
+	realtime func(context.Context) RealtimeInput
 	// candidates carries the compiler's output from one round to the next,
 	// so a round compiles only the documents that changed. It lives on the
 	// reconciler because that is the object that survives between rounds; a
@@ -368,6 +375,24 @@ func (reconciler *SourceReconciler) ConfigureMultiDetectAdmission(admission func
 	return nil
 }
 
+// ConfigureRealtimeInput sets where each round reads its realtime input
+// (016 section 5.4). Nothing configured reads every REAL_TIME item polled,
+// noted REALTIME_CHANNEL_ABSENT.
+func (reconciler *SourceReconciler) ConfigureRealtimeInput(input func(context.Context) RealtimeInput) error {
+	if reconciler == nil {
+		return errors.New("alarmd controlplane: no source reconciler")
+	}
+	reconciler.realtime = input
+	return nil
+}
+
+func (reconciler *SourceReconciler) effectiveRealtime(ctx context.Context) RealtimeInput {
+	if reconciler == nil || reconciler.realtime == nil {
+		return RealtimeInput{}
+	}
+	return reconciler.realtime(ctx)
+}
+
 func (reconciler *SourceReconciler) effectiveMultiDetect(ctx context.Context) MultiDetectAdmission {
 	if reconciler == nil || reconciler.multiDetect == nil {
 		return MultiDetectAdmission{}
@@ -492,6 +517,8 @@ func (reconciler *SourceReconciler) Refresh(
 	// The candidate cache is keyed by the four parts above; the admission
 	// decides after it, so it joins the round's key alone.
 	roundKey += "\x00" + multiDetect.key()
+	realtime := reconciler.effectiveRealtime(ctx)
+	roundKey += "\x00" + realtime.key()
 	// Nothing this round would build from has moved since the previous round
 	// ended UNCHANGED: publish that round's Catalog again rather than build
 	// the same one. The publication step is the one an UNCHANGED round always
@@ -533,7 +560,7 @@ func (reconciler *SourceReconciler) Refresh(
 		Strategies: cycle.strategies, Planner: planner, LastGood: current, PreviousDispositions: previousDispositions,
 		Now: reconciler.now(), WriterHoldsLastGood: reconciler.memory.Load().holdsLastGood,
 		OutputProtocol: reconciler.outputProtocol, TargetSources: reconciler.targetSources, Cache: reconciler.candidates,
-		NoDataPolicy: policy, MultiDetect: multiDetect,
+		NoDataPolicy: policy, MultiDetect: multiDetect, Realtime: realtime,
 	})
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
@@ -585,7 +612,7 @@ func (reconciler *SourceReconciler) Refresh(
 	remember := func() *reusableRound {
 		return &reusableRound{catalog: catalog, composition: composition, current: current, roundKey: roundKey,
 			retainedStaleRevisions: retainedStaleRevisions, lastGoodIdentityChanged: lastGoodIdentityChanged,
-			until: absenceGraceEnd(catalog.Dispositions)}
+			until: earliestOf(absenceGraceEnd(catalog.Dispositions), catalog.realtimeMissingAt)}
 	}
 	// The Catalog the fleet already runs: restore its publication and say
 	// nothing changed.

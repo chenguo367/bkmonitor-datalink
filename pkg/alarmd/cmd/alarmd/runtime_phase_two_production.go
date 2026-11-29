@@ -68,7 +68,17 @@ func (source *productionFrozenExecution) ResolveFrozenPlan(
 	ctx context.Context,
 	contractRef execution.FrozenExecutionContractRef,
 ) (access.FrozenPlan, error) {
-	fact, segment, err := source.resolveFrozenFact(ctx, contractRef)
+	return source.resolveFrozenPlan(ctx, contractRef, false)
+}
+
+// resolveFrozenPlan is the Plans contractRef was frozen with, its contract sealed again as a freeze seals it, or as a
+// peek does when peeked - observing no freeze.
+func (source *productionFrozenExecution) resolveFrozenPlan(
+	ctx context.Context,
+	contractRef execution.FrozenExecutionContractRef,
+	peeked bool,
+) (access.FrozenPlan, error) {
+	fact, segment, err := source.resolveFrozenFact(ctx, contractRef, peeked)
 	if err != nil {
 		return access.FrozenPlan{}, err
 	}
@@ -151,7 +161,7 @@ func (source *productionFrozenExecution) ResolveFinalization(
 			Targets:    request.DuePlanTargets.Clone(), Cause: execution.ExpiredReplayCause(request),
 		}, nil
 	}
-	fact, _, err := source.resolveFrozenFact(ctx, request.Contract)
+	fact, _, err := source.resolveFrozenFact(ctx, request.Contract, false)
 	if err != nil {
 		if errors.Is(err, controlplane.ErrSnapshotUnavailable) {
 			if source.now().UnixMilli() < request.RecoveryUntilUnixMilli {
@@ -251,6 +261,7 @@ func frozenExecutionFacts(
 func (source *productionFrozenExecution) resolveFrozenFact(
 	ctx context.Context,
 	contractRef execution.FrozenExecutionContractRef,
+	peeked bool,
 ) (execution.FrozenSlotContractFact, execution.ScheduleSegmentFact, error) {
 	if source == nil || source.catalog == nil || source.repository == nil {
 		return execution.FrozenSlotContractFact{}, execution.ScheduleSegmentFact{}, errors.New("phase-two frozen execution is not initialized")
@@ -276,7 +287,15 @@ func (source *productionFrozenExecution) resolveFrozenFact(
 		DuePlans:       schedule.DuePlanRefs(contractRef.Slot.EvaluationTime),
 		ReadHoldMillis: contractRef.ReadHoldMillis,
 	}
-	fact, err := source.catalog.FreezeSlotContract(ctx, request)
+	freeze := source.catalog.FreezeSlotContract
+	if peeked {
+		peeker, seals := source.catalog.(scheduler.ContractPeeker)
+		if !seals {
+			return execution.FrozenSlotContractFact{}, execution.ScheduleSegmentFact{}, errors.New("phase-two catalog seals no Slot contract without observing a freeze")
+		}
+		freeze = peeker.PeekSlotContractFact
+	}
+	fact, err := freeze(ctx, request)
 	if err != nil {
 		return execution.FrozenSlotContractFact{}, execution.ScheduleSegmentFact{}, err
 	}
@@ -286,8 +305,20 @@ func (source *productionFrozenExecution) resolveFrozenFact(
 	return fact, segment, nil
 }
 
+// ResolvePeekedFrozenPlan is ResolveFrozenPlan for a contract a Slot was peeked with ahead of its Runner
+// (scheduler.ProductionSlotSource.PeekSlotContract): the contract sealed again as the catalog seals a peek, observing
+// no freeze (scheduler.ContractPeeker), the Plans resolved from it as a frozen Slot's are (016 B5, B6).
+func (source *productionFrozenExecution) ResolvePeekedFrozenPlan(ctx context.Context, contractRef execution.FrozenExecutionContractRef) (access.FrozenPlan, error) {
+	return source.resolveFrozenPlan(ctx, contractRef, true)
+}
+
 var _ access.FrozenPlanSource = (*productionFrozenExecution)(nil)
 var _ execution.QueryFreeFinalizationSource = (*productionFrozenExecution)(nil)
+var _ peekedFrozenPlans = (*productionFrozenExecution)(nil)
+
+// The production catalog seals a peek observing no freeze: were its method renamed, every Hold and every early point
+// would be refused, the catalog sealing none.
+var _ scheduler.ContractPeeker = (*controlplane.RedisCatalogRuntime)(nil)
 
 type productionQueryPermitAcquirer struct {
 	flights *scheduler.FlightCoordinator
@@ -3353,9 +3384,12 @@ func (executor observedProductionSlotExecutor) Execute(
 		Result: observedResult, ReasonCode: reason,
 		Duration: elapsed, DurationKnown: true, Trace: trace, Err: observedErr,
 		SlotBudgetUsage: slotBudgetUsageFacts(result.Usage),
-		SlotTiming:      slotTimingFacts(result.Timing),
-		InPlaceWait:     inPlaceWaitFacts(result.InPlaceWait),
-		FollowingSlot:   int64(execution.FollowingSlotOf(ctx)),
+		// A failed attempt read in slices: what it read, flat, where a
+		// completed Slot's usage is (worker.SliceAttemptOf).
+		SliceAttempt:  worker.SliceAttemptOf(err),
+		SlotTiming:    slotTimingFacts(result.Timing),
+		InPlaceWait:   inPlaceWaitFacts(result.InPlaceWait),
+		FollowingSlot: int64(execution.FollowingSlotOf(ctx)),
 		// The series this attempt left to the later Slot that had written
 		// them, and one of them with both versions.
 		SlotSuperseded: result.Superseded.Facts(),
@@ -3852,6 +3886,9 @@ func slotBudgetUsageFacts(usage execution.SlotBudgetUsage) *observability.SlotBu
 		InputSliceShapeFolded:               usage.InputSliceShapeFolded,
 		InputSliceShapeLeafCapReached:       usage.InputSliceShapeLeafCapReached,
 		InputSliceShapeSwitchedToSuffix:     usage.InputSliceShapeSwitchedToSuffix,
+		InputSliceShapeKeptAfterRefusal:     usage.InputSliceShapeKeptAfterRefusal,
+		InputSliceShapeRoomMadeForSize:      usage.InputSliceShapeRoomMadeForSize,
+		InputSliceShapeDeferredForSize:      usage.InputSliceShapeDeferredForSize,
 		InputSliceCutOn:                     usage.InputSliceCutOn,
 		InputSliceDimension:                 usage.InputSliceDimension,
 		InputSlicesDeferred:                 usage.InputSlicesDeferred,

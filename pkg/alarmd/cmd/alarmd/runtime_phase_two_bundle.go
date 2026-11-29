@@ -687,6 +687,7 @@ func openProductionPhaseTwoBundleAssembly(
 	evaluator.WithBusinessAttribution(businessAttributionLookups(hostBusiness.HostBusinessLookup), recorder.ObserveEventBusinessAttribution)
 	evaluator.WithDetectionSnapshots(recorder.ObserveDetectionSnapshot)
 	evaluator.WithMultiDetectRecoveryHeld(recorder.ObserveMultiDetectRecoveryHeld)
+	evaluator.WithRealtimePartialUnavailableLevels(recorder.ObserveRealtimePartialUnavailableLevels)
 	evaluator.WithMultiDetectUndecided(recorder.ObserveMultiDetectUndecided)
 	// Before a Level written to end on no data ends, its source is asked
 	// whether it is alive, by a probe that runs beside the round and is
@@ -887,8 +888,11 @@ func openProductionPhaseTwoBundleAssembly(
 		// runtime state lives at most this long past a series' last write.
 		StateHorizon:          func() int64 { return platformSettings.Current().NoDataTrackingHorizonSeconds },
 		InstalledControlEpoch: installedEpoch.read,
-		Targets:               targetResolver,
-		ScopeGroups:           scopeGroups,
+		// Early events held against their records' closing ones (016 B5).
+		ObserveRealtimeEarlyMismatches: recorder.ObserveRealtimeEarlyMismatches,
+		ObserveRealtimeEarlyCompared:   recorder.ObserveRealtimeEarlyCompared,
+		Targets:                        targetResolver,
+		ScopeGroups:                    scopeGroups,
 		// The State cache borrows what no Slot has reserved of the retained
 		// pool and gives it back when a Slot needs it.
 		RetainedBorrower: executionStore.StateCacheBorrower(),
@@ -1334,6 +1338,7 @@ func openProductionPhaseTwoBundleAssembly(
 		return fleetTracker.SeriesMatchedIn(held, phaseTwoMaxSupportedEvaluationInterval)
 	}
 	bundle, err = newPhaseTwoWorkerBundle(phaseTwoWorkerBundleDependencies{
+		FrozenPlans:       frozen,
 		Flights:           flights,
 		LiveReserve:       liveReserve,
 		Lookback:          lookbackEngine,

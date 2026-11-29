@@ -204,7 +204,8 @@ func closedLabelSets() []labelSet {
 		},
 		{
 			name: "readiness_basis", fields: []fieldSink{{"observability.ReadinessDeferralFacts", "Basis"}},
-			known: oneOf(ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisOther),
+			known: oneOf(ReadinessBasisSettleWait, ReadinessBasisReadHold, ReadinessBasisWatermark, ReadinessBasisRealtimeNotHeld,
+				ReadinessBasisRealtimeCrosscheck, ReadinessBasisOther),
 		},
 		{
 			name: "query_unavailable_attribution", fields: []fieldSink{{"observability.QueryUnavailableFacts", "Attribution"}},

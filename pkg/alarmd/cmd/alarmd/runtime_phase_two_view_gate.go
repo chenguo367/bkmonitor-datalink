@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -352,6 +353,23 @@ func (catalog *viewGatedCatalog) FreezeSlotContract(ctx context.Context, request
 	}
 	return catalog.next.FreezeSlotContract(ctx, request)
 }
+
+// PeekSlotContractFact is the seal a Slot peeked ahead of its Runner asks for, under the gate a Slot's freeze passes:
+// the catalog's seal that observes nothing (scheduler.ContractPeeker), and none from a catalog without it - never its
+// freeze in its place, which a Slot frozen is counted by.
+func (catalog *viewGatedCatalog) PeekSlotContractFact(ctx context.Context, request execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	ctx, err := catalog.gated(ctx)
+	if err != nil {
+		return execution.FrozenSlotContractFact{}, err
+	}
+	peeker, seals := catalog.next.(scheduler.ContractPeeker)
+	if !seals {
+		return execution.FrozenSlotContractFact{}, errors.New("alarmd: the catalog seals no Slot contract without observing a freeze")
+	}
+	return peeker.PeekSlotContractFact(ctx, request)
+}
+
+var _ scheduler.ContractPeeker = (*viewGatedCatalog)(nil)
 
 // FreezeObservedSlotContract is the freeze a supplement asks for, under the
 // same gate: from the Segment's retained content alone when the catalog

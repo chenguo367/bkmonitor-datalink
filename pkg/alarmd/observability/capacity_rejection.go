@@ -222,6 +222,16 @@ type SlotBudgetUsageFacts struct {
 	// which was let go for its size: its Query Group starts its next Slot cut
 	// from the end, from its root (slice_tree_switched_to_suffix).
 	InputSliceShapeSwitchedToSuffix uint64 `json:"input_slice_shape_switched_to_suffix,omitempty"`
+	// InputSliceShapeKeptAfterRefusal is the shapes of Slots refused for
+	// their leaves that were compacted and kept, counted by this one.
+	InputSliceShapeKeptAfterRefusal uint64 `json:"input_slice_shape_kept_after_refusal,omitempty"`
+	// InputSliceShapeRoomMadeForSize is the slices this Slot let go for their
+	// size and split once room was made for the split, the slices it read
+	// empty folded (room_made_for_size); InputSliceShapeDeferredForSize the
+	// ones it let go for their size with no room even so, read last in it
+	// (deferred_for_size).
+	InputSliceShapeRoomMadeForSize uint64 `json:"input_slice_shape_room_made_for_size,omitempty"`
+	InputSliceShapeDeferredForSize uint64 `json:"input_slice_shape_deferred_for_size,omitempty"`
 	// InputSliceCutOn is where the dimension the Slot's starting slices
 	// were cut on came from (InputSliceCutOnSources), empty for a Slot not
 	// started in slices counted: read whole, or in its Query Group's shape.
@@ -501,6 +511,17 @@ var NoDataStageAheadOutcomes = [4]string{"carried", "differs", "discarded", "sto
 // switched_to_suffix is a tree cut by prefix a slice of which was let go for
 // its size, split by its values' ends: the Query Group's shape dropped, its
 // next Slot cut from the end from its root (015 C2 section 4.8).
+// kept_after_refusal is the shape of a Slot started in it and refused
+// INPUT_SLICE_LEAVES_EXHAUSTED compacted for the next read and kept, room
+// left for the split refused, counted by the next Slot to complete as
+// voided_max_leaves counts one dropped (015 C2 section 4.9): read beside it,
+// a refusal the next read splits on from tells from one it starts over from.
+// room_made_for_size is a slice let go for its size in a tree cut by prefix
+// whose split had no room until the slices the Slot read empty were folded,
+// split then and read in that Slot; deferred_for_size one with no room even
+// so, read last in that Slot - every other slice read, those read empty
+// foldable by then - and refused INPUT_SLICE_LEAVES_EXHAUSTED only if still
+// without room (015 C2 section 4.9).
 // merged counts the kept splits the judgement took back, merge_refused a
 // round whose splits to take back would not rebuild without them,
 // refused_single_value a leaf to split for its time no split separates, and
@@ -530,18 +551,22 @@ const (
 	InputSliceShapeFolded               = "folded"
 	InputSliceShapeLeafCapReached       = "leaf_cap_reached"
 	InputSliceShapeSwitchedToSuffix     = "switched_to_suffix"
+	InputSliceShapeKeptAfterRefusal     = "kept_after_refusal"
+	InputSliceShapeRoomMadeForSize      = "room_made_for_size"
+	InputSliceShapeDeferredForSize      = "deferred_for_size"
 )
 
 // InputSliceShapeOutcomes is every outcome, in the order of the
 // SlotBudgetUsageFacts fields that count them; sized_split's is
 // InputSliceStartDiscarded.
-var InputSliceShapeOutcomes = [23]string{InputSliceShapeStarted, InputSliceShapeKept, InputSliceShapeMerged,
+var InputSliceShapeOutcomes = [26]string{InputSliceShapeStarted, InputSliceShapeKept, InputSliceShapeMerged,
 	InputSliceShapeVoidedRevision, InputSliceShapeVoidedDimensions, InputSliceShapeVoidedMaxLeaves,
 	InputSliceShapeRefusedNotALeaf, InputSliceShapeRefusedNotAPartition, InputSliceShapeRefusedMaxLeaves,
 	InputSliceShapeEvictedIdle, InputSliceShapeRefusedCondition, InputSliceShapeRefusedSingleValue,
 	InputSliceShapeRefusedSplitError, InputSliceShapeMergeRefused, InputSliceShapeSizedSplit, InputSliceShapeSizedKept,
 	InputSliceShapeSplitTime, InputSliceShapeSplitHeldUniform, InputSliceShapeSplitUnhelpful, InputSliceShapeSplitHeldMark,
-	InputSliceShapeFolded, InputSliceShapeLeafCapReached, InputSliceShapeSwitchedToSuffix}
+	InputSliceShapeFolded, InputSliceShapeLeafCapReached, InputSliceShapeSwitchedToSuffix, InputSliceShapeKeptAfterRefusal,
+	InputSliceShapeRoomMadeForSize, InputSliceShapeDeferredForSize}
 
 // Where the dimension a Slot's starting slices were cut on came from,
 // closed: root_split, the one its Query Group's last read had its root split
@@ -550,13 +575,51 @@ var InputSliceShapeOutcomes = [23]string{InputSliceShapeStarted, InputSliceShape
 // Query Group no read ever delivered a series of - its read whole the
 // provider timed out - which nothing else can choose for;
 // switched_to_suffix, the one the sample of the slice that switched its
-// tree from prefix to the end split most evenly (015 C2 section 4.8).
+// tree from prefix to the end split most evenly (015 C2 section 4.8);
+// listed_values, the first that tells two values apart of those the
+// provider listed for a Query Group no read ever delivered a series of, cut
+// at their common prefix (015 C2 section 4.9, (d)).
 const (
 	InputSliceCutOnRootSplit        = "root_split"
 	InputSliceCutOnWholeSample      = "whole_sample"
 	InputSliceCutOnFirstDimension   = "first_dimension_fallback"
 	InputSliceCutOnSwitchedToSuffix = "switched_to_suffix"
+	InputSliceCutOnListedValues     = "listed_values"
 )
+
+// How a listing of a Query Group's dimension values asked at its cold start
+// came out (015 C2 section 4.9, (d)), closed: complete, every dimension
+// listed within the limit asked less two, one at least; truncated, a
+// dimension listed past it - cut short by the provider, which says nothing of
+// it, each dimension's list cut on its own; empty, none listed, a route the
+// provider found nothing on told from a dimension of no value by nothing;
+// failed, the provider's error; timeout, the listing's budget passing first.
+// Complete and truncated may cut (InputSliceValuesCuts); every other is no
+// answer, the fixed alphabet cutting the first dimension as before.
+const (
+	InputSliceValuesComplete  = "complete"
+	InputSliceValuesTruncated = "truncated"
+	InputSliceValuesEmpty     = "empty"
+	InputSliceValuesFailed    = "failed"
+	InputSliceValuesTimeout   = "timeout"
+)
+
+// InputSliceValuesOutcomes is every outcome.
+var InputSliceValuesOutcomes = [5]string{InputSliceValuesComplete, InputSliceValuesTruncated, InputSliceValuesEmpty,
+	InputSliceValuesFailed, InputSliceValuesTimeout}
+
+// What a listing cut the starting slices by, closed: listed, past the
+// dimensions listed whole of one value or none, the first listed whole at
+// its values' common prefix or the first cut short at its root; fixed, the
+// fixed alphabet on the first dimension as with no listing - no answer, or
+// one where no dimension told two values apart.
+const (
+	InputSliceValuesCutListed = "listed"
+	InputSliceValuesCutFixed  = "fixed"
+)
+
+// InputSliceValuesCuts is every cut.
+var InputSliceValuesCuts = [2]string{InputSliceValuesCutListed, InputSliceValuesCutFixed}
 
 // Where a Slot's k came from, closed: cores, the process's cores' k within
 // its read width, the room its share left once the dispatch's own windows
@@ -573,8 +636,8 @@ var InputSliceConsumersFromSources = [3]string{InputSliceConsumersFromCores, Inp
 	InputSliceConsumersFromForced}
 
 // InputSliceCutOnSources is every source.
-var InputSliceCutOnSources = [4]string{InputSliceCutOnRootSplit, InputSliceCutOnWholeSample, InputSliceCutOnFirstDimension,
-	InputSliceCutOnSwitchedToSuffix}
+var InputSliceCutOnSources = [5]string{InputSliceCutOnRootSplit, InputSliceCutOnWholeSample, InputSliceCutOnFirstDimension,
+	InputSliceCutOnSwitchedToSuffix, InputSliceCutOnListedValues}
 
 // InputSliceTimeoutOutcomes is every outcome.
 var InputSliceTimeoutOutcomes = []string{InputSliceTimeoutSplitSucceeded, InputSliceTimeoutSplitFailed, InputSliceTimeoutNotSplit}

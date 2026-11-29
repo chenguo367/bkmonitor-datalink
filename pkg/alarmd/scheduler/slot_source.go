@@ -403,6 +403,59 @@ func (source *ProductionSlotSource) peekSlotReadHoldMillis(schedule execution.Fr
 	return source.readHoldMillis(nil, slot), nil
 }
 
+// PeekSlotContract is the contract the Slot at at would be frozen with now, asked without freezing it: the Slot's
+// schedule and due Plans as its Runner reads them, its read hold peeked (peekSlotReadHoldMillis), and the contract
+// the catalog seals from them - what a realtime group is held by ahead of its next Slot, and an early point judged by
+// ahead of its own (016 B5, B6). Nothing is written: SlotReadHold would write the hold as in force from at, and the
+// Slots before it could no longer be written. A Slot its schedule does not hold has none. A Slot already begun and
+// left unfinished is frozen again with the hold it began under (readHoldMillis), which a peek does not read: the Slot
+// is past being peeked for, its period closing.
+func (source *ProductionSlotSource) PeekSlotContract(ctx context.Context, at execution.EvaluationTime) (execution.FrozenExecutionContractRef, error) {
+	if source == nil || at <= 0 {
+		return execution.FrozenExecutionContractRef{}, errors.New("alarmd scheduler: a peek is of one Slot of its Query Group")
+	}
+	schedule, err := source.catalog.ReadFrozenSchedule(ctx, source.queryGroup, at)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if err := source.validateSchedule(schedule, at); err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	duePlans := schedule.DuePlanRefs(at)
+	if len(duePlans) == 0 {
+		return execution.FrozenExecutionContractRef{}, ErrProgressOffSchedule
+	}
+	hold, err := source.peekSlotReadHoldMillis(schedule, at)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if hold < 0 || hold > execution.MaxReadHoldMillis {
+		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
+	}
+	request := execution.FreezeSlotContractRequest{
+		QueryGroup: source.queryGroup, ScheduleRevision: schedule.Segment.ScheduleRevision,
+		ScheduleSegmentStart: schedule.Segment.Start, EvaluationTime: at, DuePlans: duePlans, ReadHoldMillis: hold,
+	}
+	// Sealed as a peek is, observing no freeze: a freeze reports the frozen Plan generation stage once a Slot, and
+	// every realtime group's peeks would be read as Slots frozen. A catalog without that seal peeks none.
+	peeker, seals := source.catalog.(ContractPeeker)
+	if !seals {
+		return execution.FrozenExecutionContractRef{}, errors.New("alarmd scheduler: the catalog seals no Slot contract without observing a freeze")
+	}
+	fact, err := peeker.PeekSlotContractFact(ctx, request)
+	if err != nil {
+		return execution.FrozenExecutionContractRef{}, err
+	}
+	if err := fact.Validate(request); err != nil {
+		return execution.FrozenExecutionContractRef{}, fmt.Errorf("%w: %v", ErrSlotContractDrift, err)
+	}
+	if fact.Contract.SnapshotRevision != schedule.Segment.Publication.SnapshotRevision ||
+		fact.Contract.QueryRevision != schedule.Segment.QueryRevision {
+		return execution.FrozenExecutionContractRef{}, ErrSlotContractDrift
+	}
+	return fact.Contract, nil
+}
+
 // WithTakeoverClock lets the source tell a Slot due before this process took
 // its Query Group over -- replayed within the replay age -- from one the
 // Query Group fell behind on while held here, which the distance rule gives

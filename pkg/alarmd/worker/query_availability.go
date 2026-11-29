@@ -12,6 +12,9 @@ import (
 // Duplicate consumers of a physical query do not change these set predicates.
 // Aggregate PRIMARY facts and completion causes deliberately play no role.
 type queryAvailabilityEvidence struct {
+	// early is the events written early for each Plan's records of a
+	// realtime period, as its primary queries said (noteEarlyEvents).
+	early                 map[execution.PlanIdentity]planEarly
 	primarySeen           bool
 	primaryNotUnavailable bool
 	available             bool
@@ -57,6 +60,7 @@ func (e *queryAvailabilityEvidence) observe(binding execution.NamedInputBinding,
 	if binding.Role != execution.InputRolePrimary {
 		return
 	}
+	e.noteEarlyEvents(binding, physical)
 	e.primarySeen = true
 	if physical.Clock != nil && (e.clock == nil || physical.Clock.ElapsedMillis > e.clock.ElapsedMillis) {
 		clock := *physical.Clock

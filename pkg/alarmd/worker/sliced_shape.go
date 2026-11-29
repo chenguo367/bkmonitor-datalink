@@ -162,7 +162,7 @@ func (coordinator *SlotExecutionCoordinator) shapeAfterPrefix(reading *sliceRead
 		}
 		return shape, before.history
 	}
-	reading.compactForNext()
+	reading.compactForNext(1)
 	reads := make(map[int]inputslice.LeafRead, len(reading.leafMillis)+len(reading.timedOutSplits))
 	for leaf, took := range reading.leafMillis {
 		reads[leaf] = inputslice.LeafRead{Millis: took, Series: reading.leafSeriesByID[leaf], Bytes: reading.leafBytesByID[leaf],
@@ -298,11 +298,15 @@ func (reading *sliceReading) timeoutSplitReads() map[int]inputslice.LeafRead {
 
 // shapeOnFailure is the shape a Slot that failed with a slice split for its
 // size leaves its Query Group: its tree's, brought within the leaves a Slot
-// starts in when it is cut by prefix (compactForNext), held to FromShape as
-// every shape read in is, none when it does not hold.
+// starts in when it is cut by prefix with room in them for the split by
+// prefix its next read makes (compactForNext), its switch left out
+// (inputslice.Tree.ShapeUnswitched), held to FromShape as every shape read
+// in is, none when it does not hold. A switched tree's history is none
+// (inputslice.Tree.KeptHistory): its splits for a timeout are kept, not
+// judged to be taken back.
 func (coordinator *SlotExecutionCoordinator) shapeOnFailure(reading *sliceReading) inputslice.Shape {
-	reading.compactForNext()
-	shape := reading.tree.Shape()
+	reading.compactForNext(inputslice.PrefixSplitChildren)
+	shape := reading.tree.ShapeUnswitched()
 	if _, err := inputslice.FromShape(shape.Dimensions(), shape); err != nil {
 		return inputslice.Shape{}
 	}
@@ -340,6 +344,16 @@ func (trees *sliceTrees) dropShape(group execution.QueryGroupIdentity) {
 // voided_max_leaves by the next Slot to complete, as evicted_idle is
 // (takeVoided). A Slot not started in a shape, or refused otherwise, drops
 // nothing.
+//
+// Its tree is first compacted for the next read as a failed Slot's is
+// (shapeOnFailure): a tree cut by prefix down a long shared prefix is refused
+// for the leaves its own slices read empty hold, and those fold away. With
+// room left in the leaves a Slot starts in for the split refused - a split
+// by prefix, PrefixSplitChildren-1 leaves more, the fan-out it has - it is kept
+// for the next read to make it; dropped, the Query Group would cut down from
+// its root again and be refused again, every time (015 C2 section 4.9). A
+// tree its data alone holds past that room is dropped: kept, the next read
+// would be refused for the same split.
 func (coordinator *SlotExecutionCoordinator) voidRefusedShape(group execution.QueryGroupIdentity, reading *sliceReading, err error) {
 	if reading == nil || !reading.shape.started {
 		return
@@ -347,7 +361,38 @@ func (coordinator *SlotExecutionCoordinator) voidRefusedShape(group execution.Qu
 	if word, _ := InputSliceRefusal(err); word != contract.ReasonInputSliceLeavesExhausted {
 		return
 	}
+	if reading.tree != nil && reading.tree.ByPrefix() {
+		if shape := coordinator.shapeOnFailure(reading); !shape.IsZero() && shape.Leaves()-1+inputslice.PrefixSplitChildren <= inputslice.MaxLeaves-3 {
+			coordinator.slicedInput.keepRefusedShape(group, shape)
+			return
+		}
+	}
 	coordinator.slicedInput.voidShape(group)
+}
+
+// keepRefusedShape puts the shape a refused Slot's tree compacted to in place
+// of the one it started in (voidRefusedShape), its history let go of as a
+// shape replaced is.
+func (trees *sliceTrees) keepRefusedShape(group execution.QueryGroupIdentity, shape inputslice.Shape) {
+	trees.mu.Lock()
+	defer trees.mu.Unlock()
+	reading, ok := trees.input[group]
+	if !ok {
+		return
+	}
+	reading.shape, reading.shapeQuickRounds, reading.shapeSizedRounds, reading.history = shape, 0, 0, nil
+	trees.input[group] = reading
+	trees.keptAfterRefusal++
+}
+
+// takeKeptAfterRefusal is the shapes refused Slots compacted and kept not yet
+// counted, now counted, as takeVoided counts the ones dropped.
+func (trees *sliceTrees) takeKeptAfterRefusal() uint64 {
+	trees.mu.Lock()
+	defer trees.mu.Unlock()
+	kept := trees.keptAfterRefusal
+	trees.keptAfterRefusal = 0
+	return kept
 }
 
 // voidShape takes a Query Group's shape out of the memory as dropShape does,
@@ -391,6 +436,9 @@ func (stream *streamedExecution) sliceShapeOutcomes() [len(observability.InputSl
 			// The shapes of Slots refused for their leaves (voidRefusedShape),
 			// beside this Slot's own.
 			counts[index] = stream.coordinator.slicedInput.takeVoided()
+		case observability.InputSliceShapeKeptAfterRefusal:
+			counts[index] = stream.coordinator.slicedInput.takeKeptAfterRefusal()
+			continue
 		}
 		// The round's judgement of a shape cut by prefix counts (Next).
 		switch outcome {
@@ -414,6 +462,10 @@ func (stream *streamedExecution) sliceShapeOutcomes() [len(observability.InputSl
 			counts[index] += usage.next.Folded + stream.slices.roomFolded
 		case observability.InputSliceShapeLeafCapReached:
 			counts[index] += usage.next.LeafCap
+		case observability.InputSliceShapeRoomMadeForSize:
+			counts[index] += stream.slices.roomMadeForSize
+		case observability.InputSliceShapeDeferredForSize:
+			counts[index] += stream.slices.deferredForSize
 		}
 		switch {
 		case outcome == observability.InputSliceShapeStarted && usage.started,

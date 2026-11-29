@@ -52,6 +52,12 @@ type PhysicalQuerySpec struct {
 	ProviderRange   QueryWindow
 	AcceptedRange   QueryWindow
 	RequiredColumns []string
+	// RealtimeItem is the realtime item a realtime Query Group's physical
+	// query is one Plan's of: each Plan of the group its own query and its
+	// own completion, so a Plan reads a period PARTIAL of its own (016 B3).
+	// Set exactly for facts of the realtime provider; absent
+	// from the digest of every other query, which is the bytes it always was.
+	RealtimeItem *contract.RealtimeItemKey `json:",omitempty"`
 }
 
 func (spec PhysicalQuerySpec) Validate() error {
@@ -72,6 +78,15 @@ func (spec PhysicalQuerySpec) Validate() error {
 	}
 	if len(spec.RequiredColumns) == 0 {
 		return errors.New("alarmd execution: complete normalized physical query is required")
+	}
+	realtime := spec.PlanFacts.Provider == ProviderRealtime
+	switch {
+	case realtime && spec.RealtimeItem == nil:
+		return errors.New("alarmd execution: a realtime physical query names its item")
+	case !realtime && spec.RealtimeItem != nil:
+		return errors.New("alarmd execution: only a realtime physical query names a realtime item")
+	case realtime && (spec.RealtimeItem.StrategyID <= 0 || spec.RealtimeItem.ItemID <= 0 || spec.RealtimeItem.QueryMD5 == ""):
+		return errors.New("alarmd execution: a realtime physical query's item names its strategy, item and query")
 	}
 	for _, column := range spec.RequiredColumns {
 		if column == "" {
@@ -505,6 +520,14 @@ func RouteDetailKind(detail string) string {
 	return ""
 }
 
+// EarlyEventFact is an event written early for a record of a realtime
+// period, as the period's query hands the record over: its event id, and
+// whether the record's point is the one it was judged on.
+type EarlyEventFact struct {
+	EventID   string
+	SamePoint bool
+}
+
 type ProviderRouteFacts struct {
 	ProviderRouteRef ProviderRouteRef
 	ResultTableIDs   []string
@@ -530,6 +553,33 @@ type ProviderRouteFacts struct {
 	// provider's refusal is about, which its status alone does not name.
 	// Omitted on every other route.
 	RequestTargets *observability.RequestTargetsFacts `json:",omitempty"`
+	// NoDataWithheld is why the Plan this query is of judges no absence this
+	// round, its points judged as ever (NoDataWithheldReasons): a realtime
+	// input whose channel has not taken effect for the Plan's item, or whose
+	// channel record could not be read (016 section 5.4).
+	// Omitted when empty, so every other route encodes as it did.
+	NoDataWithheld string `json:",omitempty"`
+	// EarlyEvents is the events written early for this query's records, by
+	// record id: what the Plan's events are held against as its realtime
+	// period closes (016 B5 section 3). Omitted when none was, so every
+	// other route encodes as it did.
+	EarlyEvents map[string]EarlyEventFact `json:",omitempty"`
+}
+
+// Why a Plan judges no absence this round (ProviderRouteFacts.NoDataWithheld).
+const (
+	// NoDataWithheldRealtimeChannelPending: the item's channel has not taken
+	// effect - no record, the item not applied, its source not resolved, or
+	// applied less than the grace ago.
+	NoDataWithheldRealtimeChannelPending = "realtime_channel_pending"
+	// NoDataWithheldRealtimeChannelUnread: the item's channel record could
+	// not be read.
+	NoDataWithheldRealtimeChannelUnread = "realtime_channel_unread"
+)
+
+// NoDataWithheldReasons is the closed set of ProviderRouteFacts.NoDataWithheld.
+func NoDataWithheldReasons() []string {
+	return []string{NoDataWithheldRealtimeChannelPending, NoDataWithheldRealtimeChannelUnread}
 }
 
 // ProviderTruncationFact names a suspected cut: its kind (TruncationTermsCut),

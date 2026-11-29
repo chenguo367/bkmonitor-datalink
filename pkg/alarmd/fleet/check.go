@@ -1477,13 +1477,15 @@ func reportChecksFrom(tallies checkTallies, truncated uint8, view *View, now tim
 				}
 			}
 		}
-		// The source standings: every withheld group of the leader's last
-		// round, folded on its reason under the line its disposition owns.
-		// The line's strategy count is the sum of its groups; a strategy
-		// withheld at two levels is two records in the source and counts
-		// twice here, as it does in the control plane's own gauge.
+		// The source standings: every withheld and noted group of the leader's
+		// last round, folded on its reason under the line its disposition owns
+		// (a noted one under CONFIG_NOTED's). The line's strategy count is the
+		// sum of its groups; a strategy withheld at two levels is two records
+		// in the source and counts twice here, as it does in the control
+		// plane's own gauge.
 		if view.Source != nil {
-			for _, withheld := range view.Source.Withheld {
+			standing := append(append([]WithheldGroup(nil), view.Source.Withheld...), view.Source.Noted...)
+			for _, withheld := range standing {
 				check, known := sourceCheckOf(withheld.Disposition, withheld.Reason)
 				if !known || withheld.Count == 0 {
 					continue

@@ -37,6 +37,9 @@ type treeSplit struct {
 	parent   int
 	children []int
 	kind     splitKind
+	// switching is a split of a leaf cut by prefix by its values' ends
+	// (switchSegments): the tree's switch, in no Shape (ShapeUnswitched).
+	switching bool
 }
 
 // Shape is the leaves a Slot's tree was read in that its Query Group's next
@@ -90,8 +93,45 @@ func (tree *Tree) Shape() Shape {
 	if tree.switched {
 		return Shape{}
 	}
+	return tree.shapeWithout(nil)
+}
+
+// ShapeUnswitched is the tree's Shape as though it had not switched: the
+// splits by its values' ends of slices cut by prefix (Switched) and every
+// split under them taken as never made, the slices they split leaves of the
+// prefix they were. It is what a Slot that switched and failed leaves its
+// retry (015 C2 section 4.9): leaves cut by prefix alone, as every Shape is,
+// from the same root slices, its splits for the provider's timeouts kept -
+// the switch is the tree's own, made again where it was, as the Slot reads
+// that slice again. A tree that did not switch has its Shape.
+func (tree *Tree) ShapeUnswitched() Shape {
+	if !tree.switched {
+		return tree.Shape()
+	}
+	skipped := map[int]bool{}
+	under := map[int]bool{}
+	for index, split := range tree.splits {
+		if split.switching || under[split.parent] {
+			skipped[index] = true
+			for _, child := range split.children {
+				under[child] = true
+			}
+		}
+	}
+	return tree.shapeWithout(func(index int) bool { return skipped[index] }, func(node int) bool { return under[node] })
+}
+
+// shapeWithout is the Shape of the tree's splits but the ones skipped says
+// are not made, and of its later splits but the ones of nodes beneath says
+// are not leaves (ShapeUnswitched); nil for none.
+func (tree *Tree) shapeWithout(skipped func(int) bool, beneath ...func(int) bool) Shape {
+	isSkipped := func(index int) bool { return skipped != nil && skipped(index) }
+	isBeneath := func(node int) bool { return len(beneath) > 0 && beneath[0](node) }
 	madeBy := map[int]int{}
 	for index, split := range tree.splits {
+		if isSkipped(index) {
+			continue
+		}
 		for _, child := range split.children {
 			madeBy[child] = index
 		}
@@ -101,13 +141,15 @@ func (tree *Tree) Shape() Shape {
 	// for a leaf read whole (KeepSizedSplit), made after the tree's own.
 	under := map[int]bool{}
 	parents := make([]int, 0, len(tree.splits)+len(tree.later))
-	for _, split := range tree.splits {
-		if split.kind.keptForNext() {
+	for index, split := range tree.splits {
+		if split.kind.keptForNext() && !isSkipped(index) {
 			parents = append(parents, split.parent)
 		}
 	}
 	for _, later := range tree.later {
-		parents = append(parents, later.node)
+		if !isBeneath(later.node) {
+			parents = append(parents, later.node)
+		}
 	}
 	for _, parent := range parents {
 		for node := parent; ; {
@@ -121,7 +163,7 @@ func (tree *Tree) Shape() Shape {
 	}
 	shape := Shape{dimensions: slices.Clone(tree.dimensions)}
 	for index, split := range tree.splits {
-		if split.kind == splitRead && !under[index] {
+		if isSkipped(index) || split.kind == splitRead && !under[index] {
 			continue
 		}
 		children := make([][]segment, 0, len(split.children))
@@ -133,6 +175,9 @@ func (tree *Tree) Shape() Shape {
 		})
 	}
 	for _, later := range tree.later {
+		if isBeneath(later.node) {
+			continue
+		}
 		children := make([][]segment, 0, len(later.children))
 		for _, child := range later.children {
 			children = append(children, slices.Clone(child))

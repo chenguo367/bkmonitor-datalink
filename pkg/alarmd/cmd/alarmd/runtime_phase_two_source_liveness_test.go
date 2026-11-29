@@ -350,12 +350,27 @@ func TestASlowSourceProbeDoesNotHoldTheRound(t *testing.T) {
 // worker, on a time series) both. time_delay is 120 s, two periods.
 func TestTheProbeReadsAtTheStrategysOwnQueryOffset(t *testing.T) {
 	const delay, period = int64(120), int64(60)
+	// Once the run is over the wall clock reads a minute later, as it does
+	// after a run that crossed a minute boundary: the windows are the run's
+	// own start's, whatever the clock says after it. The case is not run in
+	// parallel, and must not be: parallel cases start only once every
+	// sequential one has finished, so standing in the package's wall clock
+	// here reaches no other case.
+	var crossed atomic.Bool
+	g4Wall = func() time.Time {
+		if crossed.Load() {
+			return time.Now().Add(time.Minute)
+		}
+		return time.Now()
+	}
+	t.Cleanup(func() { g4Wall = time.Now })
 	run := runGroupedEventCount(t, eventSpanCase{rounds: 8, native: true, statusSetter: "recovery-nodata", timeDelay: delay,
 		logCount: true, ungrouped: true})
+	crossed.Store(true)
 	if !slices.Contains(run.outcomes[6], "NORMAL:"+contract.RecoveryWithheldSourceUnknown) {
 		t.Fatalf("round 6 outcomes %v, want the present series' end held on its source", run.outcomes[6])
 	}
-	base := controlledG4Base(t)
+	base := run.base
 	if len(run.probeWindows) == 0 {
 		t.Fatal("no probe")
 	}

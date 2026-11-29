@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -233,6 +234,13 @@ type Config struct {
 	// deadline its queries run under (execution.LiveReserve); nil runs every
 	// query under the plan's frozen reserve.
 	LiveReserve *execution.LiveReserve
+	// ReadinessJudged says the caller judged the Slot ready itself - a
+	// realtime group's period source, by its watermark - so the source does
+	// not defer it again by the schedule's settling wait or the Slot's read
+	// hold, which are about data still arriving at a queried backend. A read
+	// hold reaches a realtime group from the group it took Plans from
+	// (readhold's predecessors), up to MaxReadHoldMillis.
+	ReadinessJudged bool
 }
 
 type Source struct {
@@ -326,7 +334,8 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 			lookbackEngine.Prepare(seen)
 		}
 	}
-	if readyAt, pending := slotPendingReadinessOf(prepared.Queries, request.Contract.ReadHoldMillis, source.now()); !readyAt.IsZero() {
+	if readyAt, pending := slotPendingReadinessOf(prepared.Queries, request.Contract.ReadHoldMillis, source.now()); !readyAt.IsZero() &&
+		!source.config.ReadinessJudged {
 		return execution.QueryExecutionCompletion{}, &ReadinessDeferredError{readyAt: readyAt,
 			facts: readinessDeferral(prepared.Queries, pending, readyAt, request.Contract.ReadHoldMillis)}
 	}
@@ -431,7 +440,9 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 			results[queryIndex].invalid = true
 			continue
 		}
-		if delay := time.UnixMilli(query.ReadyAtUnixMilli).Sub(source.now()); delay > 0 {
+		// A caller that judged the Slot ready (Config.ReadinessJudged) is not
+		// made to wait here either.
+		if delay := time.UnixMilli(query.ReadyAtUnixMilli).Sub(source.now()); delay > 0 && !source.config.ReadinessJudged {
 			// Waiting here keeps this execution's slot, its prepared plan and
 			// what its earlier queries already delivered: measured, so which
 			// Slots do it and what they hold across the wait can be read.
@@ -894,6 +905,9 @@ func trustedProviderCompletion(digest execution.PhysicalQueryDigest, completion 
 	if completion.PhysicalQuery != digest || completion.Ref == "" {
 		return false
 	}
+	if withheld := completion.RouteFacts.NoDataWithheld; withheld != "" && !slices.Contains(execution.NoDataWithheldReasons(), withheld) {
+		return false
+	}
 	switch completion.Completeness {
 	case execution.CompletenessFull, execution.CompletenessPartial:
 		return completion.DataState == execution.DataStateData || completion.DataState == execution.DataStateEmpty
@@ -985,74 +999,81 @@ func prepare(
 		if requirement.Role == execution.InputRolePrimary && facts.QueryRevision != contractRef.QueryRevision {
 			return PreparedExecution{}, errors.New("alarmd access: frozen query revision mismatch")
 		}
-		window := requirement.AbsoluteWindow(contractRef.Slot.EvaluationTime)
-		// The provider is asked from earlier for an event count (its
-		// requirement's lead); only the window is accepted. A query asked a
-		// step apart is asked for, and accepts, only the buckets that lie
-		// inside the window.
-		spec, err := execution.BuildPhysicalQuerySpec(execution.PhysicalQuerySpec{PlanFacts: facts,
-			LogicalWindow: window, ProviderRange: facts.RequestRange(requirement.ProviderWindow(contractRef.Slot.EvaluationTime)),
-			AcceptedRange:   facts.RequestRange(window),
-			RequiredColumns: append([]string(nil), requirement.RequiredColumns...)})
+		units, err := requirementUnits(frozen, requirement, facts)
 		if err != nil {
-			return PreparedExecution{}, fmt.Errorf("alarmd access: build physical query: %w", err)
-		}
-		if _, err := frozenRequirementReadyAt(requirement, window, minReadyDelay); err != nil {
 			return PreparedExecution{}, err
 		}
-		planned, exists := queriesByDigest[spec.Digest]
-		if !exists {
-			planned = &PlannedQuery{Spec: spec}
-			queriesByDigest[spec.Digest] = planned
-		}
-		validRequirement := requirement
-		validRequirement.Consumers = nil
-		invalidRequirement := requirement
-		invalidRequirement.Consumers = nil
-		for _, consumer := range requirement.Consumers {
-			schedule, found := schedules[consumer.Consumer.Plan]
-			if !found {
-				return PreparedExecution{}, errors.New("alarmd access: frozen consumer schedule unavailable")
-			}
-			readyAt, err := frozenConsumerReadyAt(
-				contractRef, requirement, window, schedule, minReadyDelay,
-				time.Duration(consumer.DownstreamExecutionReserveMilliSec)*time.Millisecond,
-				facts.QueryDelaySeconds,
-			)
+		for _, unit := range units {
+			requirement := unit.requirement
+			window := requirement.AbsoluteWindow(contractRef.Slot.EvaluationTime)
+			// The provider is asked from earlier for an event count (its
+			// requirement's lead); only the window is accepted. A query asked a
+			// step apart is asked for, and accepts, only the buckets that lie
+			// inside the window.
+			spec, err := execution.BuildPhysicalQuerySpec(execution.PhysicalQuerySpec{PlanFacts: facts,
+				LogicalWindow: window, ProviderRange: facts.RequestRange(requirement.ProviderWindow(contractRef.Slot.EvaluationTime)),
+				AcceptedRange:   facts.RequestRange(window),
+				RequiredColumns: append([]string(nil), requirement.RequiredColumns...), RealtimeItem: unit.realtimeItem})
 			if err != nil {
+				return PreparedExecution{}, fmt.Errorf("alarmd access: build physical query: %w", err)
+			}
+			if _, err := frozenRequirementReadyAt(requirement, window, minReadyDelay); err != nil {
 				return PreparedExecution{}, err
 			}
-			// Whether the consumer can run at all is decided on the frozen
-			// reserve, as the plan was built: a slow post-query tail on this
-			// worker never takes a consumer out of execution.
-			frozenCandidate := consumer.ConsumerDeadlineUnixMilli - consumer.DownstreamExecutionReserveMilliSec
-			if frozenCandidate <= readyAt && !allowExhaustedRecoveryBudget {
-				invalidRequirement.Consumers = append(invalidRequirement.Consumers, consumer)
-				continue
+			planned, exists := queriesByDigest[spec.Digest]
+			if !exists {
+				planned = &PlannedQuery{Spec: spec}
+				queriesByDigest[spec.Digest] = planned
 			}
-			candidate, fellBack := live.QueryDeadlineUnixMilli(consumer, contractRef.Slot.QueryGroup, readyAt)
-			if fellBack {
-				live.CountFallback(contractRef.Slot.QueryGroup, time.UnixMilli(readyAt))
+			validRequirement := requirement
+			validRequirement.Consumers = nil
+			invalidRequirement := requirement
+			invalidRequirement.Consumers = nil
+			for _, consumer := range requirement.Consumers {
+				schedule, found := schedules[consumer.Consumer.Plan]
+				if !found {
+					return PreparedExecution{}, errors.New("alarmd access: frozen consumer schedule unavailable")
+				}
+				readyAt, err := frozenConsumerReadyAt(
+					contractRef, requirement, window, schedule, minReadyDelay,
+					time.Duration(consumer.DownstreamExecutionReserveMilliSec)*time.Millisecond,
+					facts.QueryDelaySeconds,
+				)
+				if err != nil {
+					return PreparedExecution{}, err
+				}
+				// Whether the consumer can run at all is decided on the frozen
+				// reserve, as the plan was built: a slow post-query tail on this
+				// worker never takes a consumer out of execution.
+				frozenCandidate := consumer.ConsumerDeadlineUnixMilli - consumer.DownstreamExecutionReserveMilliSec
+				if frozenCandidate <= readyAt && !allowExhaustedRecoveryBudget {
+					invalidRequirement.Consumers = append(invalidRequirement.Consumers, consumer)
+					continue
+				}
+				candidate, fellBack := live.QueryDeadlineUnixMilli(consumer, contractRef.Slot.QueryGroup, readyAt)
+				if fellBack {
+					live.CountFallback(contractRef.Slot.QueryGroup, time.UnixMilli(readyAt))
+				}
+				validRequirement.Consumers = append(validRequirement.Consumers, consumer)
+				if planned.ReadyAtUnixMilli == 0 || readyAt < planned.ReadyAtUnixMilli {
+					planned.ReadyAtUnixMilli = readyAt
+				}
+				if planned.DeadlineUnixMilli == 0 || candidate < planned.DeadlineUnixMilli {
+					planned.DeadlineUnixMilli = candidate
+				}
+				if planned.FrozenDeadlineUnixMilli == 0 || frozenCandidate < planned.FrozenDeadlineUnixMilli {
+					planned.FrozenDeadlineUnixMilli = frozenCandidate
+				}
+				if planned.CompletionDeadlineUnixMilli == 0 || consumer.ConsumerDeadlineUnixMilli < planned.CompletionDeadlineUnixMilli {
+					planned.CompletionDeadlineUnixMilli = consumer.ConsumerDeadlineUnixMilli
+				}
 			}
-			validRequirement.Consumers = append(validRequirement.Consumers, consumer)
-			if planned.ReadyAtUnixMilli == 0 || readyAt < planned.ReadyAtUnixMilli {
-				planned.ReadyAtUnixMilli = readyAt
+			if len(validRequirement.Consumers) != 0 {
+				planned.Requirements = append(planned.Requirements, validRequirement)
 			}
-			if planned.DeadlineUnixMilli == 0 || candidate < planned.DeadlineUnixMilli {
-				planned.DeadlineUnixMilli = candidate
+			if len(invalidRequirement.Consumers) != 0 {
+				planned.ReadinessInvalidRequirements = append(planned.ReadinessInvalidRequirements, invalidRequirement)
 			}
-			if planned.FrozenDeadlineUnixMilli == 0 || frozenCandidate < planned.FrozenDeadlineUnixMilli {
-				planned.FrozenDeadlineUnixMilli = frozenCandidate
-			}
-			if planned.CompletionDeadlineUnixMilli == 0 || consumer.ConsumerDeadlineUnixMilli < planned.CompletionDeadlineUnixMilli {
-				planned.CompletionDeadlineUnixMilli = consumer.ConsumerDeadlineUnixMilli
-			}
-		}
-		if len(validRequirement.Consumers) != 0 {
-			planned.Requirements = append(planned.Requirements, validRequirement)
-		}
-		if len(invalidRequirement.Consumers) != 0 {
-			planned.ReadinessInvalidRequirements = append(planned.ReadinessInvalidRequirements, invalidRequirement)
 		}
 	}
 	queries := make([]PlannedQuery, 0, len(queriesByDigest))
@@ -1739,4 +1760,56 @@ func queryStrategies(query PlannedQuery) []string {
 	}
 	sort.Strings(strategies)
 	return strategies
+}
+
+// requirementUnit is one physical query a frozen requirement is read by:
+// the part of the requirement it serves, and the realtime item it is of.
+type requirementUnit struct {
+	requirement  execution.DataRequirement
+	realtimeItem *contract.RealtimeItemKey
+}
+
+// requirementUnits are the physical queries requirement is read by: the
+// requirement whole, for a queried group's; for a realtime group's, one for
+// each Plan it is consumed by, in the order of its consumers, serving that
+// Plan's consumers alone and named by its frozen item - each Plan of the
+// group reads the group's input through a physical query of its own (016
+// B3), and the control plane freezes every Plan of a group to
+// one requirement of their window (controlplane primaryRequirements). A
+// realtime requirement consumed by no Plan, by one not due, or by one
+// frozen without its item, is refused.
+func requirementUnits(frozen FrozenPlan, requirement execution.DataRequirement, facts execution.QueryPlanFacts) ([]requirementUnit, error) {
+	if facts.Provider != execution.ProviderRealtime {
+		return []requirementUnit{{requirement: requirement}}, nil
+	}
+	items := make(map[execution.PlanIdentity]*contract.RealtimeItemKey, len(frozen.DuePlans))
+	for _, due := range frozen.DuePlans {
+		items[due.Identity] = due.RealtimeItem
+	}
+	var units []requirementUnit
+	byPlan := make(map[execution.PlanIdentity]int)
+	for _, consumer := range requirement.Consumers {
+		plan := consumer.Consumer.Plan
+		index, seen := byPlan[plan]
+		if !seen {
+			item, due := items[plan]
+			switch {
+			case !due:
+				return nil, fmt.Errorf("alarmd access: realtime requirement %s is consumed by a Plan not due", requirement.RequirementID)
+			case item == nil:
+				return nil, fmt.Errorf("alarmd access: realtime Plan %+v is frozen without its item", plan)
+			}
+			own := *item
+			part := requirement
+			part.Consumers = nil
+			units = append(units, requirementUnit{requirement: part, realtimeItem: &own})
+			index = len(units) - 1
+			byPlan[plan] = index
+		}
+		units[index].requirement.Consumers = append(units[index].requirement.Consumers, consumer)
+	}
+	if len(units) == 0 {
+		return nil, fmt.Errorf("alarmd access: realtime requirement %s is consumed by no Plan", requirement.RequirementID)
+	}
+	return units, nil
 }

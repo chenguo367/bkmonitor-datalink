@@ -121,8 +121,8 @@ type BuildRequest struct {
 	// observed set was first found absent (PENDING_REMOVAL.AbsentSince). Nil
 	// means no grace history.
 	PreviousDispositions []ObjectDisposition
-	// Now is the round's clock, what an absence is measured against. Zero
-	// means the wall clock.
+	// Now is the round's clock, what an absence is measured against and what
+	// a REAL_TIME item waiting for its channel is. Zero means the wall clock.
 	Now time.Time
 	// WriterHoldsLastGood is the writer's statement, made about the very
 	// active set this observation read (SourceChangeSignal.HoldsLastGoodFor),
@@ -135,6 +135,10 @@ type BuildRequest struct {
 	// MultiDetect is whether this round admits the Plans of items detected
 	// over several inputs. The zero value admits none.
 	MultiDetect MultiDetectAdmission
+	// Realtime is what this round knows of the realtime input: whether it is
+	// admitted, and the channel records. The zero value reads every REAL_TIME
+	// item as it was read before the realtime path: polled.
+	Realtime RealtimeInput
 }
 
 // AbsenceGracePeriod is how long a LastGood strategy absent from the
@@ -520,6 +524,10 @@ type Catalog struct {
 	SnapshotRevision execution.SnapshotRevision
 	QueryGroups      []QueryGroup
 	Dispositions     []ObjectDisposition
+	// realtimeMissingAt is the earliest a REAL_TIME item polled as pending
+	// turns missing, zero when none is pending: a round that would reuse
+	// this Catalog past it builds instead, so the note moves on time.
+	realtimeMissingAt time.Time
 	// RetainedStaleRevisions counts the last-good Plans this build did not
 	// retain because their persisted facts no longer hold under this binary,
 	// under either refusal. Zero on every build within one release.
@@ -621,6 +629,10 @@ type CatalogRetention struct {
 func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	if request.Planner == nil || request.Strategies == nil {
 		return Catalog{}, errors.New("alarmd controlplane: incomplete catalog build request")
+	}
+	now := request.Now
+	if now.IsZero() {
+		now = time.Now()
 	}
 	planner, compilerIdentity, err := compilerForRound(request.Planner)
 	if err != nil {
@@ -746,7 +758,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			catalog.Dispositions = append(catalog.Dispositions, disposition)
 			continue
 		}
-		candidate, err := request.Cache.build(ctx, planner, source, request.OutputProtocol, request.TargetSources, request.NoDataPolicy)
+		candidate, err := request.Cache.build(ctx, planner, source, request.OutputProtocol, request.TargetSources, request.NoDataPolicy, now)
 		recordGlobal(source, candidate)
 		if err != nil {
 			if len(candidate.dispositions) > 0 {
@@ -784,10 +796,29 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionConfigRejected, Reason: "DUPLICATE_STRATEGY_IDENTITY"})
 			continue
 		}
-		if err := addPlan(candidate.facts, candidate.plan); err != nil {
+		facts, plan, notes := candidate.facts, candidate.plan, []ObjectDisposition(nil)
+		if candidate.realtime != nil {
+			// Which way a REAL_TIME item is read is this round's: in process
+			// when its channel has applied it under an admitted input, polled
+			// as before otherwise, with why (016 section 5.4).
+			route, err := request.Realtime.route(source.Identity, candidate.realtime, candidate.facts, now)
+			if err != nil {
+				return Catalog{}, err
+			}
+			if route.realtime {
+				facts, plan = route.facts, route.plan
+			} else {
+				notes = append(notes, realtimePolledNote(source.SourceID, route))
+				if !route.missingAt.IsZero() && (catalog.realtimeMissingAt.IsZero() || route.missingAt.Before(catalog.realtimeMissingAt)) {
+					catalog.realtimeMissingAt = route.missingAt
+				}
+			}
+		}
+		if err := addPlan(facts, plan); err != nil {
 			return Catalog{}, err
 		}
 		catalog.Dispositions = append(catalog.Dispositions, candidate.dispositions...)
+		catalog.Dispositions = append(catalog.Dispositions, notes...)
 		catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionAccepted})
 	}
 	// Reaching this point means the upstream strategy id list was read
@@ -800,10 +831,6 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// moment it was first found absent travels on the disposition, so every
 	// round of the grace publishes the same audit and the rounds inside it
 	// are UNCHANGED; a removal that served no grace carries no moment.
-	now := request.Now
-	if now.IsZero() {
-		now = time.Now()
-	}
 	absentSince := indexAbsentSince(request.PreviousDispositions)
 	// An active set read whole and empty is a list like any other, and every
 	// strategy is absent from it. It used to be held without a time bound as
@@ -996,14 +1023,15 @@ func (cache *CandidateCache) beginRound(protocol, compiler, sources, noDataPolic
 // earlier round compiled the same document. Errors are cached with the
 // candidate: a document the compiler rejects is rejected the same way every
 // round, and recompiling it each time only to reject it again is the cost
-// this cache exists to remove.
-func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, protocol string, sources TargetSources, policy NoDataPolicy) (sourceCandidate, error) {
+// this cache exists to remove. now is the round's clock; a candidate keeps
+// the one it was first built in.
+func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, protocol string, sources TargetSources, policy NoDataPolicy, now time.Time) (sourceCandidate, error) {
 	if cache == nil {
-		return buildCandidate(ctx, planner, source, protocol, sources, policy)
+		return buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	}
 	digest, err := strategyDigest(source)
 	if err != nil {
-		return buildCandidate(ctx, planner, source, protocol, sources, policy)
+		return buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	}
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -1014,7 +1042,7 @@ func (cache *CandidateCache) build(ctx context.Context, planner PrimaryQueryComp
 		cache.reused++
 		return entry.candidate, entry.err
 	}
-	candidate, err := buildCandidate(ctx, planner, source, protocol, sources, policy)
+	candidate, err := buildCandidate(ctx, planner, source, protocol, sources, policy, now)
 	cache.entries[digest] = cachedCandidate{candidate: candidate, err: err}
 	cache.compiled++
 	return candidate, err
@@ -1251,9 +1279,13 @@ type sourceCandidate struct {
 	// Decided by the round and not here, so the candidate cache keeps the
 	// compiled Plan whichever way the next round's admission goes.
 	multiDetect string
+	// realtime is what a REAL_TIME item's document compiles to beside its
+	// polled Plan, nil for any other item. Which way the item is read is the
+	// round's (BuildRequest.Realtime), for the same reason as multiDetect.
+	realtime *realtimeCandidate
 }
 
-func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, outputProtocol string, sources TargetSources, policy NoDataPolicy) (sourceCandidate, error) {
+func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source SourceStrategy, outputProtocol string, sources TargetSources, policy NoDataPolicy, now time.Time) (sourceCandidate, error) {
 	candidate := sourceCandidate{}
 	targetPlanDocument := compileTargetPlanDocument(source)
 	if targetPlanDocument.refusal != nil {
@@ -1519,6 +1551,11 @@ func buildCandidate(ctx context.Context, planner PrimaryQueryCompiler, source So
 		RequirementTemplates: compiledInputs.requirements, QueryPlans: compiledInputs.queryPlans,
 		DataUnitFacts: compiled.DataUnitFacts,
 	}
+	realtime, err := compileRealtimeCandidate(source, item, candidate.plan, now)
+	if err != nil {
+		return sourceCandidate{}, err
+	}
+	candidate.realtime = realtime
 	candidate.dispositions = append(candidate.dispositions, dispositions...)
 	if priorityIgnored {
 		candidate.dispositions = append(candidate.dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionConfigNoted, Reason: ReasonPriorityIgnored})

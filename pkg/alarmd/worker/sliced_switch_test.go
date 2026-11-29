@@ -181,12 +181,64 @@ func prefixChainShape(t *testing.T) inputslice.Shape {
 // split however the Slot reads: it fails out of time once, the slice read last
 // the Slot after (deferLeaf), and read last and still without room, that Slot
 // is refused for its leaves by name, INPUT_SLICE_LEAVES_EXHAUSTED, not failed
-// out of time round after round; the next counts the shape voided (015 C2
-// section 4.8).
+// out of time round after round (015 C2 section 4.8). Its shape is not
+// dropped: compacted for the next read, the root's empty slices fold into the
+// root's rest, which no read within the Slot could (MakeRoom), and the Slot
+// after has room for the split. It completes with the provider still timing
+// the slice out, its shape kept within the leaves a Slot starts in, and none
+// voided (015 C2 section 4.9).
 func TestATimeoutSplitWithNoRoomToMakeIsRefusedForItsLeaves(t *testing.T) {
+	fixture := noRoomFixture(t, false)
+	request := windowedRequest()
+	refusedForLeaves(t, fixture, request)
+	result, err := fixture.coordinator.Execute(context.Background(), request)
+	if reason, refused := worker.InputSliceRefusal(err); refused {
+		t.Fatalf("the Slot after the refusal refused %s: its shape compacted has room for the split", reason)
+	}
+	if err != nil || !result.Completed || result.QueryAvailability != execution.QueryAvailabilityAvailable {
+		t.Fatalf("the Slot after the refusal: result=%+v err=%v, want it completed, the slice split in place", result, err)
+	}
+	if result.Usage.InputSliceShapeVoidedMaxLeaves != 0 || result.Usage.InputSliceShapeKeptAfterRefusal != 1 {
+		t.Fatalf("the Slot after the refusal counts %d shapes voided and %d kept after a refusal, want none and one: the refused one "+
+			"was compacted, not dropped", result.Usage.InputSliceShapeVoidedMaxLeaves, result.Usage.InputSliceShapeKeptAfterRefusal)
+	}
+	if kept := worker.SliceMemory(fixture.coordinator).LeavesMax; kept > uint64(inputslice.MaxLeaves-3) {
+		t.Fatalf("the Slot after the refusal keeps a shape of %d leaves, past the %d a Slot starts in", kept, inputslice.MaxLeaves-3)
+	}
+}
+
+// The same tree with a series under every slice of the root as well, only
+// the splits' rests empty: nothing the Slot read is an empty slice a split
+// keeps apart, so a refused Slot's tree compacted for the next read has no
+// room for the split either, and kept, the next read would be refused for it
+// again. It is dropped: the Slot after starts in slices counted and counts
+// the shape voided once (015 C2 sections 4.8 and 4.9).
+func TestATimeoutSplitItsDataAloneLeavesNoRoomForDropsTheShape(t *testing.T) {
+	fixture := noRoomFixture(t, true)
+	request := windowedRequest()
+	refusedForLeaves(t, fixture, request)
+	fixture.source.mu.Lock()
+	fixture.source.timeoutBySize = false
+	fixture.source.mu.Unlock()
+	result, err := fixture.coordinator.Execute(context.Background(), request)
+	if err != nil || !result.Completed || result.Usage.InputSliceShapeVoidedMaxLeaves != 1 || result.Usage.InputSliceShapeKeptAfterRefusal != 0 {
+		t.Fatalf("the Slot after the refusal: result=%+v err=%v, want it completed and the refused shape counted voided once, kept none",
+			result, err)
+	}
+}
+
+// noRoomFixture is a Query Group remembered in prefixChainShape, a series in
+// every slice of h's split but h's own "ho", every slice of ho's but "hos",
+// and thirty under "hos", a read of thirteen or more out of time - with
+// underRoot, a series in every slice of the root's split but "h" too.
+func noRoomFixture(t *testing.T, underRoot bool) *slicedFixture {
+	t.Helper()
 	const alphabet = "-.0123456789:_abcdefghijklmnopqrstuvwxyz"
 	var series []slicedSeries
 	for index := 0; index < len(alphabet); index++ {
+		if c := alphabet[index]; underRoot && c != 'h' {
+			series = append(series, slicedSeries{host: string(c) + "z", padding: 1 << 10})
+		}
 		if c := alphabet[index]; c != 'o' {
 			series = append(series, slicedSeries{host: "h" + string(c) + "x", padding: 1 << 10})
 		}
@@ -203,6 +255,15 @@ func TestATimeoutSplitWithNoRoomToMakeIsRefusedForItsLeaves(t *testing.T) {
 	request := windowedRequest()
 	worker.RememberSliceShapeForTest(fixture.coordinator, request.Contract.Slot.QueryGroup, request.Contract.QueryRevision,
 		[]string{"host"}, prefixChainShape(t), 121, uint64(len(series))<<10, uint64(len(series)))
+	return fixture
+}
+
+// refusedForLeaves runs the two Slots of noRoomFixture before its shape is
+// compacted or dropped: the first at 121 leaves failed out of time, the slice
+// read last next, and the one reading it last refused
+// INPUT_SLICE_LEAVES_EXHAUSTED.
+func refusedForLeaves(t *testing.T, fixture *slicedFixture, request execution.SlotExecutionRequest) {
+	t.Helper()
 	result, err := fixture.coordinator.Execute(context.Background(), request)
 	if reason, refused := worker.InputSliceRefusal(err); err == nil || refused || reason != "" {
 		t.Fatalf("the first Slot at 121 leaves: result=%+v err=%v, want it failed out of time, the slice read last next", result, err)
@@ -210,13 +271,6 @@ func TestATimeoutSplitWithNoRoomToMakeIsRefusedForItsLeaves(t *testing.T) {
 	result, err = fixture.coordinator.Execute(context.Background(), request)
 	if reason, ok := worker.InputSliceRefusal(err); !ok || reason != contract.ReasonInputSliceLeavesExhausted {
 		t.Fatalf("the Slot reading the slice last: result=%+v err=%v, want it refused %s", result, err, contract.ReasonInputSliceLeavesExhausted)
-	}
-	fixture.source.mu.Lock()
-	fixture.source.timeoutBySize = false
-	fixture.source.mu.Unlock()
-	result, err = fixture.coordinator.Execute(context.Background(), request)
-	if err != nil || !result.Completed || result.Usage.InputSliceShapeVoidedMaxLeaves != 1 {
-		t.Fatalf("the Slot after the refusal: result=%+v err=%v, want it completed and the refused shape counted voided once", result, err)
 	}
 }
 

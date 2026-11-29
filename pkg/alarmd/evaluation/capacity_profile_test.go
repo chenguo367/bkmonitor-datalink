@@ -186,7 +186,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 					point.Levels = append(point.Levels, execution.StateLevelFact{LevelID: level.Definition().LevelID, DetectFingerprint: level.Fingerprints().Detect, Result: execution.LevelFactAnomalous})
 				}
 				candidate := append(history, point)
-				encoded, e := json.Marshal(map[string]any{"schema": "alarmd-runtime-state-v2", "identity": req.State.Items[0].Identity, "blob_revision": 1, "apply_version": version, "mutation_digest": "capacity", "last_event_time": point.SourceTime, "levels": levelMutations, "history": candidate})
+				encoded, e := capacityRuntimeRecord(req.State.Items[0].Identity, version, levelMutations, candidate)
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -200,7 +200,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 			for i := range history {
 				history[i].SourceTime = int64(1000020 - (len(history)-i)*60)
 			}
-			raw, err = json.Marshal(map[string]any{"schema": "alarmd-runtime-state-v2", "identity": req.State.Items[0].Identity, "blob_revision": 1, "apply_version": version, "mutation_digest": "capacity", "last_event_time": history[len(history)-1].SourceTime, "levels": levelMutations, "history": history})
+			raw, err = capacityRuntimeRecord(req.State.Items[0].Identity, version, levelMutations, history)
 			if err != nil || len(raw) > cfg.Limits.Codec.MaxEncodedBytes {
 				t.Fatalf("invalid final input: %v bytes=%d", err, len(raw))
 			}
@@ -211,7 +211,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 			}
 			// Its refusal said, not passed over: a store that did not open is
 			// no store to load from.
-			store, err := state.NewExecutionStore(state.ExecutionStoreOptions{Prefix: "capacity", Router: router, MaxValueBytes: cfg.Limits.Codec.MaxEncodedBytes, MaxItemsPerCall: cfg.Limits.Store.MaxKeysPerBatch, MinTTL: time.Minute, MaxTTL: time.Hour, RestartMargin: time.Minute})
+			store, err := state.NewExecutionStore(state.ExecutionStoreOptions{Prefix: "capacity", Router: router, MaxValueBytes: cfg.Limits.Codec.MaxEncodedBytes, MaxItemsPerCall: cfg.Limits.Store.MaxKeysPerBatch, MinTTL: cfg.Redis.MinTTL.Duration(), MaxTTL: cfg.Redis.MaxTTL.Duration(), RestartMargin: cfg.Redis.RestartMargin.Duration()})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -227,10 +227,6 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 			// shared in the fixture; output mutations remain owned separately.
 			requests := make([]execution.EvaluationRequest, 100)
 			backend.values = make(map[string][]byte, 100)
-			var envelope map[string]json.RawMessage
-			if err := json.Unmarshal(raw, &envelope); err != nil {
-				t.Fatal(err)
-			}
 			for n := range requests {
 				one := req
 				host, _ := json.Marshal(fmt.Sprintf("%03d", n) + strings.Repeat("h", dimensionBytes-3))
@@ -266,11 +262,7 @@ func TestCapacityProfileLegalSeries(t *testing.T) {
 				}
 				one.State.Items = append([]execution.RuntimeStateView(nil), req.State.Items...)
 				one.State.Items[0].Identity.SeriesIdentityDigest = series
-				envelope["identity"], err = json.Marshal(one.State.Items[0].Identity)
-				if err != nil {
-					t.Fatal(err)
-				}
-				wire, err := json.Marshal(envelope)
+				wire, err := capacityRuntimeRecord(one.State.Items[0].Identity, version, levelMutations, history)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -382,4 +374,21 @@ func capacityCompiled(t *testing.T, windowSize uint32, levelCount int) *strategy
 		t.Fatalf("compile terminal=%+v", r.PlanTerminal())
 	}
 	return plan
+}
+
+// capacityRuntimeRecord is the runtime record the profile's store holds for
+// identity: its levels processed through the last point of history, framed as
+// the execution store frames a record it writes (state.EncodeRuntimeRecordForTest),
+// at blob revision 1 - the bytes LoadRuntime reads back.
+func capacityRuntimeRecord(identity execution.StateKeyIdentity, version execution.ApplyVersion,
+	levels []execution.RuntimeLevelStateMutation, history []execution.StateHistoryPoint) ([]byte, error) {
+	processed := make([]execution.RuntimeLevelStateMutation, len(levels))
+	copy(processed, levels)
+	if len(history) > 0 {
+		for i := range processed {
+			processed[i].LastProcessedEventTime = history[len(history)-1].SourceTime
+		}
+	}
+	return state.EncodeRuntimeRecordForTest(execution.StateMutation{Identity: identity, ApplyVersion: version,
+		MutationDigest: "capacity", Levels: processed, Points: history}, 1)
 }

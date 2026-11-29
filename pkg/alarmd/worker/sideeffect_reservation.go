@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"slices"
+	"sync/atomic"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -28,16 +29,26 @@ func (counts effectCounts) plus(other effectCounts) effectCounts {
 // admitEffects judges what the Slot holds in hand with delta added against
 // its per-Slot caps and, when they hold it, adds delta, in one step: two
 // merges into one Slot are never both judged on counts holding neither. It
-// returns the counts judged, delta included either way.
-func (stream *streamedExecution) admitEffects(delta effectCounts, budget ProvisionalBudget) (effectCounts, error) {
+// returns the counts judged, delta included either way, and, refused,
+// whether they held a window of this stream's handed and not yet written
+// (inflightEffects), which gives its counts back as it is written
+// (writtenEffects): the merge is judged again once it has landed
+// (mergeMeasuredOnce). That is read with the counts, under their lock: read
+// after them, a window written in between was not in flight any longer,
+// and the merge stood refused on counts it no longer held.
+func (stream *streamedExecution) admitEffects(delta effectCounts, budget ProvisionalBudget) (effectCounts, bool, error) {
+	var lane *pipeLane
+	if pipe := stream.applyPipeNow(); pipe != nil {
+		lane = pipe.lane(stream.producer)
+	}
 	stream.effectsMu.Lock()
 	defer stream.effectsMu.Unlock()
 	count := stream.effects.plus(delta)
 	if err := checkEffectCounts(count, budget); err != nil {
-		return count, err
+		return count, lane != nil && lane.inflightEffects != (effectCounts{}), err
 	}
 	stream.effects, stream.ownEffects = count, stream.ownEffects.plus(delta)
-	return count, nil
+	return count, false, nil
 }
 
 // addEffects adds what the pool took for the Slot beyond the caps' judgement.
@@ -206,6 +217,11 @@ func (stream *streamedExecution) mergeMeasured(ctx context.Context, next executi
 	return stream.mergeMeasuredOnce(ctx, next, measured, true)
 }
 
+// capRefusedForTest, set only by cases, is told, on the merging stream, each
+// time a merge's first judgement against the per-Slot caps refuses it, before
+// the merge decides whether to judge it again.
+var capRefusedForTest atomic.Pointer[func(stream *streamedExecution)]
+
 // errCapBehindBarrier is a merge of one of k consumers past a per-Slot cap,
 // judged again behind the Slot's barrier (mergeMeasured).
 var errCapBehindBarrier = errors.New("alarmd worker: a merge past the Slot's caps is judged again behind its barrier")
@@ -251,7 +267,10 @@ func (stream *streamedExecution) mergeMeasuredOnce(ctx context.Context, next exe
 	// facts instead of the shared usage. Admitted, the counts are the
 	// Slot's at once (admitEffects), and given back if the pool refuses.
 	slotBudget := stream.coordinator.slotBudget()
-	count, err := stream.admitEffects(delta, slotBudget)
+	count, inFlight, err := stream.admitEffects(delta, slotBudget)
+	if note := capRefusedForTest.Load(); note != nil && err != nil {
+		(*note)(stream)
+	}
 	if err != nil && stream.sideBySide() && !behind {
 		// The counts are every consumer's windows: the lock is let go, and
 		// the cap judged again with all of them landed.
@@ -260,14 +279,15 @@ func (stream *streamedExecution) mergeMeasuredOnce(ctx context.Context, next exe
 			return errCapBehindBarrier
 		}
 	}
-	if err != nil && stream.inflightEffects() != (effectCounts{}) {
+	if err != nil && inFlight {
 		// The counts are the windows in hand: one written, one filled. With
-		// a window still being written, the cap is judged again once it has
-		// landed and given its counts back.
+		// a window still being written as they were judged - written since
+		// or not - the cap is judged again once it has landed and given its
+		// counts back.
 		if drainErr := stream.drainApply(ctx); drainErr != nil {
 			return drainErr
 		}
-		count, err = stream.admitEffects(delta, slotBudget)
+		count, _, err = stream.admitEffects(delta, slotBudget)
 	}
 	if err != nil {
 		var exceeded *provisionalBudgetExceededError

@@ -582,6 +582,10 @@ type DuePlan struct {
 	NoDataCarry                 *NoDataCarry
 	CompletionDeadlineUnixMilli int64
 	PartialCapabilities         []LevelPartialCapability
+	// RealtimeItem is the realtime item a realtime Plan judges
+	// (contract.RealtimeItemV2.Item), nil for every other Plan: what its
+	// physical query is its own by (PhysicalQuerySpec.RealtimeItem).
+	RealtimeItem *contract.RealtimeItemKey
 	// LevelContractRefs are the Level contract references the Control
 	// Leader published with the Plan, derived from the same compilation
 	// that produced its StateGeneration: what the Plan's records were and
@@ -2747,7 +2751,7 @@ func (result EvaluationResult) Validate(request EvaluationRequest) error {
 		default:
 			return errors.New("alarmd execution: invalid plan disposition")
 		}
-		if err := validateDegradedGuardCoverage(input, planResult, request.State, request.Gaps); err != nil {
+		if err := validateDegradedGuardCoverage(input, plan, planResult, request.State, request.Gaps); err != nil {
 			return err
 		}
 		for _, stateResult := range planResult.StateResults {
@@ -5153,6 +5157,9 @@ type SlotBudgetUsage struct {
 	InputSliceShapeFolded               uint64
 	InputSliceShapeLeafCapReached       uint64
 	InputSliceShapeSwitchedToSuffix     uint64
+	InputSliceShapeKeptAfterRefusal     uint64
+	InputSliceShapeRoomMadeForSize      uint64
+	InputSliceShapeDeferredForSize      uint64
 	// InputSliceCutOn is where the dimension this Slot's starting slices
 	// were cut on came from (observability.InputSliceCutOnSources), empty
 	// for a Slot not started in slices counted.

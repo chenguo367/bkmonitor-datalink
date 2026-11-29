@@ -324,6 +324,15 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	if err := reconciler.ConfigureMultiDetectAdmission(multiDetect.admission); err != nil {
 		return nil, err
 	}
+	// REAL_TIME items are read in process only when their channel has
+	// applied them under an admitted realtime input; the records are read
+	// each round with the strategies (realtimeInputRound).
+	if controlClient != nil {
+		realtimeInput := newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix)
+		if err := reconciler.ConfigureRealtimeInput(realtimeInput.read); err != nil {
+			return nil, err
+		}
+	}
 	// A cutover stamps each rewritten timeline's revision on the Query
 	// Group's Assignment record in the same script (decision-016 batch 4);
 	// both live on the runtime Redis, and the catalog learns the record

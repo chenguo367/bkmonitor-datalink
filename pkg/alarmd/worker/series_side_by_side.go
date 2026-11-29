@@ -11,6 +11,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
 // seriesEvaluation is one series of a preflight batch prepared for its
@@ -78,6 +80,44 @@ func (stream *streamedExecution) mergeResumedSeries(ctx context.Context, entry c
 	return nil
 }
 
+// seriesEvaluationHeader is header as a series of stateItems, of kind, is
+// evaluated under at the decision: the effective time facts prepared
+// judged again, by legacy, only if they no longer hold at decision, and
+// bound. prepared is the facts prepared again, nil when they held - given
+// back even when binding them fails, for the caller to keep. It reads and
+// writes no Slot: the Slot and an early judgement of a realtime point
+// decide a series' effective time by the same code (016 B5 4b).
+func seriesEvaluationHeader(ctx context.Context, header execution.InternalExecutionHeader, legacy strategy.EffectiveTimeProvider,
+	effective map[execution.ConsumerRef]strategy.EffectiveTimeFact, decision int64, stateItems []execution.StatePreflightItem,
+	kind execution.SeriesKind) (execution.InternalExecutionHeader, map[execution.ConsumerRef]strategy.EffectiveTimeFact, error) {
+	var prepared map[execution.ConsumerRef]strategy.EffectiveTimeFact
+	if !effectiveFactsHoldAt(effective, decision) {
+		var err error
+		prepared, err = PrepareEffectiveTimeFacts(ctx, header, legacy, decision)
+		if err != nil {
+			return execution.InternalExecutionHeader{}, nil, fmt.Errorf("alarmd worker: prepare EffectiveTime facts at the decision: %w", err)
+		}
+		effective = prepared
+	}
+	evaluationHeader, err := bindAlwaysEffectiveTimeFacts(header, stateItems, effective, kind)
+	if err != nil {
+		return execution.InternalExecutionHeader{}, prepared, fmt.Errorf("alarmd worker: bind series EffectiveTime facts: %w", err)
+	}
+	evaluationHeader.DecisionTime = decision
+	return evaluationHeader, prepared, nil
+}
+
+// seriesRequest is a series' evaluation request: its header, inputs and
+// loaded State, the Slot's loaded markers, its host overlay and its
+// primary query's named outputs. The Slot and an early judgement of a
+// realtime point make it alike (016 B5 4b).
+func seriesRequest(header execution.InternalExecutionHeader, inputs []execution.SeriesEvaluationInputRequest,
+	loaded execution.StatePreflightResult, gaps execution.GapLoadResult, hostOverlay map[string]json.RawMessage,
+	namedOutputs *execution.NamedOutputRecords) execution.EvaluationRequest {
+	return execution.EvaluationRequest{Header: header, Inputs: inputs, State: loaded, Gaps: gaps, HostOverlay: hostOverlay,
+		NamedOutputs: namedOutputs}
+}
+
 // prepareSeriesEvaluation makes one series' request, on the Slot's goroutine
 // and in the batch's order: the effective time at the decision, the record
 // ids its window reads, and the open alert set. A window the record ids would
@@ -97,19 +137,14 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	stream.sharedMu.Lock()
 	effective := stream.effective
 	stream.sharedMu.Unlock()
-	if !effectiveFactsHoldAt(effective, decision) {
-		prepared, err := PrepareEffectiveTimeFacts(ctx, stream.header, stream.coordinator.ports.EffectiveTime, decision)
-		if err != nil {
-			return nil, fmt.Errorf("alarmd worker: prepare EffectiveTime facts at the decision: %w", err)
-		}
-		effective = prepared
+	evaluationHeader, prepared, err := seriesEvaluationHeader(ctx, stream.header, stream.coordinator.ports.EffectiveTime, effective,
+		decision, job.stateItems, entry.kind())
+	if prepared != nil {
 		stream.addShared(func() { stream.effective = prepared })
 	}
-	evaluationHeader, err := bindAlwaysEffectiveTimeFacts(stream.header, job.stateItems, effective, entry.kind())
 	if err != nil {
-		return nil, fmt.Errorf("alarmd worker: bind series EffectiveTime facts: %w", err)
+		return nil, err
 	}
-	evaluationHeader.DecisionTime = decision
 	// The window that evaluates the series is the one that reads its ids:
 	// derived here, once a point, and gone when the window lands. A cut
 	// needs every series before this one merged, and this one's Plan in
@@ -123,8 +158,8 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	if err := stream.materializeRecordIDs(ctx, entry.position, inputs); err != nil {
 		return nil, err
 	}
-	job.request = execution.EvaluationRequest{Header: evaluationHeader, Inputs: inputs, State: job.loaded, Gaps: stream.gaps,
-		HostOverlay: stream.hostOverlays[due.Identity][series], NamedOutputs: stream.primaryNamedOutputs(inputs)}
+	job.request = seriesRequest(evaluationHeader, inputs, job.loaded, stream.gaps, stream.hostOverlays[due.Identity][series],
+		primaryNamedOutputs(stream.namedOutputs, inputs))
 	// Told before the evaluation, so the strategy is in the copy's next read
 	// even if no record of this round asks about it. The constructor requires
 	// the port; the guard is for tests that build the struct.

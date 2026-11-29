@@ -71,6 +71,13 @@ type ObservedContractFreezer interface {
 	FreezeObservedSlotContract(context.Context, execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error)
 }
 
+// ContractPeeker is a catalog that seals a Slot's contract as FreezeSlotContract does and observes nothing doing it
+// (controlplane.RedisCatalogRuntime.PeekSlotContractFact): what a Slot asked about ahead of its Runner is sealed by,
+// since every freeze reports the frozen Plan generation stage's observations once a Slot (016 B5, B6).
+type ContractPeeker interface {
+	PeekSlotContractFact(context.Context, execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error)
+}
+
 // FreezeSupplement freezes the Slot at at again as Next froze it: the
 // Schedule Segment that covers it, its due Plans, the contract the catalog
 // freezes for them, the boundaries every Slot carries, and the content and

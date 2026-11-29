@@ -1292,6 +1292,16 @@ func normalizeRangeDistanceFacts(facts *RangeDistanceFacts) *RangeDistanceFacts 
 	return &normalized
 }
 
+// InputSliceValuesFacts is one listing of a Query Group's dimension values
+// asked at its cold start (015 C2 section 4.9, (d)): how it came out
+// (InputSliceValuesOutcomes), what it cut the starting slices by
+// (InputSliceValuesCuts), and how long it took.
+type InputSliceValuesFacts struct {
+	Outcome string
+	Cut     string
+	Seconds float64
+}
+
 type ReplayExpiryFacts struct {
 	Reason                    string
 	Distance                  uint32
@@ -3109,7 +3119,10 @@ type Observation struct {
 	CapacityBudget    CapacityBudget
 	CapacityRejection *CapacityRejectionFacts
 	SlotBudgetUsage   *SlotBudgetUsageFacts
-	SlotTiming        *SlotTimingFacts
+	// SliceAttempt is a failed attempt's slices, flat on its line
+	// (SliceAttemptFacts).
+	SliceAttempt *SliceAttemptFacts
+	SlotTiming   *SlotTimingFacts
 	// FollowingSlot is the evaluation time of the Slot after this one, on a
 	// slot_completed line whose execution carried it; zero otherwise. With
 	// the trace's EvaluationTime it is the Query Group's own period.
@@ -3167,8 +3180,11 @@ type Observation struct {
 	ActiveQGSet          *ActiveQGSetFacts
 	ScheduleCutover      *ScheduleCutoverFacts
 	ReplayExpiry         *ReplayExpiryFacts
-	ReplayTakeover       *ReplayTakeoverFacts
-	SlotDiversion        *SlotDiversionFacts
+	// InputSliceValues is a listing of a Query Group's dimension values its
+	// cold start asked the provider for.
+	InputSliceValues *InputSliceValuesFacts
+	ReplayTakeover   *ReplayTakeoverFacts
+	SlotDiversion    *SlotDiversionFacts
 	// StateSuperseded is what one skip site left unwritten because a later
 	// Slot had written it, and is counted; SlotSuperseded is the attempt's
 	// series total on its completion line, and is not.
@@ -4342,6 +4358,9 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentState, StageSegmentRenewalFallback},
 	{ComponentAccess, StageQueryCompleted},
 	{ComponentAccess, StageInputSliceLetGo},
+	// A cold start's listing of dimension values: its own families
+	// (worker_input_slice_values_total, worker_input_slice_values_seconds).
+	{ComponentAccess, StageInputSliceValuesListed},
 	{ComponentAccess, StageQueryBudgetResolved},
 	{ComponentAccess, StageSlotReadinessArrival},
 	{ComponentEvaluation, StageEvaluationCompleted},

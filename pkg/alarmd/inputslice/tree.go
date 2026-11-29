@@ -677,6 +677,7 @@ func (tree *Tree) split(target *node, sample Sample, kind splitKind) ([]*node, e
 	created, err := tree.splitInto(target, children, dimension, kind)
 	if err == nil && switching {
 		tree.switched = true
+		tree.splits[len(tree.splits)-1].switching = true
 	}
 	return created, err
 }

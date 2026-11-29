@@ -144,6 +144,10 @@ var removedLabelValues = []struct {
 	{"catalog_objects", "disposition", "CONFIG_NORMALIZED", false},
 	{"catalog_withheld_objects", "disposition", "CONFIG_NORMALIZED", false},
 	{"fleet_checks", "code", "CONFIG_NORMALIZED", false},
+	// A noted object runs, and withheld counts what did not: CONFIG_NOTED
+	// objects are counted in catalog_noted_objects by reason instead. The
+	// word is still the disposition everywhere else.
+	{"catalog_withheld_objects", "disposition", "CONFIG_NOTED", true},
 	// A dynamic group whose writer states it empty is a normal empty answer
 	// (decision-017 section 4, the E ruling); nothing holds the read back a
 	// writer cycle or as a share of groups emptying (user, 10-08). The words

@@ -84,7 +84,7 @@ func (stream *streamedExecution) primaryDimensionsOf(entry preparedSeries) (map[
 	} else if consumers := stream.prepared.consumersByPlan[entry.due.Identity]; len(consumers) != 0 {
 		inputs := stream.completionInputs
 		for _, requirement := range stream.prepared.requirementsByConsumer[consumers[0]] {
-			binding, err := stream.completedBinding(consumers[0], entry.identity, requirement, inputs.physical, inputs.bindings)
+			binding, err := stream.inputReader().completedBinding(consumers[0], entry.identity, requirement, inputs.physical, inputs.bindings)
 			if err == nil {
 				first = append(first, binding)
 			}
@@ -371,6 +371,22 @@ func (stream *streamedExecution) noteAnswerTruncation(binding execution.NamedInp
 		stream.answerTruncated = map[execution.PlanIdentity]bool{}
 	}
 	stream.answerTruncated[binding.Consumer.Plan] = true
+}
+
+// noteNoDataWithheld marks the binding's Plan when the binding is a primary
+// input and its physical query says the Plan judges no absence this round.
+func (stream *streamedExecution) noteNoDataWithheld(binding execution.NamedInputBinding, route execution.ProviderRouteFacts) {
+	if binding.Role != execution.InputRolePrimary || route.NoDataWithheld == "" {
+		return
+	}
+	stream.sharedMu.Lock()
+	defer stream.sharedMu.Unlock()
+	if stream.noDataWithheld == nil {
+		stream.noDataWithheld = map[execution.PlanIdentity]string{}
+	}
+	if stream.noDataWithheld[binding.Consumer.Plan] == "" {
+		stream.noDataWithheld[binding.Consumer.Plan] = route.NoDataWithheld
+	}
 }
 
 // noDataCompleteness is whether this Slot saw the whole period for one Plan.

@@ -48,6 +48,20 @@ func SetBarrierAskedForTest(t testing.TB, note func()) {
 	t.Cleanup(func() { barrierAskedForTest.Store(before) })
 }
 
+// SetCapRefusedForTest tells note, until t ends, each time a merge's first
+// judgement against the per-Slot caps refuses it, before the merge decides
+// whether to judge it again; inFlight says, each time it is asked, whether
+// the merging stream holds a window handed to be written and not written yet
+// (inflightEffects).
+func SetCapRefusedForTest(t testing.TB, note func(inFlight func() bool)) {
+	t.Helper()
+	hook := func(stream *streamedExecution) {
+		note(func() bool { return stream.inflightEffects() != (effectCounts{}) })
+	}
+	before := capRefusedForTest.Swap(&hook)
+	t.Cleanup(func() { capRefusedForTest.Store(before) })
+}
+
 // SetSlicesBySubstreamForTest tells note, until t ends, how many slices each
 // consumer of a Slot consumed, and how many barriers they held, as its
 // consumers end.

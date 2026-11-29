@@ -68,6 +68,9 @@ type slicedSeries struct {
 	host    string
 	padding int
 	cloud   string
+	// zone is a third label, written only when set: a dimension of one value
+	// beside cloud's (sliced_long_prefix_test.go).
+	zone string
 }
 
 // digest is the series' identity, a function of its sliced value alone.
@@ -207,7 +210,7 @@ type slicedSource struct {
 func (source *slicedSource) holding(slice execution.InputSlice) int {
 	count := 0
 	for _, series := range source.series {
-		if in, err := slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud}); err == nil && in {
+		if in, err := slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud, "zone": series.zone}); err == nil && in {
 			count++
 		}
 	}
@@ -335,7 +338,7 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 			break
 		}
 		if !source.ignoreSlice {
-			in, err := request.Slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud})
+			in, err := request.Slice.Matches(map[string]string{"host": series.host, "cloud": series.cloud, "zone": series.zone})
 			if err != nil {
 				return execution.QueryExecutionCompletion{}, err
 			}
@@ -351,6 +354,9 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 			"padding": json.RawMessage(`"` + strings.Repeat("p", series.padding) + `"`)}
 		if series.cloud != "" {
 			dimensions["cloud"], _ = json.Marshal(series.cloud)
+		}
+		if series.zone != "" {
+			dimensions["zone"], _ = json.Marshal(series.zone)
 		}
 		dataset := execution.NewDataset([]contract.CanonicalRecordV2{{
 			RecordID: derivedTestRecordID(), SourceTime: 1_788_000_000, BusinessID: "2",
@@ -419,7 +425,8 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 		source.mu.Unlock()
 	}
 	if completeness == execution.CompletenessPartial {
-		physical.PartialEvidence = &execution.PartialEvidence{Kind: execution.PartialEvidenceOmissionStable, Version: 1,
+		// A polled slice's evidence: no Level registered to prove from it.
+		physical.PartialEvidence = &execution.PartialEvidence{Kind: execution.PartialEvidenceOmissionStable, Version: unregisteredEvidenceVersion,
 			EvidenceDigest: strings.Repeat("d", 64), OmissionOnly: true, ReturnedRecordsStable: true}
 	}
 	if source.targetMissing {
@@ -462,6 +469,10 @@ type slicedFixture struct {
 	source       *slicedSource
 	coordinator  *worker.SlotExecutionCoordinator
 	observations *[]observability.Observation
+	// listing, when set, is how build's source lists a Query Group's
+	// dimension values (execution.DimensionValuesSource); unset, it lists
+	// none, as a source of a provider that cannot.
+	listing func(ctx context.Context, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
 	// queryPermits is the process's query permits build gives the
 	// coordinator: none set, two slices read at once (one ahead); two, one.
 	queryPermits int
@@ -503,8 +514,12 @@ func (fixture *slicedFixture) build(t *testing.T, replaced worker.Ports, maxStat
 	if fixture.counts != nil {
 		counts = fixture.counts
 	}
+	var query execution.QueryExecutionSource = fixture.source
+	if fixture.listing != nil {
+		query = listingSlicedSource{slicedSource: fixture.source, list: fixture.listing}
+	}
 	coordinator, err := worker.NewSlotExecutionCoordinator(worker.Ports{OpenAlerts: ports, Finalization: ports,
-		Activation: replaced.Activation, Query: fixture.source, Sequencer: ports, Evaluator: replaced.Evaluator, Admission: ports,
+		Activation: replaced.Activation, Query: query, Sequencer: ports, Evaluator: replaced.Evaluator, Admission: ports,
 		GapGuard: replaced.GapGuard, NoData: worker.SharedNoDataStore, Hosts: worker.SharedHostBusiness,
 		Events: replaced.Events, State: replaced.State, Progress: ports, ExecutionEvidence: newMemoryEvidenceStore(), SlotCounts: counts,
 		Observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {

@@ -297,8 +297,11 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// what it says per strategy is in the dispositions already.
 			// LastGoodIdentityChanged is a build count like
 			// RetainedStaleRevisions, for the same reason.
+			// realtimeMissingAt is when the round that built it must build
+			// again rather than reuse it (a pending REAL_TIME item turning
+			// missing): the reconciler reads it, nothing persists it.
 			neither: []string{"ObservationID", "SnapshotRevision", "Dispositions", "RetainedStaleRevisions", "LastGoodIdentityChanged",
-				"Retention", "ObjectRetention", "GlobalStrategies"},
+				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt"},
 		},
 		reflect.TypeOf(controlplane.QueryGroup{}): {
 			execution: []string{"Identity", "QueryPlan", "MembershipDigest", "ScheduleRevision"},

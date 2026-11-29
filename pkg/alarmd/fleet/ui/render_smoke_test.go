@@ -1752,8 +1752,8 @@ console.log('EXPECTED HINT empty :: ' + textOf(store['expectedHint']));
 // A source with one refused group and one normalized group: the hint holds
 // the first and says the second runs wider than written.
 ctx.renderSource({listed: 5, accepted: 4, objects: {ACCEPTED: 4, CONFIG_REJECTED: 1, CONFIG_NOTED: 2}, change_signal_present: true,
-  withheld: [{disposition: 'CONFIG_NOTED', reason: 'EFFECTIVE_TIME_RANGE_INVALID', count: 2, samples: []},
-             {disposition: 'CONFIG_REJECTED', reason: 'LEVEL_INVALID', count: 1, samples: []}]}, 4);
+  withheld: [{disposition: 'CONFIG_REJECTED', reason: 'LEVEL_INVALID', count: 1, samples: []}],
+  noted: [{disposition: 'CONFIG_NOTED', reason: 'EFFECTIVE_TIME_RANGE_INVALID', count: 2, samples: []}]}, 4);
 console.log('EXPECTED HINT noted :: ' + textOf(store['expectedHint']));
 ctx.renderSource(data.health.source, 0);
 ctx.openCheck = 'OBSERVATION_GAP';

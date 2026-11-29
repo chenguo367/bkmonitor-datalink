@@ -235,6 +235,11 @@ func (stream *streamedExecution) decideNoDataRound(
 	if config == nil {
 		return noDataRound{outcome: nodata.OutcomeNone}, nil
 	}
+	// Its realtime channel not in effect: nothing of its no-data is judged
+	// or written, its open absences left as they are (016 section 5.4).
+	if stream.noDataWithheld[due.Identity] != "" {
+		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
+	}
 	identity := due.NoDataIdentity()
 	snapshot, found := stream.noData.Find(identity)
 	if !found {

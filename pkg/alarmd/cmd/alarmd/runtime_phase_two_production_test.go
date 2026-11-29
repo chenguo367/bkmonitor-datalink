@@ -90,6 +90,14 @@ func TestProductionFrozenExecutionResolvesExactPersistedContract(t *testing.T) {
 	if err != nil || finalization.Mode != execution.FinalizationQueryRequired || finalization.Contract != contractRef {
 		t.Fatalf("ResolveFinalization() = %+v, %v", finalization, err)
 	}
+	// A contract peeked ahead of its Runner is resolved to the same Plans, sealed as a peek is - observing no freeze -
+	// and never frozen (016 B5, B6).
+	catalog.freezeCalls, catalog.peekCalls = 0, 0
+	peeked, err := resolver.ResolvePeekedFrozenPlan(context.Background(), contractRef)
+	if err != nil || catalog.peekCalls != 1 || catalog.freezeCalls != 0 || !reflect.DeepEqual(peeked, frozen) {
+		t.Fatalf("a peeked contract resolved to %+v err %v, sealed %d frozen %d; want the same Plans sealed once and frozen never",
+			peeked, err, catalog.peekCalls, catalog.freezeCalls)
+	}
 }
 
 func TestProductionFrozenExecutionResolvesEveryFrozenRequirementQueryFact(t *testing.T) {
@@ -773,6 +781,17 @@ type fakeFrozenCatalog struct {
 	freezeErr   error
 	readCalls   int
 	freezeCalls int
+	// peekCalls is the contracts sealed as a peek seals them (PeekSlotContractFact), apart from freezeCalls.
+	peekCalls int
+}
+
+func (catalog *fakeFrozenCatalog) PeekSlotContractFact(_ context.Context, request execution.FreezeSlotContractRequest) (execution.FrozenSlotContractFact, error) {
+	catalog.peekCalls++
+	catalog.request = request
+	if catalog.freezeErr != nil {
+		return execution.FrozenSlotContractFact{}, catalog.freezeErr
+	}
+	return catalog.fact, nil
 }
 
 func (catalog *fakeFrozenCatalog) ReadFrozenSchedule(

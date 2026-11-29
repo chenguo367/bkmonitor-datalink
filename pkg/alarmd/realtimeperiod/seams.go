@@ -18,6 +18,7 @@ package realtimeperiod
 
 import (
 	"context"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -61,11 +62,18 @@ const (
 	// buckets have taken; dropped, and the group's period read PARTIAL (016
 	// section 3.2).
 	AddOverQuota AddResult = "over_quota"
+	// AddNotHeld: of a group, or for a Plan, the buckets do not hold - the
+	// group let go of while its partitions were still read; dropped.
+	AddNotHeld AddResult = "not_held"
+	// AddPlanRevised: judged by the levels its only Plans had before they
+	// were held with another revision, as it was filed; dropped, the Plans
+	// reading its period PARTIAL.
+	AddPlanRevised AddResult = "plan_revised"
 )
 
 // AddResults is the closed set of AddResult.
 func AddResults() []AddResult {
-	return []AddResult{AddAccepted, AddLateAfterClose, AddReplaySkipped, AddOverQuota}
+	return []AddResult{AddAccepted, AddLateAfterClose, AddReplaySkipped, AddOverQuota, AddNotHeld, AddPlanRevised}
 }
 
 // TopicProgress is how far the reader of a topic has read each of its
@@ -79,18 +87,60 @@ type TopicProgress interface {
 	Progress(cluster, topic string) (partitions map[int32]realtimeinput.PartitionProgress, known bool)
 }
 
+// The PARTIAL reasons a Plan reads a period by the crosscheck of its
+// channel against the aggregate path (016 B4, ChannelCrosscheck): the
+// channel's phase not Ok, or its topic silent, while the aggregate path
+// holds points of the Plan's metric; or the crosscheck not answering.
+const (
+	PeriodPartialPhaseNotOKVMPresent  = "phase_not_ok_vm_present"
+	PeriodPartialTopicSilentVMPresent = "topic_silent_vm_present"
+	PeriodPartialCrosscheckFailed     = "crosscheck_failed"
+)
+
+// RealtimeGroupRef is a realtime Query Group as the crosscheck asks of it:
+// its identity, the tenant and business of its facts, its table, its
+// input's cluster and topic, and what its query header carries besides -
+// its space, whether it reads every business of its tenant, its timezone -
+// all from the group's own facts.
+type RealtimeGroupRef struct {
+	QueryGroup     execution.QueryGroupIdentity
+	TenantID       string
+	BusinessID     string
+	ResultTableID  string
+	Cluster        string
+	Topic          string
+	SpaceScope     string
+	GlobalBusiness bool
+	Timezone       string
+}
+
+// ChannelCrosscheck asks the aggregate path whether the points of a
+// period's metrics that did not arrive were there to arrive (016 B4). It
+// is asked of a period the group reads whole, at most once concluded a
+// period; partitions and known are what the period was closed by.
+type ChannelCrosscheck interface {
+	// PeriodPartial is, by metric, why the Plans reading it read the period
+	// PARTIAL, none for a metric read as usual. A retryAt not zero asks to
+	// be asked again then - after now, no later than the period's start and
+	// 150 s - and is honoured once a period: asked again and deferring
+	// again, every metric reads PeriodPartialCrosscheckFailed.
+	PeriodPartial(ctx context.Context, group RealtimeGroupRef, metrics []string, periodStart int64,
+		partitions map[int32]realtimeinput.PartitionProgress, known bool, now time.Time) (reasons map[string]string, retryAt time.Time)
+}
+
 // ChannelStates is what the channel records say of a realtime item as a
 // period closes: whether its channel has taken effect, so its absence is
 // judged (016 section 5.4, REALTIME_CHANNEL_PENDING).
 type ChannelStates interface {
-	// NoDataFrom is when, in Unix milliseconds, item of the tenant's result
-	// table is judged for no data from: its channel's applied_at and 90 s.
-	// known is false while it has not taken effect - no record for the
-	// table, the item not among its applied items, its source not resolved
-	// - and err is not nil when the record could not be read; either way no
-	// data is judged, and the two are counted apart. It reads the channel
-	// record from the store: ctx is the closing period's deadline, and the
-	// read is the control plane's (redisfailure.CallerControlPlane). The
-	// item is the Plan's own (contract.RealtimeItemV2.Item).
-	NoDataFrom(ctx context.Context, tenant, resultTableID string, item contract.RealtimeItemKey) (fromMillis int64, known bool, err error)
+	// NoDataFrom is when, in Unix milliseconds, each of items of the tenant's
+	// result table is judged for no data from: its channel's applied_at and
+	// 90 s. An item not in from has not taken effect - no record for the
+	// table, the item not among its applied items, its source not resolved -
+	// and err is not nil when the record could not be read; either way no
+	// data is judged, and the two are counted apart. A table's items are
+	// asked together, the table's record read once from the store: ctx is
+	// the closing period's deadline, and the read is the control plane's
+	// (redisfailure.CallerControlPlane). Each item is a Plan's own
+	// (contract.RealtimeItemV2.Item).
+	NoDataFrom(ctx context.Context, tenant, resultTableID string, items []contract.RealtimeItemKey) (from map[contract.RealtimeItemKey]int64, err error)
 }

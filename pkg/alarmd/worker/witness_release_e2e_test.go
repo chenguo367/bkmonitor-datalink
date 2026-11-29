@@ -206,9 +206,16 @@ func TestASlotLeavingItsMembersUnwrittenIsReadInTheSlicesOfOneWritingThem(t *tes
 	for round := 0; round < rounds; round++ {
 		at += 60
 		before := skipping.skippedSoFar()
-		skipped := witnessStep(t, "skipping", skipping, at)
 		written := witnessStep(t, "writing", writing, at)
 		sliced = max(sliced, written.Usage.InputSlices)
+		// Held beside its slices, the witnesses of the members it left
+		// unwritten took the Slot past its share while the same Slot writing
+		// them was read: no fixture failing, the claim.
+		skipped, err := skipping.execute(at, nil, nil, false)
+		if err != nil || !skipped.Completed {
+			t.Fatalf("round %d: the Slot leaving its members unwritten did not complete (%v) where the one writing them was read in %d slices, %d let go",
+				round+1, err, written.Usage.InputSlices, written.Usage.InputSlicesDiscarded)
+		}
 		t.Logf("round %d: skipping %d slices (%d let go), writing %d (%d let go), %d members left unwritten",
 			round+1, skipped.Usage.InputSlices, skipped.Usage.InputSlicesDiscarded, written.Usage.InputSlices,
 			written.Usage.InputSlicesDiscarded, skipping.skippedSoFar()-before)

@@ -247,7 +247,7 @@ func (bundle *phaseTwoWorkerBundle) catalogComposition() *controlplane.CatalogCo
 // controlSourceFleetFacts is what the fleet snapshot publishes. The ages
 // are absent, not zero, where unknown: a zero would read as just now.
 // sourceFactsOf is the round's composition in the fleet's terms: the
-// partition by disposition and every withheld record, with the source's
+// partition by disposition and every withheld and noted record, with the source's
 // change marker beside them.
 func sourceFactsOf(result phaseTwoControlRefreshResult, at time.Time) *fleet.SourceFacts {
 	composition := result.Composition
@@ -255,9 +255,12 @@ func sourceFactsOf(result phaseTwoControlRefreshResult, at time.Time) *fleet.Sou
 	for disposition, count := range composition.Objects {
 		objects[string(disposition)] = count
 	}
-	withheld := make([]fleet.WithheldObject, 0, len(composition.WithheldObjects))
-	capability := make([]fleet.CapabilityRecord, 0, len(composition.WithheldObjects))
-	for _, object := range composition.WithheldObjects {
+	// The noted records go with the withheld ones: the fleet files them under
+	// its notes, and a noted reason has a capability class like any other.
+	records := append(append([]controlplane.ObjectDisposition(nil), composition.WithheldObjects...), composition.NotedObjects...)
+	withheld := make([]fleet.WithheldObject, 0, len(records))
+	capability := make([]fleet.CapabilityRecord, 0, len(records))
+	for _, object := range records {
 		withheld = append(withheld, fleet.WithheldObject{StrategyID: object.SourceID, Scope: object.Scope,
 			LevelID: object.LevelID, Disposition: string(object.Disposition), Reason: object.Reason, FieldPath: object.FieldPath})
 		capability = append(capability, fleet.CapabilityRecord{StrategyID: object.SourceID, Disposition: string(object.Disposition),

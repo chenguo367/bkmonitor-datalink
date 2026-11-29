@@ -929,7 +929,7 @@ var EVIDENCE = {
   CAPABILITY_UNSUPPORTED: '展开按原因看：每组带服务端给的"这是什么 / 谁能处理 / 下一步"（words.kind ∈ DEPLOYMENT_PARAMETER 部署参数不够；BUILD_CAPABILITY 本构建不支持；WRITER_AHEAD 写入方超前于本构建；STRATEGY_DEFINITION 策略定义超出护栏；UNKNOWN_REASON 页面还没有说明）与策略样本、field_path。指标 catalog_withheld_objects{disposition="UNSUPPORTED_PHASE2_CAPABILITY",reason}，reason 原样显示不落 other',
   CAPABILITY_UNLISTED: '展开按原因看：这些原因同样被记为能力不支持，但不在本构建声明的能力缺口清单里（一个没人登记的新原因，或记错处置的缺陷），所以先算本服务的，每组带服务端给的说明与策略样本、field_path',
   CONFIG_REJECTED:       '展开按原因看策略样本与字段路径（field_path 是编译器拒绝的那个字段）；指标 catalog_withheld_objects{disposition="CONFIG_REJECTED",reason}',
-  CONFIG_NOTED:     '展开按原因看策略与级别，每组带服务端给的"实际怎么用 / 下一步"；指标 catalog_withheld_objects{disposition="CONFIG_NOTED",reason}（零也可读）',
+  CONFIG_NOTED:     '展开按原因看策略与级别，每组带服务端给的"实际怎么用 / 下一步"；指标 catalog_noted_objects{reason}（零也可读；这些策略照常检测，不在 catalog_withheld_objects 里）',
   CUTOVER_FAILING:       '展开这一行：最近一次激活失败原文、阶段/类别、连续轮数；日志 activation_failed（reason_code = 阶段/类别）',
   OWNERSHIP_SKEWED:      '副本表的"持有"列与"已运行"列（持有少的那个若比同构建的其它副本晚启动很久，就是中途重启过，原因看容器上一次退出）；Leader 的再平衡这一轮（计划/发出/暂停）在这一行的句子里；指标 worker_owned_query_groups{pod}、rebalance_gap、assignment_moves_total{reason=rebalance}、rebalance_paused_total{reason=set_unstable}',
   REPLICA_DEGRADED:      '展开按种类看是哪个副本；策略源过期的组直接带最近一次刷新失败的阶段与原文（下面组名后）；输出未就绪的组带该副本的未就绪时长、重试次数与最近一次失败原文；副本表里该副本的策略源/告警集合/平台设置时钟；依赖面板"告警输出"行',
@@ -3383,10 +3383,10 @@ function renderSource(source, expected, standing) {
   }
   // A noted item is not withheld: the strategy runs, with a note on its
   // configuration -- read otherwise than written, or a setting that cannot
-  // take effect. It gets its own verb, or the hint counts a running
-  // strategy among the held ones.
-  var held = withheld.filter(function (g) { return g.disposition !== 'CONFIG_NOTED'; });
-  var noted = withheld.filter(function (g) { return g.disposition === 'CONFIG_NOTED'; });
+  // take effect. The source files it under noted, beside the withheld, and
+  // it gets its own verb.
+  var held = withheld;
+  var noted = (source.noted || []);
   if (held.length) {
     parts.push('扣住 ' + held.map(function (g) { return g.count + ' 条 ' + g.disposition + '/' + g.reason; }).join('、'));
   }

@@ -161,7 +161,8 @@ func (stream *streamedExecution) noDataEndRound() noDataEndRound {
 		gap, found := stream.gaps.Find(execution.PlanGapIdentity{Plan: due.Identity, StateGeneration: due.StateGeneration})
 		gapOpen := found && gap.Status == execution.GapFound && len(gap.Scopes) > 0
 		plan := noDataEndPlan{loaded: loaded, present: map[execution.SeriesIdentityDigest]struct{}{},
-			complete: stream.noDataCompleteness(due) == execution.CompletenessFull && !stream.answerTruncated[due.Identity] && !gapOpen}
+			complete: stream.noDataCompleteness(due) == execution.CompletenessFull && !stream.answerTruncated[due.Identity] &&
+				stream.noDataWithheld[due.Identity] == "" && !gapOpen}
 		// The series the Slot decided a Level of, which the summary kept
 		// for this Plan because its index was read. A Slot's summary names
 		// a Plan once.

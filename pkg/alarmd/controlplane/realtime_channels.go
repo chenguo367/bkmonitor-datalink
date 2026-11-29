@@ -22,6 +22,7 @@ import (
 	"github.com/go-redis/redis/v8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 )
 
 // RealtimeChannelsSuffix names the strategy cache hash of realtime channels (design 006 C1): <prefix>.realtime_channels,
@@ -215,4 +216,124 @@ func decodeRealtimeChannel(name, text string) (RealtimeChannel, string, error) {
 		channel.AppliedAt = time.Unix(*value.AppliedAt, 0).UTC()
 	}
 	return channel, "", nil
+}
+
+// RealtimeNoDataGrace is how long after a channel's rules are read back as applied an item they cover is judged for no
+// data from (design 006 C4): the time the clean task takes to restart on the new rules and its output to start again.
+const RealtimeNoDataGrace = 90 * time.Second
+
+// RealtimeChannelFieldsReader reads fields of the channel hash.
+type RealtimeChannelFieldsReader interface {
+	HMGet(context.Context, string, ...string) *redis.SliceCmd
+}
+
+// RealtimeChannelStates says, of a realtime item, from when its absence is judged (realtimeperiod.ChannelStates): it
+// reads its table's one record and the hash's schema as the period closes, not the whole hash, and holds nothing between
+// reads.
+type RealtimeChannelStates struct {
+	reader RealtimeChannelFieldsReader
+	key    string
+}
+
+// NewRealtimeChannelStates reads the channel records of <prefix>.realtime_channels through reader.
+func NewRealtimeChannelStates(reader RealtimeChannelFieldsReader, prefix string) *RealtimeChannelStates {
+	return &RealtimeChannelStates{reader: reader, key: prefix + RealtimeChannelsSuffix}
+}
+
+// realtimeChannelStateError is a channel record that could not be read, with the outcome it is (RealtimeChannelReadResults).
+type realtimeChannelStateError struct {
+	result string
+	err    error
+}
+
+func (e *realtimeChannelStateError) Error() string {
+	return "alarmd controlplane: realtime channel state " + e.result + ": " + e.err.Error()
+}
+
+func (e *realtimeChannelStateError) Unwrap() error { return e.err }
+
+// RealtimeChannelStateResult is the outcome a NoDataFrom error names, one of RealtimeChannelReadResults; "" for nil.
+func RealtimeChannelStateResult(err error) string {
+	var state *realtimeChannelStateError
+	if errors.As(err, &state) {
+		return state.result
+	}
+	return ""
+}
+
+// readChannel is the tenant's result table's channel record, one HMGET of
+// the schema and the table's field, the control plane's: present is false
+// when the hash or the table's record is not there; err names a record that
+// could not be read - the read failing, the hash of another schema, the
+// record not decoding.
+func (states *RealtimeChannelStates) readChannel(ctx context.Context, tenant, resultTableID string) (RealtimeChannel, bool, error) {
+	ctx = redisfailure.WithCaller(ctx, redisfailure.CallerControlPlane)
+	field := tenant + realtimeChannelFieldSep + resultTableID
+	values, err := states.reader.HMGet(ctx, states.key, realtimeChannelsSchemaField, field).Result()
+	if err != nil {
+		return RealtimeChannel{}, false, &realtimeChannelStateError{result: RealtimeChannelsFailed, err: err}
+	}
+	if len(values) != 2 {
+		return RealtimeChannel{}, false, &realtimeChannelStateError{result: RealtimeChannelsFailed, err: fmt.Errorf("%d values for 2 fields", len(values))}
+	}
+	if values[0] == nil && values[1] == nil {
+		return RealtimeChannel{}, false, nil
+	}
+	if schema, _ := values[0].(string); schema != realtimeChannelsSchema {
+		return RealtimeChannel{}, false, &realtimeChannelStateError{result: RealtimeChannelsSchemaUnsupported, err: fmt.Errorf("__schema__ %v", values[0])}
+	}
+	text, present := values[1].(string)
+	if !present {
+		return RealtimeChannel{}, false, nil
+	}
+	channel, result, err := decodeRealtimeChannel(field, text)
+	if err != nil {
+		return RealtimeChannel{}, false, &realtimeChannelStateError{result: result, err: err}
+	}
+	return channel, true, nil
+}
+
+// RealtimeChannelPhaseOK is the phase of a channel whose clean task is running
+// as its record says (006 C4); any other phase is a channel not healthy.
+const RealtimeChannelPhaseOK = "Ok"
+
+// PhaseOK is whether the tenant's result table's channel record says phase
+// Ok. known is false when there is no record for the table, or no hash; err
+// names a record that could not be read, as NoDataFrom's does. One read, the
+// control plane's.
+func (states *RealtimeChannelStates) PhaseOK(ctx context.Context, tenant, resultTableID string) (bool, bool, error) {
+	channel, present, err := states.readChannel(ctx, tenant, resultTableID)
+	if err != nil || !present {
+		return false, false, err
+	}
+	return channel.Phase == RealtimeChannelPhaseOK, true, nil
+}
+
+// NoDataFrom is from when, in Unix milliseconds, each of items of the tenant's result table is judged for no data: its
+// channel's applied_at and RealtimeNoDataGrace, for an item the record covers by its strategy, item and query digest,
+// when the record names a resolved source and has been read back as applied. An item not in from has not taken effect -
+// no hash, no record for the table, the item not covered, the source not resolved, the rules not applied yet. err names
+// a record that could not be read: the read failing, the hash of another schema, the record not decoding. A table's
+// items are asked together, so its record is read once however many items a realtime Query Group holds; the read is
+// the control plane's.
+func (states *RealtimeChannelStates) NoDataFrom(ctx context.Context, tenant, resultTableID string, items []contract.RealtimeItemKey) (map[contract.RealtimeItemKey]int64, error) {
+	channel, present, err := states.readChannel(ctx, tenant, resultTableID)
+	if err != nil || !present {
+		return map[contract.RealtimeItemKey]int64{}, err
+	}
+	from := make(map[contract.RealtimeItemKey]int64, len(items))
+	if channel.SourceKind == contract.RealtimeSourceUnresolved || channel.AppliedAt.IsZero() {
+		return from, nil
+	}
+	applied := make(map[RealtimeItemRef]struct{}, len(channel.AppliedItems))
+	for _, item := range channel.AppliedItems {
+		applied[item] = struct{}{}
+	}
+	start := channel.AppliedAt.Add(RealtimeNoDataGrace).UnixMilli()
+	for _, item := range items {
+		if _, covered := applied[RealtimeItemRef{StrategyID: item.StrategyID, ItemID: item.ItemID, QueryMD5: item.QueryMD5}]; covered {
+			from[item] = start
+		}
+	}
+	return from, nil
 }

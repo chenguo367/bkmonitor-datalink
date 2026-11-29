@@ -50,6 +50,12 @@ type slotApply struct {
 	forced execution.PlanActivationResult
 
 	retryPendingReason execution.ReasonCode
+	// earlyWritten is the ABNORMAL events each Plan whose output was
+	// written wrote, by record id (noteWrittenAbnormal).
+	earlyWritten map[execution.PlanIdentity]map[string]string
+	// earlyResumed is the Plans that resumed series an earlier attempt
+	// applied (noteResumed).
+	earlyResumed map[execution.PlanIdentity]bool
 	// deterministicTerminalReason is the first deterministic refusal that
 	// ends a Plan by name: a State admission that will not take its writes,
 	// or an output the sink will not write. Either finishes the Slot as
@@ -638,6 +644,8 @@ func (apply *slotApply) applyPlanState(
 	// The members the round leaves unwritten - after the events, which they
 	// have none of - keep their State as it was, read through the segment;
 	// the census counts them not written.
+	// What this Plan wrote, against the events written early for it.
+	apply.noteWrittenAbnormal(plan, accepted, eventsByState)
 	apply.noteLeftMembers(due, landing, accepted, leaving, decided)
 	if len(accepted) > 0 {
 		rejectedApply, err := coordinator.applyState(ctx, request.Operation, request.Contract, request.OwnerFence, request.ContentScope, retention, horizon, accepted, acceptedBytes)
@@ -797,6 +805,7 @@ func (apply *slotApply) complete(
 			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason,
 		}, nil
 	}
+	apply.reportEarlyMismatches(query)
 	primary, err := execution.DeriveStreamingPrimaryInputFact(header, bindings)
 	if err != nil {
 		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: derive PRIMARY input fact: %w", err)

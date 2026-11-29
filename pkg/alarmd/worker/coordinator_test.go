@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/worker"
@@ -190,6 +192,68 @@ func TestSlotExecutionCoordinatorWritesASlotBeyondItsCapInWindows(t *testing.T) 
 		if observation.Stage == observability.StageResourceHard {
 			t.Fatalf("a Slot cut into windows reported a capacity rejection: %+v", observation)
 		}
+	}
+}
+
+// A merge past the per-Slot cap while a window is being written is judged
+// again once that window has landed: the window's counts are what took it
+// past. Written between the merge's judgement and its look at what is in
+// flight, the window had already given its counts back, and the merge was
+// refused on counts no longer held - its Slot cut in windows completed
+// EXECUTION_BUDGET_EXHAUSTED, the series after the first window replaced by a
+// gap, twice under the gate's load (11-28). So with the Slot's first window
+// held in flight until the second series' merge is refused, and let be
+// written before the merge decides: the merge is judged again, and the Slot
+// is written in its two windows and completes, as when the window lands late
+// (TestSlotExecutionCoordinatorWritesASlotBeyondItsCapInWindows).
+func TestAMergeRefusedOnAWindowWrittenBeforeItLooksIsJudgedAgain(t *testing.T) {
+	fixture := newFixtureWithBudget(t, worker.ProvisionalBudget{
+		MaxSeries: 100, MaxRetainedBytes: 1 << 20, MaxStateMutations: 1, MaxEvents: 1, MaxGapMutations: 1, StoreMaxItems: 8192,
+	})
+	fixture.ports.reverseStateReceipts = true
+	fixture.ports.firstEventWriteHeld = make(chan struct{})
+	var refused, refusedInFlight atomic.Int32
+	letWrite := sync.OnceFunc(func() { close(fixture.ports.firstEventWriteHeld) })
+	// Let go regardless at the test's deadline: a Slot that never refuses
+	// the merge is a failure of the count below, not a hang.
+	ended := make(chan struct{})
+	go func() {
+		select {
+		case <-testwait.Expired(t):
+		case <-ended:
+		}
+		letWrite()
+	}()
+	t.Cleanup(func() { close(ended) })
+	worker.SetCapRefusedForTest(t, func(inFlight func() bool) {
+		refused.Add(1)
+		if !inFlight() {
+			return
+		}
+		refusedInFlight.Add(1)
+		letWrite()
+		// On the merging stream: waited for here, by a loop on the test's
+		// deadline, not by testwait.Until, which fails t off its goroutine.
+		deadline := testwait.Deadline(t)
+		for inFlight() {
+			if time.Now().After(deadline) {
+				t.Errorf("the first window was not written by the test's deadline once let")
+				return
+			}
+			runtime.Gosched()
+		}
+	})
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if refusedInFlight.Load() != 1 {
+		t.Fatalf("merges refused %d times, %d with a window in flight; want the second series' refused once, its first window in flight",
+			refused.Load(), refusedInFlight.Load())
+	}
+	if err != nil || !result.Completed || result.ReasonCode == execution.ReasonCode(contract.ReasonExecutionBudgetExhausted) {
+		t.Fatalf("Execute() result=%+v error=%v, want the merge judged again and the Slot written in windows and completed", result, err)
+	}
+	if fixture.ports.eventCount != 2 || fixture.ports.stateApplyCalls != 2 || len(fixture.ports.eventBatches) != 2 {
+		t.Fatalf("events=%d in %d batches, State writes=%d; want one window per series", fixture.ports.eventCount,
+			len(fixture.ports.eventBatches), fixture.ports.stateApplyCalls)
 	}
 }
 
@@ -742,6 +806,10 @@ func TestSlotExecutionCoordinatorRequiresAdmissionBeforeNormalProgress(t *testin
 	}
 }
 
+// A PARTIAL PRIMARY no Level of the Plan can prove anything from - the
+// fixture's own, its evidence of a version its Level is not registered for,
+// as a polled query's is - is set aside as incomplete as it always was: no
+// State read, no evaluation, the gap guard written, the trace the same.
 func TestSlotExecutionCoordinatorPersistsDegradedGapBeforeEvents(t *testing.T) {
 	fixture := newFixture(t, true, "")
 	fixture.ports.degraded = true
@@ -764,6 +832,66 @@ func TestSlotExecutionCoordinatorPersistsDegradedGapBeforeEvents(t *testing.T) {
 	}
 	if queryObservation.Result != observability.ResultDegraded || queryObservation.ReasonCode != contract.ReasonQueryPartial {
 		t.Fatalf("query observation result=%q reason=%q", queryObservation.Result, queryObservation.ReasonCode)
+	}
+}
+
+// A PARTIAL PRIMARY whose evidence its Plan's Level is registered to prove
+// an abnormal outcome from is evaluated (016 B3b): its State read, its series
+// judged, its ABNORMAL and the proof it carries sent, with the gap guard for
+// the PARTIAL written before the event, and the Slot completed with its
+// partial gap.
+func TestSlotExecutionCoordinatorEvaluatesAProvablePartialUnderItsGuard(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.degraded, fixture.ports.degradedProvable = true, true
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	position := func(step string) int {
+		for index, traced := range *fixture.trace {
+			if traced == step {
+				return index
+			}
+		}
+		return -1
+	}
+	if fixture.ports.stateLoadCalls == 0 || position("evaluate") < 0 {
+		t.Fatalf("trace %v: a provable PARTIAL series was not read and evaluated", *fixture.trace)
+	}
+	if fixture.ports.eventCount != 1 || position("gap_before") < 0 || position("event_ack") < 0 || position("gap_before") > position("event_ack") {
+		t.Fatalf("events %d, trace %v: want the ABNORMAL sent after the guard for the PARTIAL", fixture.ports.eventCount, *fixture.trace)
+	}
+	if len(fixture.ports.gapMutations) == 0 || len(fixture.ports.gapMutations[0].Scopes) != 1 ||
+		fixture.ports.gapMutations[0].Scopes[0].ReasonCode != execution.ReasonCode(contract.ReasonQueryPartial) {
+		t.Fatalf("gap mutations %+v, want the guard held for QUERY_PARTIAL", fixture.ports.gapMutations)
+	}
+	if fixture.ports.lastProgress.Completion.Kind != execution.CompletionPartialGap {
+		t.Fatalf("completion=%q, want=%q", fixture.ports.lastProgress.Completion.Kind, execution.CompletionPartialGap)
+	}
+}
+
+// A provable PARTIAL PRIMARY under a Plan marker already open for another
+// reason is set aside as incomplete: its proofs would need the guard held for
+// the PARTIAL, which the stronger reason folds away, and the evaluation would
+// refuse it.
+func TestSlotExecutionCoordinatorSetsAsideAProvablePartialUnderAGuardHeldForAnotherReason(t *testing.T) {
+	fixture := newFixture(t, true, "")
+	fixture.ports.degraded, fixture.ports.degradedProvable = true, true
+	identity := execution.PlanGapIdentity{Plan: planIdentity(), StateGeneration: "state-v1"}
+	fixture.ports.activatedGapMarkers = map[execution.PlanGapIdentity]execution.GapGuardSnapshot{identity: {
+		Identity: identity, Status: execution.GapFound, MarkerRevision: 1, LastScheduleRevision: "plan-schedule-v1",
+		PersistedMutationDigest: "previous-gap", PersistedApplyVersion: execution.ApplyVersion{
+			StateApplyEpoch: 1, EvaluationTime: frozenContract().Slot.EvaluationTime - 60, SlotDigest: "previous-slot"},
+		Scopes: []execution.GapScopeState{{Status: execution.GapStatusGapped,
+			ReasonCode: execution.ReasonCode(contract.ReasonQueryTimeout), RequiredFullSlots: 1}},
+	}}
+	result, err := fixture.coordinator.Execute(context.Background(), slotRequest(execution.OperationNormal))
+	if err != nil || !result.Completed {
+		t.Fatalf("Execute() result=%+v error=%v", result, err)
+	}
+	if fixture.ports.stateLoadCalls != 0 || fixture.ports.eventCount != 0 {
+		t.Fatalf("state loads %d, events %d: a PARTIAL under a guard held for another reason was evaluated",
+			fixture.ports.stateLoadCalls, fixture.ports.eventCount)
 	}
 }
 
@@ -1464,6 +1592,10 @@ type recordingPorts struct {
 	// eventAckPlain makes a failed event_ack a plain error: neither a
 	// retryable dependency nor the sink's rejection.
 	eventAckPlain bool
+	// firstEventWriteHeld, when set, holds the first event write until it
+	// is closed: the Slot's first window stays in flight until a case lets
+	// it be written.
+	firstEventWriteHeld chan struct{}
 	// outputWrite, when set, is the count the fake sink reports for every
 	// batch, the way the real sink counts what a batch became.
 	outputWrite *observability.OutputWriteFacts
@@ -1479,8 +1611,17 @@ type recordingPorts struct {
 	// stateApplyAlreadyApplied makes every state write report that an earlier
 	// attempt had already written it, which is what a retry of a Slot whose
 	// first attempt got that far actually sees.
-	stateApplyAlreadyApplied    bool
-	degraded                    bool
+	stateApplyAlreadyApplied bool
+	degraded                 bool
+	// hostOverlays, when set, is every series batch's host overlays by Plan,
+	// as access admits a host CMDB places by id with another address.
+	hostOverlays map[execution.PlanIdentity]map[string]json.RawMessage
+	// degradedProvable makes the degraded input's PARTIAL evidence the
+	// version the fixture Plan's Level is registered for (016 B3b), so the
+	// worker evaluates it. Otherwise it is a version no Level is registered
+	// for - valid evidence no Level can prove anything from, as a polled
+	// query's is - and the input is set aside as incomplete.
+	degradedProvable            bool
 	completionCompleteness      execution.Completeness
 	wrongGapIdentity            bool
 	wrongStateAdmissionIdentity bool
@@ -1663,8 +1804,11 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 		input.Inputs[0].Disposition = execution.AccessDegraded
 		input.Inputs[0].ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
 		input.Inputs[0].PartialEvidence = &execution.PartialEvidence{
-			Kind: execution.PartialEvidenceOmissionStable, Version: 1, EvidenceDigest: strings.Repeat("d", 64),
+			Kind: execution.PartialEvidenceOmissionStable, Version: unregisteredEvidenceVersion, EvidenceDigest: strings.Repeat("d", 64),
 			OmissionOnly: true, ReturnedRecordsStable: true,
+		}
+		if ports.degradedProvable {
+			input.Inputs[0].PartialEvidence.Version = 1
 		}
 	}
 	degradedEvidence := input.Inputs[0].PartialEvidence
@@ -1790,7 +1934,7 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 		if err := consumer.ConsumeSeries(ctx, execution.SeriesExecutionBatch{
 			PhysicalQuery: "physical-query-1", QueryRevision: queryRevision,
 			CompletionRef: "provider-result-1", Dataset: seriesDataset, Inputs: []execution.NamedInputBinding{binding},
-			Delivery: batchDelivery,
+			Delivery: batchDelivery, HostOverlays: ports.hostOverlays,
 		}); err != nil {
 			return execution.QueryExecutionCompletion{}, err
 		}
@@ -2197,6 +2341,9 @@ func (ports *recordingPorts) lastTrace() string {
 }
 
 func (ports *recordingPorts) WriteBatch(ctx context.Context, events []contract.TriggerEventV1) error {
+	if ports.firstEventWriteHeld != nil && ports.eventAckCalls == 0 {
+		<-ports.firstEventWriteHeld
+	}
 	ports.record("event_ack")
 	ports.eventAckCalls++
 	ports.eventCount += len(events)
@@ -2479,6 +2626,13 @@ func validInternalExecution() execution.InternalExecution {
 		}},
 	}
 }
+
+// unregisteredEvidenceVersion is a PARTIAL evidence version no Level of the
+// fixture Plan is registered to prove from: the fixtures' PARTIAL inputs
+// carry it unless a case is about a provable PARTIAL (016 B3b), as a polled
+// query's evidence is one no polled Plan is registered for (its Levels
+// REQUIRES_FULL, controlplane levelPartialCapabilities).
+const unregisteredEvidenceVersion = 2
 
 func baseDuePlanAndRequirements() ([]execution.DuePlan, []execution.DataRequirement) {
 	plan := planIdentity()

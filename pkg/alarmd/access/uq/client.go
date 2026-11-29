@@ -1132,39 +1132,16 @@ func normalizeSeriesKeeping(spec execution.PhysicalQuerySpec, ref execution.Prov
 		}
 		dimensions[key] = encoded
 	}
-	var nullIdentityFields uint64
-	identityFields := make([]contract.DimensionFieldV2, 0, len(spec.PlanFacts.Normalization.DatasetContract.IdentityFields))
-	names := spec.PlanFacts.Normalization.DatasetContract.IdentityFields
-	if spec.PlanFacts.Normalization.DatasetContract.DynamicDimensions {
-		names = make([]string, 0, len(dimensions))
-		for name := range dimensions {
-			names = append(names, name)
-		}
-	}
-	for _, name := range names {
-		value, ok := dimensions[name]
-		if !ok {
-			value = nullDimension
-			dimensions[name] = value
-			nullIdentityFields++
-		}
-		identityFields = append(identityFields, contract.DimensionFieldV2{Name: name, Value: value})
-	}
-	// Canonical identity requires deterministic field order, independent of UQ column order.
-	for left := 0; left < len(identityFields); left++ {
-		for right := left + 1; right < len(identityFields); right++ {
-			if identityFields[right].Name < identityFields[left].Name {
-				identityFields[left], identityFields[right] = identityFields[right], identityFields[left]
-			}
-		}
-	}
-	// The identity keeps the canonical encoding of its fields: every record
-	// carries the same fields, and the series' delivery digest takes their
-	// encoding from here rather than making it again.
-	identity, err := contract.EncodeDimensionIdentityV2(spec.PlanFacts.TenantID, spec.PlanFacts.BusinessID, identityFields)
+	// The identity is the one every provider of the group derives
+	// (execution.DeriveSeriesIdentity). It keeps the canonical encoding of
+	// its fields: every record carries the same fields, and the series'
+	// delivery digest takes their encoding from here rather than making it
+	// again.
+	seriesIdentity, err := execution.DeriveSeriesIdentity(spec.PlanFacts, dimensions)
 	if err != nil {
 		return execution.ProviderSeriesBatch{}, none, nil, err
 	}
+	identityFields, identity, nullIdentityFields := seriesIdentity.Fields, seriesIdentity.Encoding, seriesIdentity.NullFields
 	dimensionDigest := identity.Digest
 	var dropped observability.PointDrops
 	records := make([]contract.CanonicalRecordV2, 0, len(source.Values))

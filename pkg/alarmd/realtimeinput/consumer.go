@@ -273,11 +273,20 @@ type Reader struct {
 	handle   func(Message)
 	counts   *Counts
 
+	// dispatch is held for reading by every message handed over and every partition placed, and for writing by
+	// Register, so a group registers between two messages of each partition and before any placing that reads From.
+	dispatch sync.RWMutex
+
 	mu       sync.Mutex
 	progress map[int32]*partitionState
 	open     map[int32]sarama.PartitionConsumer
 	wg       sync.WaitGroup
 	closed   bool
+	// stops are a catch-up's positions by partition (NewCatchUp), nil for a shared reader; results is how it read each
+	// partition so far, and done is closed once every one is read or failed.
+	stops   map[int32]Position
+	results map[int32]CatchUpResult
+	done    chan struct{}
 }
 
 // partitionState is how far a partition has been read and what was last confirmed of its end.
@@ -294,6 +303,11 @@ type partitionState struct {
 // NewReader opens a client on the cluster and reads every partition the topic has now. handle is called from one
 // goroutine per partition.
 func NewReader(cluster Cluster, clientID, topic string, from func() time.Time, handle func(Message), counts *Counts) (*Reader, error) {
+	return newReader(cluster, clientID, topic, from, handle, counts, nil)
+}
+
+func newReader(cluster Cluster, clientID, topic string, from func() time.Time, handle func(Message), counts *Counts,
+	stops map[int32]Position) (*Reader, error) {
 	config, err := ClientConfig(cluster, clientID)
 	if err != nil {
 		return nil, err
@@ -308,7 +322,8 @@ func NewReader(cluster Cluster, clientID, topic string, from func() time.Time, h
 		return nil, err
 	}
 	reader := &Reader{client: client, consumer: consumer, topic: topic, from: from, handle: handle, counts: counts,
-		progress: map[int32]*partitionState{}, open: map[int32]sarama.PartitionConsumer{}}
+		progress: map[int32]*partitionState{}, open: map[int32]sarama.PartitionConsumer{}, stops: stops,
+		results: map[int32]CatchUpResult{}, done: make(chan struct{})}
 	if err := reader.RefreshPartitions(); err != nil {
 		_ = reader.Close()
 		return nil, err
@@ -329,11 +344,30 @@ func (r *Reader) RefreshPartitions() error {
 		return fmt.Errorf("realtime input topic %q partitions: %w", r.topic, err)
 	}
 	sort.Slice(partitions, func(i, j int) bool { return partitions[i] < partitions[j] })
+	if r.stops != nil {
+		// A catch-up reads the partitions it was given, each placed once: one the topic no longer lists is failed.
+		listed := make(map[int32]bool, len(partitions))
+		for _, partition := range partitions {
+			listed[partition] = true
+		}
+		r.mu.Lock()
+		for partition := range r.stops {
+			if !listed[partition] {
+				r.finishLocked(partition, false)
+			}
+		}
+		r.mu.Unlock()
+	}
 	for _, partition := range partitions {
 		r.mu.Lock()
 		_, reading := r.open[partition]
 		closed := r.closed
+		_, given := r.stops[partition]
+		_, finished := r.results[partition]
 		r.mu.Unlock()
+		if r.stops != nil && (!given || finished) {
+			continue
+		}
 		if closed {
 			return nil
 		}
@@ -360,10 +394,15 @@ func (r *Reader) confirmEnd(partition int32) {
 }
 
 func (r *Reader) startPartition(partition int32) {
+	// Held from From until the partition is in the reading, so a group Register adds is in the time it is placed by.
+	r.dispatch.RLock()
+	defer r.dispatch.RUnlock()
 	from := r.from()
 	offset, gapFrom, newest, result := r.place(partition, from)
+	// A catch-up partition placed at its position or past it has nothing to read: the shared reader hands over from there.
+	atStop := r.stops != nil && result != SeekFailed && offset >= r.stops[partition].Next
 	var consumer sarama.PartitionConsumer
-	if result != SeekFailed {
+	if result != SeekFailed && !atStop {
 		var err error
 		if consumer, err = r.consumer.ConsumePartition(r.topic, partition, offset); err != nil {
 			consumer, result = nil, SeekFailed
@@ -398,6 +437,10 @@ func (r *Reader) startPartition(partition int32) {
 	}
 	// A partition whose placing failed is listed, not ready: a watermark over every partition waits for it.
 	r.progress[partition] = state
+	if r.stops != nil && consumer == nil {
+		// Read at once at its position, or failed: a catch-up places a partition once.
+		r.finishLocked(partition, atStop)
+	}
 	r.mu.Unlock()
 	if consumer != nil {
 		go r.supervise(partition, consumer)
@@ -422,12 +465,16 @@ func (r *Reader) supervise(partition int32, consumer sarama.PartitionConsumer) {
 	r.read(partition, consumer)
 	reason := <-reasons
 	r.mu.Lock()
-	ours := r.closed
+	// A catch-up that let the partition go at its position closed it itself.
+	ours := r.closed || r.results[partition].Read
 	if !ours && r.open[partition] == consumer {
 		delete(r.open, partition)
 		if state := r.progress[partition]; state != nil {
 			state.ready = false
 		}
+	}
+	if !ours && r.stops != nil {
+		r.finishLocked(partition, false)
 	}
 	r.mu.Unlock()
 	if !ours {
@@ -464,9 +511,26 @@ func (r *Reader) place(partition int32, from time.Time) (int64, time.Time, int64
 }
 
 func (r *Reader) read(partition int32, consumer sarama.PartitionConsumer) {
+	stop, catchUp := r.stops[partition]
+	reached := false
 	for message := range consumer.Messages() {
+		if reached {
+			// Let go of at its position: what the client had fetched beyond it is the shared reader's.
+			continue
+		}
+		if catchUp && message.Offset >= stop.Next {
+			reached = true
+			r.letGo(partition, consumer)
+			continue
+		}
 		rows, err := DecodeInner(message.Value)
 		r.counts.ObserveDecode(err)
+		// Handed over first, counted in the progress after, both under the dispatch a group registers against: a
+		// watermark taken while the rows are on their way to their buckets passes none of them, nor follows the wall
+		// clock past them as caught up, so the period of a message's earlier rows does not close by a later row of the
+		// same message before the earlier ones are filed.
+		r.dispatch.RLock()
+		r.handle(Message{Partition: partition, Offset: message.Offset, CreateTime: message.Timestamp, Rows: rows, Err: err})
 		r.mu.Lock()
 		state := r.progress[partition]
 		for _, row := range rows {
@@ -482,7 +546,39 @@ func (r *Reader) read(partition int32, consumer sarama.PartitionConsumer) {
 		// The fetch that returned the message also says the partition's high watermark.
 		state.next, state.high, state.confirmedAt = message.Offset+1, consumer.HighWaterMarkOffset(), time.Now()
 		r.mu.Unlock()
-		r.handle(Message{Partition: partition, Offset: message.Offset, CreateTime: message.Timestamp, Rows: rows, Err: err})
+		r.dispatch.RUnlock()
+		if catchUp && message.Offset+1 >= stop.Next {
+			// The next message is at the position: an idle partition is read here, not when a message past it comes.
+			reached = true
+			r.letGo(partition, consumer)
+		}
+	}
+}
+
+// letGo ends a catch-up partition at its position: read, out of the reading, its consumer closed.
+func (r *Reader) letGo(partition int32, consumer sarama.PartitionConsumer) {
+	r.mu.Lock()
+	r.finishLocked(partition, true)
+	if r.open[partition] == consumer {
+		delete(r.open, partition)
+	}
+	r.mu.Unlock()
+	consumer.AsyncClose()
+}
+
+// finishLocked records how a catch-up read a partition, once, with the latest event time it handed over, and closes done
+// once every partition it was given is read or failed. r.mu is held.
+func (r *Reader) finishLocked(partition int32, read bool) {
+	if _, finished := r.results[partition]; finished || r.stops == nil {
+		return
+	}
+	result := CatchUpResult{Read: read}
+	if state := r.progress[partition]; state != nil {
+		result.ReachedMs = state.maxEventTimeMs
+	}
+	r.results[partition] = result
+	if len(r.results) == len(r.stops) {
+		close(r.done)
 	}
 }
 
@@ -510,6 +606,72 @@ func (r *Reader) Progress(now time.Time, freshness time.Duration) map[int32]Part
 			copied.Gap = &gap
 		}
 		out[partition] = copied
+	}
+	return out
+}
+
+// Position is where a partition of a shared reader dispatches next as a group is registered on it (Register): the offset
+// of its next message, and the latest event time it has handed over. A group taken over is caught up to it (NewCatchUp).
+type Position struct {
+	Next           int64
+	MaxEventTimeMs int64
+}
+
+// Register runs add while no message of the reader is being handed over and no partition is being placed, and returns
+// where each placed partition dispatches next: every message before its Next was handed over before add ran, every one
+// from it on is handed over after. A partition not placed then - one appearing later, or placed again after the client
+// closed it - is not in it on purpose: it is placed by From, read as it is placed and so after add, which From answers
+// with the group add registered. A partition being placed as Register is called is waited for, and is in it. handle
+// must not call Register: Register waits for every handle in progress to return.
+func (r *Reader) Register(add func()) map[int32]Position {
+	r.dispatch.Lock()
+	defer r.dispatch.Unlock()
+	add()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[int32]Position, len(r.progress))
+	for partition, state := range r.progress {
+		if state.ready {
+			out[partition] = Position{Next: state.next, MaxEventTimeMs: state.maxEventTimeMs}
+		}
+	}
+	return out
+}
+
+// CatchUpResult is how a catch-up read a partition: Read once it reached the partition's position; failed otherwise,
+// its placing failed or the client closed it, with ReachedMs the latest event time it handed over (zero for none).
+type CatchUpResult struct {
+	Read      bool
+	ReachedMs int64
+}
+
+// NewCatchUp reads each partition of stops from the time from up to its position, for a group taken over while the
+// topic's shared reader reads ahead of it (016 B6), and lets the partition go there: the message at the position is the
+// shared reader's to hand over. A partition placed at its position or past it is read at once. A partition whose placing
+// fails, or that the client closes, is failed, not placed again: what it did not read is a coverage gap.
+func NewCatchUp(cluster Cluster, clientID, topic string, from time.Time, stops map[int32]Position, handle func(Message),
+	counts *Counts) (*Reader, error) {
+	given := make(map[int32]Position, len(stops))
+	for partition, position := range stops {
+		given[partition] = position
+	}
+	reader, err := newReader(cluster, clientID, topic, func() time.Time { return from }, handle, counts, given)
+	if err == nil && len(given) == 0 {
+		close(reader.done)
+	}
+	return reader, err
+}
+
+// Done is closed once a catch-up has read or failed every partition it was given; a shared reader's never is.
+func (r *Reader) Done() <-chan struct{} { return r.done }
+
+// CatchUp is how a catch-up has read each partition it was given, by partition: only those read or failed so far.
+func (r *Reader) CatchUp() map[int32]CatchUpResult {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make(map[int32]CatchUpResult, len(r.results))
+	for partition, result := range r.results {
+		out[partition] = result
 	}
 	return out
 }

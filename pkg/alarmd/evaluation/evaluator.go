@@ -44,6 +44,10 @@ type Evaluator struct {
 	// observeRecoveryHeld hears the recovery windows undecided rounds held
 	// in one Level's walk (WithMultiDetectRecoveryHeld).
 	observeRecoveryHeld func(end, inside uint32)
+	// observePartialUnavailable hears, per record of a provable PARTIAL
+	// round, the Levels whose point crossed short of their trigger and was
+	// written as a hole (partialRoundFacts).
+	observePartialUnavailable func(levels uint32)
 	// observeUndecided hears each undecided round of an item detected over
 	// several inputs, by why (WithMultiDetectUndecided).
 	observeUndecided func(reason observability.MultiDetectUndecidedReason)
@@ -96,6 +100,17 @@ func (e *Evaluator) WithDetectionSnapshots(observe func(states []string, result 
 // holding one within (inside). Heard where the walk is read rather than
 // carried on the series' result, which every series of a Slot keeps until
 // it ends. Nil hears nothing.
+// WithRealtimePartialUnavailableLevels has the Levels of a provable PARTIAL
+// round whose point crossed short of their trigger, written as a hole rather
+// than an anomaly (016 B3b, the second way), heard by observe, per record.
+// Nil hears nothing.
+func (e *Evaluator) WithRealtimePartialUnavailableLevels(observe func(levels uint32)) *Evaluator {
+	if e != nil {
+		e.observePartialUnavailable = observe
+	}
+	return e
+}
+
 func (e *Evaluator) WithMultiDetectRecoveryHeld(observe func(end, inside uint32)) *Evaluator {
 	if e != nil {
 		e.observeRecoveryHeld = observe
@@ -192,8 +207,10 @@ func (e *Evaluator) Evaluate(ctx context.Context, request execution.EvaluationRe
 // planGapRecoveryMutation is this Slot's recovery of the Plan's marker, for a
 // Slot that evaluated series. The gate is what a series-bearing Slot has to
 // show for itself: a state mutation, meaning at least one series carried its
-// round forward. A Slot with no series at all never reaches here at all -- the
-// worker's Slot wrap-up decides that one, on the Plan's inputs being whole.
+// round forward, or a round whose loads and inputs were whole though its
+// Levels froze for their own histories (wholeRound). A Slot with no series at
+// all never reaches here at all -- the worker's Slot wrap-up decides that one,
+// on the Plan's inputs being whole.
 //
 // The arithmetic is not repeated here. Both callers ask
 // execution.PlanGapRecoveryMutation, so "how far does one healthy Slot move a
@@ -207,6 +224,58 @@ func planGapRecoveryMutation(
 		return nil, nil
 	}
 	return execution.PlanGapRecoveryMutation(request.Header.Contract, due, request.Gaps)
+}
+
+// wholeRound says the round, under the Plan's gap marker, proposes no guard
+// of its own for due: every input it read for the Plan came back whole, none
+// completed empty where a point was asked (execution.RoundGapScopeReasons,
+// the guards the worker opens for a round short of one, over the Plan or one
+// of its Levels - the inputs cover its Levels exactly). A Level of such a
+// round that still could not compare - a ring ratio whose previous minute is
+// 0, which its history loader drops - froze for its own history, which is no
+// unknown round of the marker's: the marker guards the round whose input did
+// not come back, and windows are cut by time
+// (execution.PlanGapRecoveryMutation). Without a marker there is nothing it
+// recovers or hands over, and it is not asked.
+func wholeRound(inputs []execution.SeriesEvaluationInputRequest, due execution.DuePlan, gaps execution.GapLoadResult) bool {
+	if gap, found := gaps.Find(due.GapIdentity()); !found || gap.Status != execution.GapFound {
+		return false
+	}
+	var bindings []execution.NamedInputBinding
+	for _, input := range inputs {
+		bindings = append(bindings, input.Inputs...)
+	}
+	return len(execution.RoundGapScopeReasons(bindings, due.Identity)) == 0
+}
+
+// markerHandedOver is the Levels whose guard the Plan's gap marker holds and
+// a whole round brings down: the recovery the round ends with
+// (execution.PlanGapRecoveryMutation) clears every scope over the Level.
+func markerHandedOver(request execution.EvaluationRequest, due execution.DuePlan, whole bool) (map[uint32]bool, error) {
+	if !whole {
+		return nil, nil
+	}
+	recovery, err := execution.PlanGapRecoveryMutation(request.Header.Contract, due, request.Gaps)
+	if err != nil || recovery == nil {
+		return nil, err
+	}
+	cleared := make(map[execution.GapScope]bool, len(recovery.Scopes))
+	for _, scope := range recovery.Scopes {
+		cleared[scope.Scope] = scope.Kind == execution.GapClear
+	}
+	gap, _ := request.Gaps.Find(due.GapIdentity())
+	handed := make(map[uint32]bool)
+	for _, level := range due.CompiledPlan.Levels().All() {
+		id := level.Definition().LevelID
+		covered, all := false, true
+		for _, scope := range gap.Scopes {
+			if !scope.Scope.HasLevel || scope.Scope.LevelID == id {
+				covered, all = true, all && cleared[scope.Scope]
+			}
+		}
+		handed[id] = covered && all
+	}
+	return handed, nil
 }
 
 type recordResult struct {
@@ -319,7 +388,7 @@ type recordDetector func() ([]detect.LevelFact, []detect.ProjectedValue, error)
 // this same view: the Plan's Level requirements with view.History applied.
 // The record takes it instead of building the same window a second time, and
 // applies its own point to it, so it must be this view's and used once.
-func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.EvaluationRequest, due execution.DuePlan, record execution.RecordView, view execution.RuntimeStateView, guardConvergence map[uint32]bool, guardWindow *state.Window, sample *observability.SeriesSampleReservation, run recordDetector) (recordResult, error) {
+func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.EvaluationRequest, due execution.DuePlan, record execution.RecordView, view execution.RuntimeStateView, guardConvergence map[uint32]bool, guardWindow *state.Window, sample *observability.SeriesSampleReservation, partial bool, handedOver map[uint32]bool, run recordDetector) (recordResult, error) {
 	series := execution.SeriesIdentityDigest(record.DimensionIdentityDigest())
 	identity := execution.StateKeyIdentity{Plan: due.Identity, StateGeneration: due.StateGeneration, SeriesIdentityDigest: series}
 	if view.Identity != identity {
@@ -401,7 +470,11 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 		completeness := ""
 		if current, found := levelState(view, l.Definition().LevelID); found {
 			guarded := current.HistoryCompleteness == execution.HistoryGapped || current.HistoryCompleteness == execution.HistoryWarming
-			if guarded && current.GapReasonCode != "" {
+			// A guard whose Level was last written longer ago than its window
+			// spans (execution.LevelGuardLapsed) carries its reason no
+			// longer: the round says its own. Its completeness holds all the
+			// same, until the history converges below.
+			if guarded && current.GapReasonCode != "" && !execution.LevelGuardLapsed(due, current, record.SourceTime()) {
 				durableGuardReasons[l.Definition().LevelID] = current.GapReasonCode
 				durableGuardOrigins[l.Definition().LevelID] = current.ReasonOrigin()
 			}
@@ -577,6 +650,20 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 			}
 		}
 	}
+	// A provable PARTIAL round writes every Level GAPPED for its input, with
+	// the fact the round decided (016 B3b): an ABNORMAL Level its anomalous
+	// point - the history counts it - and the others their point unavailable
+	// (partialRoundFacts).
+	// partial is the series' own gate's (provablePartialRound): the PARTIAL
+	// PRIMARY let through only provable, and under a guard its proofs stand
+	// on - one decision for the series' every record.
+	if partial {
+		for _, outcome := range tr.LevelOutcomes {
+			if _, guarded := missingInputGuards[outcome.LevelID]; !guarded {
+				missingInputGuards[outcome.LevelID] = execution.ReasonCode(contract.ReasonQueryPartial)
+			}
+		}
+	}
 	alertOpen := seriesAlertOpen(request, due, record)
 	for i, o := range tr.LevelOutcomes {
 		kind := execution.LevelOutcomeKind(o.Result)
@@ -662,6 +749,9 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 			GuardTail:    guardTail, ReasonCarried: carried,
 			RecoveryWithheld: normalWithheld(kind, o, alertOpen)}.WithReasonOrigin(origin)
 	}
+	if partial {
+		partialRoundOutcomes(due, inputs(), outcomes)
+	}
 	// A Level of an item detected over several inputs writes every round it
 	// could not decide as a point it could not use, under a standing guard
 	// too, where any other Level writes only the round that raises its guard
@@ -685,6 +775,21 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 				}
 				break
 			}
+		}
+	}
+	// A guard the Plan's gap marker holds and this round brings down
+	// (markerHandedOver) goes to the Level's State with the reason the
+	// Level's UNKNOWN carries: a Level that advances writes it there under
+	// the guard (buildMutation), and one that froze for its own history - a
+	// ring ratio whose previous point is 0 - writes it here. Nothing else
+	// would hold that reason once the marker is gone.
+	for i, outcome := range tr.LevelOutcomes {
+		// Such a Level froze (StateFreeze, always for a reason it could not
+		// judge: an UNKNOWN), its round whole and proposing nothing: its
+		// outcome carries the guard's reason (guardStaysActive).
+		if _, written := missingInputGuards[outcome.LevelID]; !written && handedOver[outcome.LevelID] &&
+			outcome.StateDisposition != trigger.StateAdvance {
+			missingInputGuards[outcome.LevelID] = outcomes[i].ReasonCode
 		}
 	}
 	// A Level the trigger would advance while its outcome is UNKNOWN records
@@ -733,6 +838,13 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 	events, withoutMessage := keptEvents(tr, execution.RecordAnchor{RecordID: record.RecordID(), SourceTime: record.SourceTime()})
 	result := recordResult{outcomes: outcomes, gate: tr.RecoveryGate, coverage: coverage,
 		noDataEnds: e.noDataEndUpdates(request, due, record, view, tr.LevelOutcomes)}
+	if partial {
+		var holes uint32
+		facts, holes = partialRoundFacts(facts, outcomes)
+		if holes > 0 && e.observePartialUnavailable != nil {
+			e.observePartialUnavailable(holes)
+		}
+	}
 	if advance || len(missingInputGuards) > 0 {
 		mutation, err := buildMutation(request, due, record, view, facts, tr.LevelOutcomes, historyCompleteness,
 			durableGuards{reasons: durableGuardReasons, origins: durableGuardOrigins}, missingInputGuards)
@@ -900,7 +1012,10 @@ func (e *Evaluator) evaluateSeriesWith(
 		}
 		ordered[index] = input
 	}
-	primaryRecords, err := commonPrimaryRecords(ordered)
+	// A series whose PRIMARY came back PARTIAL, provably (016 B3b): read and
+	// judged, its Levels proving what they can (partialRoundOutcomes).
+	partial := provablePartialRound(due, ordered, gaps)
+	primaryRecords, err := commonPrimaryRecordsOf(ordered, partial)
 	if err != nil {
 		return execution.PlanEvaluationResult{}, err
 	}
@@ -932,6 +1047,15 @@ func (e *Evaluator) evaluateSeriesWith(
 	loaded := dispositionFromLoads(view, gaps, due)
 	if loaded.decided {
 		result.Disposition, result.ReasonCode = loaded.disposition, loaded.reason
+	}
+	// A round whose loads were whole and every input it read for the Plan
+	// came back whole is a healthy Slot for the marker, whatever its series
+	// write (wholeRound) - never a provable PARTIAL one, whose PRIMARY is
+	// PARTIAL; the Levels whose guard it brings down hand it to their State.
+	whole := !loaded.decided && wholeRound(ordered, due, gaps)
+	handedOver, err := markerHandedOver(legacy, due, whole)
+	if err != nil {
+		return execution.PlanEvaluationResult{}, err
 	}
 	var final *execution.StateEvaluation
 	var events []contract.TriggerEventV1
@@ -969,7 +1093,7 @@ func (e *Evaluator) evaluateSeriesWith(
 		if recordIndex == 0 && !e.rebuildGuardWindow {
 			reuse, guardWindow = guardWindow, nil
 		}
-		one, runErr := e.evaluateRecordWith(ctx, legacy, due, record, view, converged, reuse, sample, func() ([]detect.LevelFact, []detect.ProjectedValue, error) {
+		one, runErr := e.evaluateRecordWith(ctx, legacy, due, record, view, converged, reuse, sample, partial, handedOver, func() ([]detect.LevelFact, []detect.ProjectedValue, error) {
 			facts, projected, _, detectErr := e.detect.EvaluatePreparedSeriesRecord(ctx, prepared, ordered, record)
 			return facts, projected, detectErr
 		})
@@ -1019,7 +1143,13 @@ func (e *Evaluator) evaluateSeriesWith(
 		final.Class, final.NoData = class, first.Kind == execution.SeriesKindNoData
 		result.StateResults = []execution.StateEvaluation{*final}
 	}
-	if gapMutation, gapErr := planGapRecoveryMutation(legacy, due, len(result.StateResults) > 0); gapErr != nil {
+	// A PARTIAL round is no full Slot: it warms no guard, the worker's own
+	// guard statement covers it. A round that wrote no State is one all the
+	// same when its loads were whole and every input it read for the Plan
+	// came back whole: its Levels froze for their own histories, not for
+	// what the marker guards (wholeRound).
+	healthy := len(result.StateResults) > 0 || whole
+	if gapMutation, gapErr := planGapRecoveryMutation(legacy, due, healthy && !partial); gapErr != nil {
 		return execution.PlanEvaluationResult{}, gapErr
 	} else if gapMutation != nil {
 		result.GuardAfterState = []execution.PlanGapMutation{*gapMutation}
@@ -1038,6 +1168,11 @@ func (e *Evaluator) evaluateSeriesWith(
 				result.ReasonCarried, result.ReasonOrigin = outcome.ReasonCarried, outcome.ReasonOrigin()
 				break
 			}
+		}
+		// A PARTIAL round is decided degraded for its input even when every
+		// Level proved ABNORMAL.
+		if partial && result.Disposition == execution.PlanDecided {
+			result.Disposition, result.ReasonCode = execution.PlanDecidedDegraded, execution.ReasonCode(contract.ReasonQueryPartial)
 		}
 	}
 	return result, nil
@@ -1131,6 +1266,13 @@ func constrainedOutcomes(
 // cap, from its body bytes) and held (the coordinator's retained bytes); a
 // count per series bounded nothing those do not.
 func commonPrimaryRecords(inputs []execution.SeriesEvaluationInputRequest) ([]execution.RecordView, error) {
+	return commonPrimaryRecordsOf(inputs, false)
+}
+
+// commonPrimaryRecordsOf is commonPrimaryRecords for a round partial says is
+// a provable PARTIAL one (provablePartialRound): a PRIMARY come back PARTIAL
+// is read as one come back whole.
+func commonPrimaryRecordsOf(inputs []execution.SeriesEvaluationInputRequest, partial bool) ([]execution.RecordView, error) {
 	var canonical []execution.RecordView
 	for _, input := range inputs {
 		var primary *execution.DatasetView
@@ -1139,7 +1281,8 @@ func commonPrimaryRecords(inputs []execution.SeriesEvaluationInputRequest) ([]ex
 				if primary != nil {
 					return nil, errors.New("alarmd evaluation: duplicate PRIMARY named input")
 				}
-				if binding.Completeness != execution.CompletenessFull || binding.Disposition != execution.AccessAvailable ||
+				whole := binding.Completeness == execution.CompletenessFull && binding.Disposition == execution.AccessAvailable
+				if !(whole || partial && binding.Completeness == execution.CompletenessPartial) ||
 					binding.Dataset == nil || binding.View == nil || !binding.View.Uses(binding.Dataset) {
 					return nil, errors.New("alarmd evaluation: PRIMARY named input is not FULL and available")
 				}
@@ -2040,4 +2183,88 @@ func withMultiDetectRounds(input execution.SeriesEvaluationInputRequest, primary
 		}
 	}
 	return rounds, nil
+}
+
+// provablePartialRound is whether a series of due is evaluated with its
+// PRIMARY come back PARTIAL (016 B3b): every Level registered for the
+// input's evidence (execution.PartialPrimaryProvable), under a guard its
+// proofs stand on (execution.PartialGuardCompatible).
+func provablePartialRound(due execution.DuePlan, inputs []execution.SeriesEvaluationInputRequest, gaps execution.GapLoadResult) bool {
+	var bindings []execution.NamedInputBinding
+	for _, input := range inputs {
+		bindings = append(bindings, input.Inputs...)
+	}
+	return execution.PartialPrimaryProvable(due, bindings) && execution.PartialGuardCompatible(due, gaps)
+}
+
+// partialRoundOutcomes are a provable PARTIAL round's outcomes (016 B3b): a
+// Level the trigger found ABNORMAL keeps it, with one proof for each PARTIAL
+// input affecting it - the points that came back crossed, and those that did
+// not could only have crossed more - and every other is UNKNOWN for the
+// round's incomplete input, never NORMAL: a point that did not come back may
+// have crossed. RECOVERY is held already (holdRecovery).
+func partialRoundOutcomes(due execution.DuePlan, bindings []execution.NamedInputBinding, outcomes []execution.LevelOutcome) {
+	for i := range outcomes {
+		levelID := outcomes[i].LevelID
+		switch outcomes[i].Outcome {
+		case execution.LevelOutcomeAbnormal:
+			outcomes[i].PartialProofs = partialProofsFor(due, bindings, levelID)
+		case execution.LevelOutcomeNormal, execution.LevelOutcomeUnknown:
+			folded, _ := execution.RoundGuardReasonForLevel(bindings, due.Identity, levelID)
+			outcome := outcomes[i]
+			outcome.Outcome, outcome.ReasonCode = execution.LevelOutcomeUnknown, folded
+			outcome.GuardTail, outcome.ReasonCarried = false, false
+			outcome.RecoveryWithheld = 0
+			outcomes[i] = outcome.WithReasonOrigin(execution.ReasonOrigin{})
+		}
+	}
+}
+
+// partialProofsFor is a proof for each PARTIAL binding of due affecting
+// levelID, closing its evidence with the Level's registered proof.
+func partialProofsFor(due execution.DuePlan, bindings []execution.NamedInputBinding, levelID uint32) []execution.PartialDecisionProof {
+	var proof *execution.PartialProofRef
+	for _, capability := range due.PartialCapabilities {
+		if capability.LevelID == levelID {
+			proof = capability.Proof
+		}
+	}
+	var proofs []execution.PartialDecisionProof
+	for _, binding := range bindings {
+		if binding.Consumer.Plan != due.Identity || (binding.Consumer.HasLevel && binding.Consumer.LevelID != levelID) ||
+			binding.Completeness != execution.CompletenessPartial || binding.PartialEvidence == nil || proof == nil {
+			continue
+		}
+		proofs = append(proofs, execution.PartialDecisionProof{RequirementID: binding.RequirementID, DatasetName: binding.DatasetName,
+			EvidenceDigest: binding.PartialEvidence.EvidenceDigest, Proof: *proof, Result: execution.PartialProofProvenAbnormal})
+	}
+	return proofs
+}
+
+// partialRoundFacts are the facts a provable PARTIAL round writes: an
+// UNKNOWN Level's point unavailable for the round's input - the result
+// contract takes no NORMAL or ANOMALOUS fact for an UNKNOWN outcome of an
+// input not whole (stateFactMayAdvanceUnknown), so a point crossing short of
+// its trigger is a hole the next windows do not count (016 B3b, the second
+// way) - and an ABNORMAL Level's as detected. holes is the
+// Levels whose point crossed and was so written: the delay the second way
+// costs, counted.
+func partialRoundFacts(facts []detect.LevelFact, outcomes []execution.LevelOutcome) (written []detect.LevelFact, holes uint32) {
+	unknown := make(map[uint32]execution.ReasonCode, len(outcomes))
+	for _, outcome := range outcomes {
+		if outcome.Outcome == execution.LevelOutcomeUnknown {
+			unknown[outcome.LevelID] = outcome.ReasonCode
+		}
+	}
+	written = make([]detect.LevelFact, len(facts))
+	for i, fact := range facts {
+		if reason, ok := unknown[fact.Definition.LevelID]; ok {
+			if fact.Result == detect.FactResultAnomalous {
+				holes++
+			}
+			fact.Result, fact.ReasonCode = detect.FactResultUnavailable, string(reason)
+		}
+		written[i] = fact
+	}
+	return written, holes
 }

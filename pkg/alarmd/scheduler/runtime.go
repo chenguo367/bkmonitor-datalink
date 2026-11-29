@@ -316,7 +316,8 @@ type FlightCoordinator struct {
 	// holds is the last day's normal permit holds (HoldReference).
 	holds HourlyDurations
 	// postQueryTails is the last day's post-query tails: from a Slot's query
-	// returning to the Slot returning (PostQueryTail).
+	// returning - for a Slot read in slices, its last slice returning - to the
+	// Slot returning (PostQueryTail).
 	postQueryTails HourlyDurations
 	// live is the runtime's live reserve, which also keeps each Query
 	// Group's own tails and the Slots that overran (SetLiveReserve); nil

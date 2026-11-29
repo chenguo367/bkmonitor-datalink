@@ -94,6 +94,13 @@ func (backend *poolBackend) stepSeconds() int64 {
 }
 
 func (backend *poolBackend) roundTrip(request *http.Request) (*http.Response, error) {
+	// A cold start's listing of dimension values (015 C2 section 4.9, (d))
+	// is answered at once with none, no query of the pool's: the backend's
+	// index answers, its data is what is slow.
+	if request.URL.Path == "/query/ts/info/tag_values" {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(bytes.NewBufferString(`{"values":{}}`)), Request: request}, nil
+	}
 	deadline, ok := request.Context().Deadline()
 	if !ok {
 		return nil, fmt.Errorf("a Slot query without a deadline")

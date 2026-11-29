@@ -513,12 +513,16 @@ func controlledG4UQResponse(request *http.Request, table string, series map[stri
 	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(encoded.Bytes())), Request: request}, nil
 }
 
+// g4Wall is the wall clock controlledG4Base reads. A case not run in
+// parallel may stand it in, as one whose run crosses a minute boundary.
+var g4Wall = time.Now
+
 func controlledG4Base(t *testing.T) int64 {
 	t.Helper()
-	wall := time.Now()
-	if remaining := time.Until(wall.Truncate(time.Minute).Add(time.Minute)); remaining < 10*time.Second {
+	wall := g4Wall()
+	if remaining := wall.Truncate(time.Minute).Add(time.Minute).Sub(wall); remaining < 10*time.Second {
 		time.Sleep(remaining + 10*time.Millisecond) // fixed-wait: aligns the case to a wall-clock minute boundary, the behaviour the case is built on
-		wall = time.Now()
+		wall = g4Wall()
 	}
 	base := wall.Unix()
 	return base - base%60

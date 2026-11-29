@@ -12,9 +12,12 @@ package realtimeinput_test
 import (
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,8 +172,9 @@ func TestATimeOlderThanTheRetentionReadsFromTheOldestAndNamesTheGap(t *testing.T
 		t.Fatal(err)
 	}
 	got.waitFor(t, 1)
-	progress := reader.Progress(time.Now(), time.Minute)
+	// Closed first: the reader's partitions have returned, and the message read is in their progress.
 	_ = reader.Close()
+	progress := reader.Progress(time.Now(), time.Minute)
 	gap := progress[0].Gap
 	if gap == nil || !gap.From.Equal(from) || gap.To.UnixMilli() != first {
 		t.Fatalf("gap %+v, want from %v to %d", gap, from, first)
@@ -617,9 +621,9 @@ func TestAPartitionPlacedAgainKeepsTheLatestEventTimeItRead(t *testing.T) {
 	}
 	defer reader.Close()
 	got.waitFor(t, 1)
-	if read := reader.Progress(time.Now(), time.Minute)[0].MaxEventTimeMs; read != latest {
-		t.Fatalf("latest event time %d after reading, want %d", read, latest)
-	}
+	testwait.Until(t, "the message read in the progress", func() bool {
+		return reader.Progress(time.Now(), time.Minute)[0].MaxEventTimeMs == latest
+	})
 	broker.SetHandlerByMap(withFetch(handlers, sarama.NewMockWrapper(gone)))
 	testwait.Until(t, "the closed partition counted", func() bool {
 		return counts.Snapshot().Closed[realtimeinput.PartitionClosedOutOfRange] == 1
@@ -631,6 +635,378 @@ func TestAPartitionPlacedAgainKeepsTheLatestEventTimeItRead(t *testing.T) {
 	progress := reader.Progress(time.Now(), time.Minute)[0]
 	if !progress.Ready || progress.MaxEventTimeMs != latest {
 		t.Fatalf("progress %+v placed again, want ready with the latest event time %d it had read", progress, latest)
+	}
+}
+
+// A message's rows count in its partition's progress only once the handler has taken them. A watermark taken while
+// they are on their way to their buckets passes none of them, nor follows the wall clock past them as caught up: else
+// the period of a message's earlier rows could close by a later row of the same message, and the earlier ones land
+// late after it closed (016 B6). Handed over, they count.
+func TestAMessageCountsInItsPartitionsProgressOnlyOnceHandedOver(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	from := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	_, latest := minMax(eventTimes(t, "k8s-1.bin"))
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).
+			SetLeader(innerTopic, 0, broker.BrokerID()),
+		"OffsetRequest": sarama.NewMockOffsetResponse(t).SetVersion(1).
+			SetOffset(innerTopic, 0, from.UnixMilli(), 1).SetOffset(innerTopic, 0, sarama.OffsetNewest, 2).SetOffset(innerTopic, 0, sarama.OffsetOldest, 0),
+		"FetchRequest": sarama.NewMockFetchResponse(t, 1).SetVersion(3).
+			SetMessage(innerTopic, 0, 1, sarama.ByteEncoder(readMessage(t, "k8s-1.bin"))).SetHighWaterMark(innerTopic, 0, 2),
+	})
+	var handing atomic.Bool
+	release := make(chan struct{})
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	reader, err := realtimeinput.NewReader(plaintext(broker), "alarmd", innerTopic, func() time.Time { return from },
+		func(realtimeinput.Message) { handing.Store(true); <-release }, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer letGo()
+	testwait.Until(t, "the message handed over", handing.Load)
+	if progress := reader.Progress(time.Now(), time.Minute)[0]; progress.MaxEventTimeMs != 0 || progress.CaughtUp {
+		t.Errorf("progress %+v while the message is handed over, want none of its rows and not caught up", progress)
+	}
+	letGo()
+	testwait.Until(t, "the message in the progress once handed over", func() bool {
+		progress := reader.Progress(time.Now(), time.Minute)[0]
+		return progress.MaxEventTimeMs == latest && progress.CaughtUp
+	})
+}
+
+// partitionsOf is the fixture's broker answers for a topic of the given partitions, each with its messages by offset, its
+// newest offset and the offset its time placing answers.
+func partitionsOf(t *testing.T, broker *sarama.MockBroker, fromMs int64, partitions map[int32]fixturePartition) map[string]sarama.MockResponse {
+	t.Helper()
+	metadata := sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID())
+	offsets := sarama.NewMockOffsetResponse(t).SetVersion(1)
+	fetch := sarama.NewMockFetchResponse(t, 1).SetVersion(3)
+	for partition, fixture := range partitions {
+		metadata = metadata.SetLeader(innerTopic, partition, broker.BrokerID())
+		offsets = offsets.SetOffset(innerTopic, partition, fromMs, fixture.atTime).SetOffset(innerTopic, partition, sarama.OffsetNewest, fixture.newest).
+			SetOffset(innerTopic, partition, sarama.OffsetOldest, 0)
+		for offset, name := range fixture.messages {
+			fetch = fetch.SetMessage(innerTopic, partition, offset, sarama.ByteEncoder(readMessage(t, name)))
+		}
+		fetch = fetch.SetHighWaterMark(innerTopic, partition, fixture.newest)
+	}
+	return map[string]sarama.MockResponse{"MetadataRequest": metadata, "OffsetRequest": offsets, "FetchRequest": fetch}
+}
+
+// fixturePartition is one partition of partitionsOf.
+type fixturePartition struct {
+	messages       map[int64]string
+	atTime, newest int64
+}
+
+// handedOver records what a reader hands over, by partition and offset.
+type handedOver struct {
+	mu   sync.Mutex
+	seen map[int32][]int64
+}
+
+func (h *handedOver) handle(message realtimeinput.Message) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.seen == nil {
+		h.seen = map[int32][]int64{}
+	}
+	h.seen[message.Partition] = append(h.seen[message.Partition], message.Offset)
+}
+
+func (h *handedOver) offsets() map[int32][]int64 {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := map[int32][]int64{}
+	for partition, offsets := range h.seen {
+		out[partition] = append([]int64(nil), offsets...)
+	}
+	return out
+}
+
+func doneOf(reader *realtimeinput.Reader) func() bool {
+	return func() bool {
+		select {
+		case <-reader.Done():
+			return true
+		default:
+			return false
+		}
+	}
+}
+
+// A group registered on a shared reader while a message is being handed over gets every message on one side of where
+// it registered (016 B6): the message being handed over finishes before the registration, and the partition's position
+// is past it; every message before the position was handed over without the group, every one from it on with it - so
+// none reaches both the group's catch-up and the shared reader, and none neither.
+func TestAGroupRegisteredWhileAMessageIsHandedOverGetsEachMessageOnOneSide(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	from := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	_, latest := minMax(eventTimes(t, "k8s-1.bin"))
+	broker.SetHandlerByMap(partitionsOf(t, broker, from.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin", 2: "k8s-2.bin"}, atTime: 1, newest: 3}}))
+	var registered, holding atomic.Bool
+	release := make(chan struct{})
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	type dispatched struct {
+		offset     int64
+		registered bool
+	}
+	var mu sync.Mutex
+	var seen []dispatched
+	reader, err := realtimeinput.NewReader(plaintext(broker), "alarmd", innerTopic, func() time.Time { return from },
+		func(message realtimeinput.Message) {
+			mu.Lock()
+			seen = append(seen, dispatched{message.Offset, registered.Load()})
+			mu.Unlock()
+			if message.Offset == 1 {
+				holding.Store(true)
+				<-release
+			}
+		}, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer letGo()
+	testwait.Until(t, "the first message handed over", holding.Load)
+	returned := make(chan map[int32]realtimeinput.Position, 1)
+	go func() { returned <- reader.Register(func() { registered.Store(true) }) }()
+	var positions map[int32]realtimeinput.Position
+	select {
+	case positions = <-returned:
+		t.Errorf("registered at %+v while a message was being handed over", positions)
+	case <-time.After(200 * time.Millisecond): // fixed-wait: the time a registration that does not wait for the message being handed over is given to return; one that waits cannot before the release below
+	}
+	letGo()
+	if positions == nil {
+		positions = <-returned
+	}
+	testwait.Until(t, "both messages handed over", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(seen) == 2
+	})
+	if position := positions[0]; position.Next != 2 || position.MaxEventTimeMs != latest {
+		t.Errorf("partition 0 at %+v as the group registered, want next 2 and the first message's latest event time %d", position, latest)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, message := range seen {
+		if (message.offset < positions[0].Next) == message.registered {
+			t.Errorf("message %d handed over with the group registered %v, the partition's position %d", message.offset,
+				message.registered, positions[0].Next)
+		}
+	}
+}
+
+// A group registered while a partition of the shared reader is being placed waits for the placing: the partition is
+// then in the group's positions, its catch-up reading what the placing's From left out. Registered in between, a
+// placing that read From before the group was added would read past what the group needs, and the partition would be
+// in neither its positions nor its From (016 B6).
+func TestAGroupRegisteredWhileAPartitionIsPlacedFindsItInItsPositions(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	from := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	broker.SetHandlerByMap(partitionsOf(t, broker, from.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2}}))
+	var armed, placing atomic.Bool
+	release := make(chan struct{})
+	var released sync.Once
+	letGo := func() { released.Do(func() { close(release) }) }
+	reader, err := realtimeinput.NewReader(plaintext(broker), "alarmd", innerTopic, func() time.Time {
+		if armed.Load() {
+			placing.Store(true)
+			<-release
+		}
+		return from
+	}, func(realtimeinput.Message) {}, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer letGo()
+	// The topic grows a partition: the next refresh places it, its From held while the group registers.
+	broker.SetHandlerByMap(partitionsOf(t, broker, from.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2},
+		1: {messages: map[int64]string{1: "k8s-2.bin"}, atTime: 1, newest: 2}}))
+	armed.Store(true)
+	refreshed := make(chan error, 1)
+	go func() { refreshed <- reader.RefreshPartitions() }()
+	testwait.Until(t, "the new partition being placed", placing.Load)
+	returned := make(chan map[int32]realtimeinput.Position, 1)
+	go func() { returned <- reader.Register(func() {}) }()
+	var positions map[int32]realtimeinput.Position
+	select {
+	case positions = <-returned:
+		t.Errorf("registered at %+v while a partition was being placed", positions)
+	case <-time.After(200 * time.Millisecond): // fixed-wait: the time a registration that does not wait for a placing is given to return; one that waits cannot before the release below
+	}
+	letGo()
+	if positions == nil {
+		positions = <-returned
+	}
+	if err := <-refreshed; err != nil {
+		t.Fatal(err)
+	}
+	if position, in := positions[1]; !in || position.Next != 1 {
+		t.Errorf("partition 1 at %+v (in %v) as the group registered, want in its positions at the offset it was placed at", position, in)
+	}
+}
+
+// A partition that appears after a group registered is placed by From as it is answered then, with the group in it:
+// the reader reads From at each placing, never once for all, so a partition the group's registration has no position
+// for is read from where the group needs it (016 B6).
+func TestAPartitionAppearingAfterAGroupRegisteredIsPlacedByFromWithTheGroup(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	late := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	early := late.Add(-time.Hour)
+	var registered atomic.Bool
+	from := func() time.Time {
+		if registered.Load() {
+			return early
+		}
+		return late
+	}
+	broker.SetHandlerByMap(partitionsOf(t, broker, late.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2}}))
+	got := &handedOver{}
+	reader, err := realtimeinput.NewReader(plaintext(broker), "alarmd", innerTopic, from, got.handle, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if positions := reader.Register(func() { registered.Store(true) }); len(positions) != 1 {
+		t.Fatalf("positions %+v, want partition 0's alone", positions)
+	}
+	// Partition 1 appears: at the registered group's time it holds offset 1 on; at the time before it, offset 3 on.
+	handlers := partitionsOf(t, broker, early.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2},
+		1: {messages: map[int64]string{1: "k8s-2.bin", 3: "k8s-3.bin"}, atTime: 1, newest: 4}})
+	handlers["OffsetRequest"].(*sarama.MockOffsetResponse).SetOffset(innerTopic, 1, late.UnixMilli(), 3)
+	broker.SetHandlerByMap(handlers)
+	if err := reader.RefreshPartitions(); err != nil {
+		t.Fatal(err)
+	}
+	testwait.Until(t, "partition 1 read to its last message", func() bool { return slices.Contains(got.offsets()[1], 3) })
+	if offsets := got.offsets()[1]; !reflect.DeepEqual(offsets, []int64{1, 3}) {
+		t.Errorf("partition 1 handed over %v, want from offset 1: placed by the time From answered after the registration", offsets)
+	}
+}
+
+// A catch-up reads each partition it is given from its time up to its position and lets it go there: the message at the
+// position is the shared reader's, and a partition whose last message before it was handed over is read then, idle or
+// not. A partition placed at its position is read at once, and one it is not given is not read. Once every partition is
+// read, it is done, each partition read with the latest event time it handed over.
+func TestACatchUpReadsEachPartitionUpToItsPositionAndIsDone(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	from := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	_, latest := minMax(append(eventTimes(t, "k8s-1.bin"), eventTimes(t, "k8s-2.bin")...))
+	_, latestOfFirst := minMax(eventTimes(t, "k8s-1.bin"))
+	broker.SetHandlerByMap(partitionsOf(t, broker, from.UnixMilli(), map[int32]fixturePartition{
+		// Idle once its last message before the position is handed over.
+		0: {messages: map[int64]string{1: "k8s-1.bin", 2: "k8s-2.bin"}, atTime: 1, newest: 3},
+		// Placed at its position, idle.
+		1: {atTime: 2, newest: 2},
+		// Not given.
+		2: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2},
+		// Its offset before the position compacted away: the message at the position comes next, and is not handed over.
+		3: {messages: map[int64]string{1: "k8s-1.bin", 3: "k8s-3.bin"}, atTime: 1, newest: 4}}))
+	got := &handedOver{}
+	counts := realtimeinput.NewCounts()
+	catchUp, err := realtimeinput.NewCatchUp(plaintext(broker), "alarmd", innerTopic, from,
+		map[int32]realtimeinput.Position{0: {Next: 3}, 1: {Next: 2}, 3: {Next: 3}}, got.handle, counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testwait.Until(t, "the catch-up done", doneOf(catchUp))
+	if offsets := got.offsets(); !reflect.DeepEqual(offsets, map[int32][]int64{0: {1, 2}, 3: {1}}) {
+		t.Errorf("handed over %v, want offsets 1 and 2 of partition 0 and 1 of partition 3", offsets)
+	}
+	want := map[int32]realtimeinput.CatchUpResult{0: {Read: true, ReachedMs: latest}, 1: {Read: true}, 3: {Read: true, ReachedMs: latestOfFirst}}
+	if results := catchUp.CatchUp(); !reflect.DeepEqual(results, want) {
+		t.Errorf("caught up %+v, want %+v", results, want)
+	}
+	// Let go of by the catch-up itself: no partition the client closed. Closed first, so every partition's reading has
+	// returned and counted what it would.
+	if err := catchUp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if closed := counts.Snapshot().Closed; closed[realtimeinput.PartitionClosedOther] != 0 || closed[realtimeinput.PartitionClosedOutOfRange] != 0 {
+		t.Errorf("closed partitions counted %v, want none: the catch-up let them go", closed)
+	}
+}
+
+// A catch-up partition whose placing fails is failed, with nothing reached, and not placed again once it could be; one
+// the topic does not list is failed too. The catch-up is done once every partition is read or failed.
+func TestACatchUpPartitionWhosePlacingFailsIsFailed(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	offsets := &sarama.OffsetResponse{Version: 1}
+	offsets.AddTopicPartition(innerTopic, 0, 0)
+	offsets.Blocks[innerTopic][0].Err = sarama.ErrNotLeaderForPartition
+	from := time.UnixMilli(1700000000000)
+	failing := map[string]sarama.MockResponse{
+		"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).
+			SetLeader(innerTopic, 0, broker.BrokerID()),
+		"OffsetRequest": sarama.NewMockWrapper(offsets),
+		"FetchRequest":  sarama.NewMockFetchResponse(t, 1).SetVersion(3),
+	}
+	broker.SetHandlerByMap(failing)
+	catchUp, err := realtimeinput.NewCatchUp(plaintext(broker), "alarmd", innerTopic, from,
+		map[int32]realtimeinput.Position{0: {Next: 5}, 9: {Next: 1}}, func(realtimeinput.Message) {}, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catchUp.Close()
+	testwait.Until(t, "the catch-up done", doneOf(catchUp))
+	if results := catchUp.CatchUp(); !reflect.DeepEqual(results, map[int32]realtimeinput.CatchUpResult{0: {}, 9: {}}) {
+		t.Errorf("caught up %+v, want partition 0 failed with nothing reached and the unlisted 9 failed", results)
+	}
+	// Its offsets can be listed now: a failed catch-up partition is still not placed again.
+	placeable := sarama.NewMockOffsetResponse(t).SetVersion(1).SetOffset(innerTopic, 0, from.UnixMilli(), 1).
+		SetOffset(innerTopic, 0, sarama.OffsetNewest, 5).SetOffset(innerTopic, 0, sarama.OffsetOldest, 0)
+	broker.SetHandlerByMap(map[string]sarama.MockResponse{"MetadataRequest": failing["MetadataRequest"], "OffsetRequest": placeable,
+		"FetchRequest": failing["FetchRequest"]})
+	if err := catchUp.RefreshPartitions(); err != nil {
+		t.Fatal(err)
+	}
+	if progress := catchUp.Progress(time.Now(), time.Minute)[0]; progress.Ready {
+		t.Errorf("partition 0 %+v after a refresh, want a failed catch-up partition not placed again", progress)
+	}
+}
+
+// A catch-up partition the client closes before its position is failed, with the latest event time it had handed over:
+// where the coverage gap of what it did not read begins.
+func TestACatchUpPartitionTheClientClosesIsFailedWhereItGot(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	from := time.UnixMilli(eventTimes(t, "k8s-1.bin")[0]).Add(-30 * time.Second)
+	_, latest := minMax(eventTimes(t, "k8s-1.bin"))
+	handlers := partitionsOf(t, broker, from.UnixMilli(), map[int32]fixturePartition{
+		0: {messages: map[int64]string{1: "k8s-1.bin"}, atTime: 1, newest: 2}})
+	broker.SetHandlerByMap(handlers)
+	got := &handedOver{}
+	catchUp, err := realtimeinput.NewCatchUp(plaintext(broker), "alarmd", innerTopic, from,
+		map[int32]realtimeinput.Position{0: {Next: 5}}, got.handle, realtimeinput.NewCounts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer catchUp.Close()
+	testwait.Until(t, "the first message handed over", func() bool { return len(got.offsets()[0]) == 1 })
+	gone := &sarama.FetchResponse{Version: 3}
+	gone.AddError(innerTopic, 0, sarama.ErrOffsetOutOfRange)
+	broker.SetHandlerByMap(withFetch(handlers, sarama.NewMockWrapper(gone)))
+	testwait.Until(t, "the catch-up done", doneOf(catchUp))
+	if results := catchUp.CatchUp(); !reflect.DeepEqual(results, map[int32]realtimeinput.CatchUpResult{0: {ReachedMs: latest}}) {
+		t.Errorf("caught up %+v, want partition 0 failed at %d", results, latest)
 	}
 }
 

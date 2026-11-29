@@ -42,6 +42,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimecrosscheck"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisscript"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
@@ -737,6 +738,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("state_segment_members_left_total"):             len(observability.AllStateSeriesKinds()),
 		fqName("worker_slice_reads_in_flight"):                 histogramSeries(1, 5),
 		fqName("worker_input_slice_timeout_deepening"):         histogramSeries(1, 10),
+		fqName("worker_input_slice_values_total"):              len(observability.InputSliceValuesOutcomes) * len(observability.InputSliceValuesCuts),
+		fqName("worker_input_slice_values_seconds"):            histogramSeries(1, 6),
 		fqName("slot_windowed_total"):                          3,
 		fqName("container_memory_limit_bytes"):                 len(capacitySources) + 1,
 		fqName("container_cpu_cores"):                          len(capacitySources) + 1,
@@ -987,18 +990,24 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("state_superseded_total"):              len(observability.AllStateSupersededSites()) * len(observability.StateSupersededOperations),
 		fqName("rebalance_byte_overloaded_workers"):   1,
 		fqName("rebalance_byte_most_loaded_share"):    1,
-		fqName("rebalance_byte_unread_groups"):        1,
-		fqName("placement_unfit_total"):               1,
-		fqName("state_series_held"):                   1,
-		fqName("rebalance_paused_total"):              1,
-		fqName("control_read_round_trips_total"):      len(ControlReadKinds),
-		fqName("control_read_keys_total"):             len(ControlReadKinds),
-		fqName("control_record_reads_total"):          len(observability.RecordReadReasons),
-		fqName("control_record_cache_mismatch_total"): len(observability.RecordFields),
-		fqName("control_record_conflicts_total"):      2,
-		fqName("control_read_duration_seconds"):       histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
-		fqName("assignment_index_stale_rounds"):       1,
-		fqName("assignment_index_write_total"):        2,
+		// One series: the Levels a provable PARTIAL round wrote as a hole (016 B3b).
+		fqName("realtime_partial_unavailable_levels_total"): 1,
+		// One series a reason an early event closed with another (016 B5).
+		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
+		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
+		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
+		fqName("rebalance_byte_unread_groups"):          1,
+		fqName("placement_unfit_total"):                 1,
+		fqName("state_series_held"):                     1,
+		fqName("rebalance_paused_total"):                1,
+		fqName("control_read_round_trips_total"):        len(ControlReadKinds),
+		fqName("control_read_keys_total"):               len(ControlReadKinds),
+		fqName("control_record_reads_total"):            len(observability.RecordReadReasons),
+		fqName("control_record_cache_mismatch_total"):   len(observability.RecordFields),
+		fqName("control_record_conflicts_total"):        2,
+		fqName("control_read_duration_seconds"):         histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
+		fqName("assignment_index_stale_rounds"):         1,
+		fqName("assignment_index_write_total"):          2,
 		// Closed label sets, every series created at construction; see
 		// control_facts.go.
 		fqName("control_facts_read_total"):                len(controlFactNames),
@@ -1053,6 +1062,9 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("source_liveness_checks_total")] = len(sourceliveness.Kinds) *
 		(1 + len(sourceliveness.UnknownReasons) + len(sourceliveness.UnsupportedReasons))
 	bounds[fqName("source_liveness_probe_deferred_total")] = 1
+	bounds[fqName("realtime_crosschecks_total")] = len(realtimecrosscheck.Triggers()) * len(realtimecrosscheck.Results())
+	bounds[fqName("realtime_channel_phase_reads_total")] = len(realtimecrosscheck.PhaseReads())
+	bounds[fqName("realtime_crosscheck_reasks_total")] = len(realtimecrosscheck.ReaskResults())
 	bounds[fqName("source_liveness_answers_evicted_total")] = 1
 	bounds[fqName("source_liveness_held_evicted_total")] = 1
 	bounds[fqName("source_liveness_check_seconds")] = histogramSeries(len(sourceliveness.Kinds), len(sourceLivenessBuckets))
@@ -1216,6 +1228,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	// source and fails when they pass the headroom this number is built from,
 	// so the bound is wrong only if that test is also red.
 	bounds[fqName("catalog_withheld_objects")] = len(controlplane.CatalogDispositions) * catalogReasonHeadroom
+	bounds[fqName("catalog_noted_objects")] = catalogReasonHeadroom
 	// Every source an accepted no-data Plan can declare. There is no other
 	// bucket: a source outside the list cannot be produced, because the same
 	// list is what the classification returns.
@@ -1399,7 +1412,7 @@ func countCustomSeriesByFamily(t *testing.T, recorder *Recorder) map[string]int 
 // cardinality bound. It is the same number controlplane's own scan holds its
 // source to, repeated here rather than exported because exporting a test's
 // constant would make it look like a value the package promises.
-const catalogReasonHeadroom = 160
+const catalogReasonHeadroom = 180
 
 // Every route and result pair exists at zero from construction, so "no
 // timeout since the release" reads as zero and not as a missing series; a

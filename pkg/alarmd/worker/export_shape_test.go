@@ -31,6 +31,18 @@ func RememberSliceShapeForTest(coordinator *SlotExecutionCoordinator, group exec
 		cutFrom: observability.InputSliceCutOnRootSplit})
 }
 
+// RememberSlicePrefixShapeForTest is RememberSliceShapeForTest for a shape
+// of a tree cut by prefix on dimension by the fixed alphabet
+// (inputslice.FixedCut), as a Query Group read whole and timed out is cut
+// (first_dimension_fallback): the leaves of shape are what its next Slot
+// starts in.
+func RememberSlicePrefixShapeForTest(coordinator *SlotExecutionCoordinator, group execution.QueryGroupIdentity,
+	revision execution.QueryRevision, dimension string, shape inputslice.Shape, bytes, series uint64) {
+	coordinator.slicedInput.remember(group, slicedReading{bytes: bytes, series: series, dimensions: []string{dimension},
+		slices: shape.Leaves(), shape: shape, revision: revision, cut: inputslice.FixedCut(dimension),
+		cutFrom: observability.InputSliceCutOnFirstDimension})
+}
+
 // RememberSliceConsumersForTest has coordinator remember that group's last
 // Slot consumed its slices with k streams, what is remembered of it beside
 // kept: the k its next Slot's slices are counted and held for.

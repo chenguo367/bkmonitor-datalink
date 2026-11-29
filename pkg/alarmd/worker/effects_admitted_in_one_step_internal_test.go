@@ -23,16 +23,16 @@ import (
 func TestASlotsSideEffectsAreJudgedAndAddedInOneStep(t *testing.T) {
 	budget := ProvisionalBudget{MaxStateMutations: 10, MaxEvents: 10, MaxGapMutations: 10}
 	stream := &streamedExecution{slotStream: &slotStream{}}
-	if _, err := stream.admitEffects(effectCounts{states: 6}, budget); err != nil {
+	if _, _, err := stream.admitEffects(effectCounts{states: 6}, budget); err != nil {
 		t.Fatalf("six of ten were refused: %v", err)
 	}
-	count, err := stream.admitEffects(effectCounts{states: 6}, budget)
+	count, _, err := stream.admitEffects(effectCounts{states: 6}, budget)
 	var exceeded *provisionalBudgetExceededError
 	if !errors.As(err, &exceeded) || count.states != 12 || stream.effects.states != 6 {
 		t.Fatalf("six more ended %v judged at %+v holding %+v, want refused at twelve with the first six held", err, count, stream.effects)
 	}
 	stream.giveBackEffects(effectCounts{states: 6})
-	if _, err := stream.admitEffects(effectCounts{states: 6}, budget); err != nil {
+	if _, _, err := stream.admitEffects(effectCounts{states: 6}, budget); err != nil {
 		t.Fatalf("six of ten after the first six were given back were refused: %v", err)
 	}
 
@@ -43,7 +43,7 @@ func TestASlotsSideEffectsAreJudgedAndAddedInOneStep(t *testing.T) {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			if _, err := side.admitEffects(effectCounts{states: 1}, budget); err == nil {
+			if _, _, err := side.admitEffects(effectCounts{states: 1}, budget); err == nil {
 				admitted.Add(1)
 			}
 		}()

@@ -22,8 +22,9 @@ import (
 // provider timed out split in place, 121 leaves in the tree and 161 in the
 // shape, past the 125 a Slot starts in. The shape is brought within them
 // (CompactForNext) with the slices this Slot read empty, every one read in
-// 300 ms but what x's split holds, and neither the slice kept split nor a
-// rest it is is folded: its parts were cut from it as it was.
+// 300 ms but what x's split holds, the root's too (015 C2 section 4.9), and
+// neither the slice kept split nor a rest it is is folded: its parts were cut
+// from it as it was, and each is in the shape as it was cut.
 func TestASliceKeptSplitForItsSizeIsNotFoldedAway(t *testing.T) {
 	dimensions := []string{"host", "pod"}
 	for _, cell := range []struct {
@@ -40,8 +41,9 @@ func TestASliceKeptSplitForItsSizeIsNotFoldedAway(t *testing.T) {
 		// size counted, the shape compacted to 125.
 		{"h's rest kept, x's parts empty", `^h(?s:.*)$`, "hA1", "hB2", 300, true},
 		// x's parts holding series, h's split is next: its rest is the slice
-		// kept, and no part of h is folded into it.
-		{"h's rest kept, x's parts slow", `^h(?s:.*)$`, "hA1", "hB2", 2_000, false},
+		// kept, and no part of h is folded into it; the root's empty slices
+		// are, into the root's rest.
+		{"h's rest kept, x's parts slow", `^h(?s:.*)$`, "hA1", "hB2", 2_000, true},
 		// h- kept: h's other empty parts folded into h's rest, h- not.
 		{"h- kept, x's parts slow", `^h-(?s:.*)$`, "h-A1", "h-B2", 2_000, true},
 	} {
@@ -85,7 +87,8 @@ func TestASliceKeptSplitForItsSizeIsNotFoldedAway(t *testing.T) {
 			}
 			reads[leaf.ID] = inputslice.LeafRead{Millis: 300}
 		}
-		if _, _, err := tree.KeepSizedSplit(kept.ID, nil, boundsOf(dimensions, members(t, kept.Slice, population))); err != nil {
+		keptParts, _, err := tree.KeepSizedSplit(kept.ID, nil, boundsOf(dimensions, members(t, kept.Slice, population)))
+		if err != nil {
 			t.Fatalf("%s: kept split for its size: %v", cell.name, err)
 		}
 		parts, err := tree.SplitKept(x.ID, nil)
@@ -98,7 +101,7 @@ func TestASliceKeptSplitForItsSizeIsNotFoldedAway(t *testing.T) {
 			}
 			reads[part.ID] = inputslice.LeafRead{Millis: cell.xMillis}
 		}
-		folded, fits := tree.CompactForNext(reads)
+		folded, fits := tree.CompactForNext(reads, 1)
 		built, err := inputslice.FromShape(dimensions, tree.Shape())
 		if !cell.fits {
 			var refused *inputslice.ShapeRefusedError
@@ -115,5 +118,14 @@ func TestASliceKeptSplitForItsSizeIsNotFoldedAway(t *testing.T) {
 			t.Fatalf("%s: the shape compacted has %d leaves, past the %d a Slot starts in", cell.name, built.Leaves(), inputslice.MaxLeaves-3)
 		}
 		assertPartition(t, leavesOf(built), probe)
+		leaves := map[string]bool{}
+		for _, leaf := range leavesOf(built) {
+			leaves[leaf.Digest()] = true
+		}
+		for _, part := range keptParts {
+			if !leaves[part.Slice.Digest()] {
+				t.Fatalf("%s: the part %v of the slice kept split is not in the shape compacted as it was cut", cell.name, part.Slice.Conditions)
+			}
+		}
 	}
 }

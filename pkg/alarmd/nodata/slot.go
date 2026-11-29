@@ -178,6 +178,14 @@ const (
 	// does not clear next round: it lasts as long as the groups stay at the
 	// cap, which is the strategy's size, not a blip.
 	OutcomeSkippedAnswerTruncated SlotOutcome = "SKIPPED_ANSWER_TRUNCATED"
+	// OutcomeSkippedRealtimeChannelPending means the Plan reads a realtime
+	// input whose channel has not taken effect for its item, or could not be
+	// read (execution.ProviderRouteFacts.NoDataWithheld): its points are
+	// judged as ever, and nothing of its no-data is - no absence judged, no
+	// group judged present, its memory neither moved on nor cleared, an
+	// absence open before left open and not said again - until the channel
+	// takes effect (016 section 5.4).
+	OutcomeSkippedRealtimeChannelPending SlotOutcome = "SKIPPED_REALTIME_CHANNEL_PENDING"
 )
 
 // SlotOutcomes is every outcome a Plan that detects no-data can land on, for a
@@ -186,6 +194,7 @@ var SlotOutcomes = []SlotOutcome{
 	OutcomeEvaluated, OutcomeSkippedQueryNotFull, OutcomeSkippedSlotBudget, OutcomeSkippedMemoryUnreadable,
 	OutcomeSkippedHostsUnresolved, OutcomeSkippedTargetSelectorUnavailable, OutcomeSkippedTargetMembersDropped,
 	OutcomeSkippedDerivationFailed, OutcomeSkippedOutputFailed, OutcomeSkippedAnswerTruncated,
+	OutcomeSkippedRealtimeChannelPending,
 }
 
 // TargetResolutionState is what the worker's resolution of a target plan

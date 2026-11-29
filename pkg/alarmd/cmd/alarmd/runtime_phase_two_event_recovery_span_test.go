@@ -140,6 +140,10 @@ type eventSpanRounds struct {
 	probes int
 	// probeWindows is each probe's [round, start, end], in seconds.
 	probeWindows [][3]int64
+	// base is the minute the run's clock started at, round 0's evaluation
+	// time: what the run's windows are read from, rather than the wall
+	// clock after it.
+	base int64
 	// recorder is the last process's metrics.
 	recorder *metric.Recorder
 	// restored is the second process's row kind before its first round
@@ -255,7 +259,7 @@ func runGroupedEventCount(t *testing.T, run eventSpanCase) eventSpanRounds {
 		mu     sync.Mutex
 		round  int
 		result = eventSpanRounds{sent: map[int][]string{}, quiet: map[int]bool{}, evaluated: map[int]bool{}, outcomes: map[int][]string{},
-			gates: map[int][]observability.OpenAlertGateFact{}, withheld: map[int]uint64{}}
+			gates: map[int][]observability.OpenAlertGateFact{}, withheld: map[int]uint64{}, base: base}
 	)
 	// The query service as Elasticsearch answers a grouped count: a group
 	// with a document in [start, end) comes back with a point for every

@@ -43,8 +43,8 @@ func (progressStub) Progress(string, string) (map[int32]realtimeinput.PartitionP
 	return nil, false
 }
 
-func (channelsStub) NoDataFrom(context.Context, string, string, contract.RealtimeItemKey) (int64, bool, error) {
-	return 0, false, nil
+func (channelsStub) NoDataFrom(context.Context, string, string, []contract.RealtimeItemKey) (map[contract.RealtimeItemKey]int64, error) {
+	return nil, nil
 }
 
 var (
@@ -82,15 +82,15 @@ func TestTheRealtimeSeamsAreTheOnesEachSideIsWrittenAgainst(t *testing.T) {
 		t.Fatalf("stub Progress = %v, %v", partitions, known)
 	}
 	var channels realtimeperiod.ChannelStates = channelsStub{}
-	if from, known, err := channels.NoDataFrom(context.Background(), "tenant", "2_table", contract.RealtimeItemKey{StrategyID: 1, ItemID: 2, QueryMD5: "q"}); from != 0 || known || err != nil {
-		t.Fatalf("stub NoDataFrom = %d, %v, %v", from, known, err)
+	if from, err := channels.NoDataFrom(context.Background(), "tenant", "2_table", []contract.RealtimeItemKey{{StrategyID: 1, ItemID: 2, QueryMD5: "q"}}); len(from) != 0 || err != nil {
+		t.Fatalf("stub NoDataFrom = %v, %v", from, err)
 	}
 }
 
-// AddResult is a closed set: the four outcomes a point filed has, each
+// AddResult is a closed set: the six outcomes a point filed has, each
 // named once, and nothing else a counter by it could be labelled with.
 func TestAddResultsAreTheClosedSet(t *testing.T) {
-	want := map[realtimeperiod.AddResult]bool{"accepted": true, "late_after_close": true, "replay_skipped": true, "over_quota": true}
+	want := map[realtimeperiod.AddResult]bool{"accepted": true, "late_after_close": true, "replay_skipped": true, "over_quota": true, "not_held": true, "plan_revised": true}
 	got := realtimeperiod.AddResults()
 	if len(got) != len(want) {
 		t.Fatalf("AddResults = %v, want the %d of %v", got, len(want), want)

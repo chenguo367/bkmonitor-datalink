@@ -43,6 +43,15 @@ type streamedExecution struct {
 	// so a window that lets its series' bindings go gives their bytes back
 	// once nothing of the Slot reads them (letGoWindowInputs).
 	inputHolds map[execution.SeriesIdentityDigest]*seriesInputHold
+	// heldInput is what inputHolds hold, all told: the input of the series
+	// not yet cut into a window - in a Slot read in slices, the slice being
+	// read's (sliceOthers). It follows the holds as they are made, let go of
+	// and cleared, wherever inputHolds is. Read and written on its stream's
+	// own goroutine only: a consumer's as it reads and completes its slices;
+	// the dispatch's as it reads the first slice and sizes the slices it
+	// reads ahead by its own limit (readAheadSideBySide) - the read that
+	// found its first slice's input, cut and landed, still counted.
+	heldInput uint64
 	// planSeries is, by Plan, the series the stream bound, until the
 	// completion: it is read for the evaluation's order there and only
 	// counted after, so the completion leaves the counts (planSeriesCounts)
@@ -220,6 +229,11 @@ type slotStream struct {
 	// missing groups the query service dropped at its cap. Absence is not
 	// judged for them this Slot, presence is (nodata.OutcomeSkippedAnswerTruncated).
 	answerTruncated map[execution.PlanIdentity]bool
+	// noDataWithheld is the Plans a primary query of which said why they
+	// judge no absence this Slot (execution.ProviderRouteFacts.NoDataWithheld),
+	// by the first reason: nothing of their no-data is judged
+	// (nodata.OutcomeSkippedRealtimeChannelPending).
+	noDataWithheld map[execution.PlanIdentity]string
 	// scopeGroups is what this Slot read the dynamic groups its Plans'
 	// target scopes name to, by tenant and group, read once at Begin for
 	// every record the Slot admits.
@@ -923,15 +937,10 @@ func (stream *streamedExecution) Begin(ctx context.Context, header execution.Int
 		// longer has.
 		return errSliceDimensionsGone
 	}
-	inputBuilder, err := execution.PrepareSeriesEvaluationInputBuilder(header)
+	prepared, err := namedInputIndexOf(header)
 	if err != nil {
-		return fmt.Errorf("alarmd worker: invalid execution header: %w", err)
+		return err
 	}
-	prepared, err := prepareNamedInputIndex(header)
-	if err != nil {
-		return fmt.Errorf("alarmd worker: prepare named-input index: %w", err)
-	}
-	prepared.inputBuilder = inputBuilder
 	stream.began = true
 	// Listed as a holder from here, holding nothing yet: a Slot that runs is
 	// named by the retained holders for as long as it runs, so one that
@@ -1022,7 +1031,7 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if !stream.began {
 		return namedInputError(codeSeriesBeforeBegin, "alarmd worker: QueryExecutionSource delivered series before Begin")
 	}
-	series, err := stream.validateSeriesBatch(batch)
+	series, err := validSeriesBatch(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, batch)
 	if err != nil {
 		return fmt.Errorf("alarmd worker: invalid series batch: %w", err)
 	}
@@ -1142,6 +1151,7 @@ func (stream *streamedExecution) discardDependenciesWithoutPrimary() {
 		if hold.bindings--; hold.bindings == 0 {
 			delete(stream.inputHolds, key.series)
 			released += hold.bytes
+			stream.heldInput -= min(stream.heldInput, hold.bytes)
 		}
 	}
 	stream.addShared(func() { stream.dependencyDiscarded += uint64(len(discarded)) })
@@ -1178,7 +1188,7 @@ func (stream *streamedExecution) releaseProvisional() {
 	stream.segments = nil
 	stream.prepared = preparedNamedInputIndex{}
 	stream.streamed, stream.planSeries, stream.completionOnly, stream.effective = nil, nil, nil, nil
-	stream.inputHolds, stream.keysHeld, stream.summaryHeld = nil, 0, 0
+	stream.inputHolds, stream.heldInput, stream.keysHeld, stream.summaryHeld = nil, 0, 0, 0
 	stream.planSeriesCounts, stream.takenUp = nil, nil
 	stream.bindings, stream.stateItems, stream.gapItems, stream.delivered = nil, nil, nil, nil
 	stream.state, stream.gaps = execution.StatePreflightResult{}, execution.GapLoadResult{}
@@ -1238,14 +1248,15 @@ func (stream *streamedExecution) retainNamedOutputs(ctx context.Context, complet
 // primaryNamedOutputs is the table of named outputs the series' primary
 // query aligned, which its events' detection snapshots read; nil when that
 // query asked for none.
-func (stream *streamedExecution) primaryNamedOutputs(inputs []execution.SeriesEvaluationInputRequest) *execution.NamedOutputRecords {
-	if stream.namedOutputs == nil {
+func primaryNamedOutputs(namedOutputs map[execution.PhysicalQueryDigest]*execution.NamedOutputRecords,
+	inputs []execution.SeriesEvaluationInputRequest) *execution.NamedOutputRecords {
+	if namedOutputs == nil {
 		return nil
 	}
 	for _, input := range inputs {
 		for _, binding := range input.Inputs {
 			if binding.Role == execution.InputRolePrimary {
-				if table := stream.namedOutputs[binding.Provenance.PhysicalQuery]; table != nil {
+				if table := namedOutputs[binding.Provenance.PhysicalQuery]; table != nil {
 					return table
 				}
 			}
@@ -1276,6 +1287,23 @@ func hostOverlaysRetainedBytes(overlays map[execution.PlanIdentity]map[string]js
 		}
 	}
 	return total
+}
+
+// namedInputIndexOf is header's named-input index with the builder of its
+// series' inputs: what a Slot's stream begins with. It reads and writes no
+// Slot: an early judgement of a realtime point builds a series' inputs by
+// the same index (016 B5 4b).
+func namedInputIndexOf(header execution.InternalExecutionHeader) (preparedNamedInputIndex, error) {
+	inputBuilder, err := execution.PrepareSeriesEvaluationInputBuilder(header)
+	if err != nil {
+		return preparedNamedInputIndex{}, fmt.Errorf("alarmd worker: invalid execution header: %w", err)
+	}
+	prepared, err := prepareNamedInputIndex(header)
+	if err != nil {
+		return preparedNamedInputIndex{}, fmt.Errorf("alarmd worker: prepare named-input index: %w", err)
+	}
+	prepared.inputBuilder = inputBuilder
+	return prepared, nil
 }
 
 func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedNamedInputIndex, error) {
@@ -1357,8 +1385,13 @@ func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedN
 	return prepared, nil
 }
 
-func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecutionBatch) (execution.SeriesIdentityDigest, error) {
-	query, found := stream.prepared.queries[batch.PhysicalQuery]
+// validSeriesBatch checks a series batch against the frozen requirements
+// and queries prepared indexes, its window at evaluation, and says its one
+// series. It reads and writes no Slot: the Slot's stream and an early
+// judgement of a realtime point check a batch alike (016 B5 4b).
+func validSeriesBatch(prepared *preparedNamedInputIndex, evaluation execution.EvaluationTime,
+	batch execution.SeriesExecutionBatch) (execution.SeriesIdentityDigest, error) {
+	query, found := prepared.queries[batch.PhysicalQuery]
 	if !found || query.QueryRevision != batch.QueryRevision || batch.CompletionRef == "" || batch.Dataset == nil ||
 		batch.Dataset.Len() == 0 || len(batch.Inputs) == 0 || batch.Delivery.PhysicalQuery != batch.PhysicalQuery ||
 		batch.Delivery.QueryRevision != batch.QueryRevision || batch.Delivery.Series != 1 ||
@@ -1383,7 +1416,7 @@ func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecu
 			consumer    execution.ConsumerRef
 			requirement execution.RequirementID
 		}{consumer: binding.Consumer, requirement: binding.RequirementID}
-		requirement, known := stream.prepared.requirementByKey[key]
+		requirement, known := prepared.requirementByKey[key]
 		if !known {
 			return "", namedInputError(codeSeriesBindingOutsideRequirements, "binding is outside the frozen consumer requirement set")
 		}
@@ -1393,7 +1426,7 @@ func (stream *streamedExecution) validateSeriesBatch(batch execution.SeriesExecu
 		seen[key] = struct{}{}
 		if binding.Dataset != batch.Dataset || binding.View == nil || !binding.View.Uses(batch.Dataset) ||
 			binding.Consumer != key.consumer || binding.DatasetName != requirement.DatasetName ||
-			binding.Role != requirement.Role || binding.QueryWindow != requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime) ||
+			binding.Role != requirement.Role || binding.QueryWindow != requirement.AbsoluteWindow(evaluation) ||
 			binding.ProviderResult != batch.CompletionRef || binding.Provenance.PhysicalQuery != batch.PhysicalQuery ||
 			binding.Provenance.AttemptNo == 0 || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
 			binding.Completeness != execution.CompletenessFull || binding.DataState != execution.DataStateData ||
@@ -1707,42 +1740,18 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 			stream.namedOutputs[query.PhysicalQuery] = query.NamedOutputs
 		}
 	}
-	physical := make(map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, len(completion.PhysicalQueries))
-	for _, item := range completion.PhysicalQueries {
-		sourceBackend := physicalFailureCategory(item.RouteFacts) == observability.QueryFailureCategorySourceBackend || backendDidNotAnswer(item.RouteFacts)
-		physical[item.PhysicalQuery] = classifiedPhysicalCompletion{PhysicalQueryCompletion: item, sourceBackend: sourceBackend,
-			sentLate: !sourceBackend && timedOutSentLate(item.RouteFacts)}
-	}
-	completionBindings := make(map[struct {
-		consumer    execution.ConsumerRef
-		requirement execution.RequirementID
-	}]execution.NamedInputBinding, len(completion.CompletionBindings))
-	for _, binding := range completion.CompletionBindings {
-		key := struct {
-			consumer    execution.ConsumerRef
-			requirement execution.RequirementID
-		}{consumer: binding.Consumer, requirement: binding.RequirementID}
-		requirement, known := stream.prepared.requirementByKey[key]
-		item, ok := physical[binding.Provenance.PhysicalQuery]
-		query, queryOK := stream.prepared.queries[binding.Provenance.PhysicalQuery]
-		if !known || !ok || !queryOK || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
-			binding.DatasetName != requirement.DatasetName || binding.Role != requirement.Role ||
-			binding.QueryWindow != requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime) ||
-			binding.Provenance.AttemptNo == 0 {
-			return completionContractError(codeCompletionBindingMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
-		}
-		if err := execution.ValidateNamedInputCompletion(binding, item.PhysicalQueryCompletion); err != nil {
-			return completionContractError(codeCompletionBindingPhysicalMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
-		}
-		if _, duplicate := completionBindings[key]; duplicate {
-			return completionContractError(codeDuplicateCompletionBinding, "alarmd worker: duplicate completion binding")
-		}
-		stream.addShared(func() {
-			stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
-			stream.queryEvidence.observeSentLate(binding, item.sentLate)
+	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
+	completionBindings, bindingsErr := checkedCompletionBindings(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, physical,
+		completion.CompletionBindings, func(binding execution.NamedInputBinding, item classifiedPhysicalCompletion) {
+			stream.addShared(func() {
+				stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
+				stream.queryEvidence.observeSentLate(binding, item.sentLate)
+			})
+			stream.noteAnswerTruncation(binding, item.RouteFacts)
+			stream.noteNoDataWithheld(binding, item.RouteFacts)
 		})
-		stream.noteAnswerTruncation(binding, item.RouteFacts)
-		completionBindings[key] = binding
+	if bindingsErr != nil {
+		return bindingsErr
 	}
 	// Each series' binding is settled by its query's completion. What that
 	// changes is the same for every series of the query, so the settled
@@ -1756,6 +1765,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		}
 		stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
 		stream.noteAnswerTruncation(binding, item.RouteFacts)
+		stream.noteNoDataWithheld(binding, item.RouteFacts)
 		switch item.Completeness {
 		case execution.CompletenessFull:
 			if binding.Completeness != execution.CompletenessFull {
@@ -1815,7 +1825,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		}
 		sort.Slice(series, func(i, j int) bool { return series[i] < series[j] })
 		for _, identity := range series {
-			inputs, err := stream.seriesInputs(*due, identity, physical, completionBindings, completion.PhysicalQueries)
+			inputs, err := stream.inputReader().seriesInputs(*due, identity, physical, completionBindings, completion.PhysicalQueries)
 			if err != nil {
 				return err
 			}
@@ -2063,7 +2073,7 @@ func (stream *streamedExecution) preparedInputs(prepared preparedSeries) ([]exec
 		return prepared.inputs, nil
 	}
 	inputs := stream.completionInputs
-	return stream.seriesInputs(*prepared.due, prepared.identity, inputs.physical, inputs.bindings, inputs.completions)
+	return stream.inputReader().seriesInputs(*prepared.due, prepared.identity, inputs.physical, inputs.bindings, inputs.completions)
 }
 
 // preparedBindings is every binding of a prepared series' inputs, as
@@ -2086,7 +2096,7 @@ func (stream *streamedExecution) preparedBindings(prepared preparedSeries) []exe
 	var bindings []execution.NamedInputBinding
 	for _, consumer := range stream.prepared.consumersByPlan[prepared.due.Identity] {
 		for _, requirement := range stream.prepared.requirementsByConsumer[consumer] {
-			binding, err := stream.completedBinding(consumer, prepared.identity, requirement, inputs.physical, inputs.bindings)
+			binding, err := stream.inputReader().completedBinding(consumer, prepared.identity, requirement, inputs.physical, inputs.bindings)
 			if err == nil {
 				bindings = append(bindings, binding)
 			}
@@ -2208,7 +2218,7 @@ func (stream *streamedExecution) evaluateSeries(
 			return err
 		}
 		due := *prepared.due
-		if incomplete := primaryIncompleteBindings(inputs); len(incomplete) != 0 {
+		if incomplete := primaryIncompleteBindings(inputs); len(incomplete) != 0 && !partialRoundProvable(due, inputs, stream.gaps) {
 			if err := flush(); err != nil {
 				return err
 			}
@@ -2221,17 +2231,14 @@ func (stream *streamedExecution) evaluateSeries(
 			}
 			continue
 		}
-		version, err := execution.BuildApplyVersion(stream.header.Contract, due.StateApplyEpoch)
+		item, err := seriesStateItem(stream.header.Contract, due, prepared.identity,
+			stream.segments.sampled(due, due.StateGeneration, segment.FamilyReal))
 		if err != nil {
 			return err
 		}
 		stream.addShared(func() { stream.seriesCensus.Read++ })
 		pending = append(pending, completedSeries{due: due, series: prepared.identity, inputs: inputs,
-			position: position,
-			item: execution.StatePreflightItem{Identity: execution.StateKeyIdentity{
-				Plan: due.Identity, StateGeneration: due.StateGeneration, SeriesIdentityDigest: prepared.identity,
-			}, ApplyVersion: version, CarryFrom: carryFrom(due), Sharded: !due.Shard.IsZero(),
-				VerifyCached: stream.segments.sampled(due, due.StateGeneration, segment.FamilyReal)}})
+			position: position, item: item})
 		if len(pending) >= batchLimit {
 			if err := next(); err != nil {
 				return err
@@ -2675,7 +2682,25 @@ func planIdentityLess(left, right execution.PlanIdentity) bool {
 	return left.StrategyID < right.StrategyID
 }
 
-func (stream *streamedExecution) seriesInputs(
+// seriesInputReader is what a series' named inputs are built from: the
+// frozen named-input index, the bindings streamed for the Slot's series,
+// the Slot's evaluation time and its attempt. It reads and writes no Slot:
+// the Slot's stream and an early judgement of a realtime point build a
+// series' inputs by the same code (016 B5 4b).
+type seriesInputReader struct {
+	prepared   *preparedNamedInputIndex
+	streamed   map[streamedInputKey]streamedInput
+	evaluation execution.EvaluationTime
+	attemptNo  uint32
+}
+
+// inputReader is the stream's series inputs as they stand.
+func (stream *streamedExecution) inputReader() seriesInputReader {
+	return seriesInputReader{prepared: &stream.prepared, streamed: stream.streamed,
+		evaluation: stream.header.Contract.Slot.EvaluationTime, attemptNo: stream.request.AttemptNo}
+}
+
+func (reader seriesInputReader) seriesInputs(
 	due execution.DuePlan,
 	series execution.SeriesIdentityDigest,
 	physical map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion,
@@ -2685,19 +2710,19 @@ func (stream *streamedExecution) seriesInputs(
 	}]execution.NamedInputBinding,
 	completions []execution.PhysicalQueryCompletion,
 ) ([]execution.SeriesEvaluationInputRequest, error) {
-	consumers := stream.prepared.consumersByPlan[due.Identity]
+	consumers := reader.prepared.consumersByPlan[due.Identity]
 	inputs := make([]execution.SeriesEvaluationInputRequest, 0, len(consumers))
 	for _, consumer := range consumers {
-		bindings := make([]execution.NamedInputBinding, 0, len(stream.prepared.requirementsByConsumer[consumer]))
-		for _, requirement := range stream.prepared.requirementsByConsumer[consumer] {
-			binding, err := stream.completedBinding(consumer, series, requirement, physical, completionBindings)
+		bindings := make([]execution.NamedInputBinding, 0, len(reader.prepared.requirementsByConsumer[consumer]))
+		for _, requirement := range reader.prepared.requirementsByConsumer[consumer] {
+			binding, err := reader.completedBinding(consumer, series, requirement, physical, completionBindings)
 			if err != nil {
 				return nil, fmt.Errorf("alarmd worker: Plan %s Level %d named input: %w",
 					due.Identity.StrategyID, consumer.LevelID, err)
 			}
 			bindings = append(bindings, binding)
 		}
-		input, err := stream.prepared.inputBuilder.Build(consumer, series, bindings, completions)
+		input, err := reader.prepared.inputBuilder.Build(consumer, series, bindings, completions)
 		if err != nil {
 			return nil, wrapNamedInputError(codeNamedInputExactSetInvalid,
 				fmt.Errorf("alarmd worker: Plan %s Level %d named-input exact set: %w",
@@ -2708,7 +2733,7 @@ func (stream *streamedExecution) seriesInputs(
 	return inputs, nil
 }
 
-func (stream *streamedExecution) completedBinding(
+func (reader seriesInputReader) completedBinding(
 	consumer execution.ConsumerRef,
 	series execution.SeriesIdentityDigest,
 	requirement execution.DataRequirement,
@@ -2719,7 +2744,7 @@ func (stream *streamedExecution) completedBinding(
 	}]execution.NamedInputBinding,
 ) (execution.NamedInputBinding, error) {
 	key := streamedInputKey{consumer: consumer, series: series, requirement: requirement.RequirementID}
-	if entry, found := stream.streamed[key]; found {
+	if entry, found := reader.streamed[key]; found {
 		return entry.binding(), nil
 	}
 	templateKey := struct {
@@ -2729,7 +2754,7 @@ func (stream *streamedExecution) completedBinding(
 	if binding, found := completionBindings[templateKey]; found {
 		return binding, nil
 	}
-	query, err := stream.queryForRequirement(consumer, requirement, completionBindings)
+	query, err := reader.queryForRequirement(consumer, requirement, completionBindings)
 	if err != nil {
 		return execution.NamedInputBinding{}, err
 	}
@@ -2740,10 +2765,10 @@ func (stream *streamedExecution) completedBinding(
 	binding := execution.NamedInputBinding{
 		Consumer: consumer, RequirementID: requirement.RequirementID, DatasetName: requirement.DatasetName,
 		Role: requirement.Role, ProviderResult: completed.Ref,
-		QueryWindow:  requirement.AbsoluteWindow(stream.header.Contract.Slot.EvaluationTime),
+		QueryWindow:  requirement.AbsoluteWindow(reader.evaluation),
 		Completeness: completed.Completeness, Disposition: execution.AccessAvailable, ImpactScope: execution.ImpactLevel,
 		PartialEvidence: completed.PartialEvidence,
-		Provenance:      execution.InputProvenance{PhysicalQuery: query.Digest, AttemptNo: stream.request.AttemptNo},
+		Provenance:      execution.InputProvenance{PhysicalQuery: query.Digest, AttemptNo: reader.attemptNo},
 	}
 	switch completed.Completeness {
 	case execution.CompletenessFull:
@@ -2766,7 +2791,12 @@ func (stream *streamedExecution) completedBinding(
 	return binding, nil
 }
 
-func (stream *streamedExecution) queryForRequirement(
+// queryForRequirement is the frozen physical query consumer reads
+// requirement by: the one a streamed binding of theirs names, the first met
+// in the map, since every binding streamed for one (consumer, requirement)
+// is of one physical query; else the one the completion's template binding
+// names; else the one query frozen for the requirement's logical query.
+func (reader seriesInputReader) queryForRequirement(
 	consumer execution.ConsumerRef,
 	requirement execution.DataRequirement,
 	completionBindings map[struct {
@@ -2774,9 +2804,9 @@ func (stream *streamedExecution) queryForRequirement(
 		requirement execution.RequirementID
 	}]execution.NamedInputBinding,
 ) (execution.PlannedPhysicalQueryRef, error) {
-	for key, entry := range stream.streamed {
+	for key, entry := range reader.streamed {
 		if key.consumer == consumer && key.requirement == requirement.RequirementID {
-			return stream.prepared.queries[entry.shared.Provenance.PhysicalQuery], nil
+			return reader.prepared.queries[entry.shared.Provenance.PhysicalQuery], nil
 		}
 	}
 	templateKey := struct {
@@ -2784,11 +2814,11 @@ func (stream *streamedExecution) queryForRequirement(
 		requirement execution.RequirementID
 	}{consumer: consumer, requirement: requirement.RequirementID}
 	if binding, found := completionBindings[templateKey]; found {
-		return stream.prepared.queries[binding.Provenance.PhysicalQuery], nil
+		return reader.prepared.queries[binding.Provenance.PhysicalQuery], nil
 	}
 	var selected execution.PlannedPhysicalQueryRef
 	found := false
-	for _, query := range stream.prepared.queries {
+	for _, query := range reader.prepared.queries {
 		if execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef {
 			continue
 		}
@@ -2801,6 +2831,23 @@ func (stream *streamedExecution) queryForRequirement(
 		return execution.PlannedPhysicalQueryRef{}, namedInputError(codeRequirementQueryMissing, "frozen requirement physical query is missing")
 	}
 	return selected, nil
+}
+
+// seriesStateItem is how a series of due is read from its Runtime State
+// for the Slot of contractRef: its key, the version the Slot writes it at,
+// the State it carries from, and whether a cached view of it is verified.
+// It reads and writes no Slot: an early judgement of a realtime point reads
+// the series' State by the same item as the Slot does (016 B5 4b).
+func seriesStateItem(contractRef execution.FrozenExecutionContractRef, due execution.DuePlan, series execution.SeriesIdentityDigest,
+	verifyCached bool) (execution.StatePreflightItem, error) {
+	version, err := execution.BuildApplyVersion(contractRef, due.StateApplyEpoch)
+	if err != nil {
+		return execution.StatePreflightItem{}, err
+	}
+	return execution.StatePreflightItem{Identity: execution.StateKeyIdentity{
+		Plan: due.Identity, StateGeneration: due.StateGeneration, SeriesIdentityDigest: series,
+	}, ApplyVersion: version, CarryFrom: carryFrom(due), Sharded: !due.Shard.IsZero(),
+		VerifyCached: verifyCached}, nil
 }
 
 // completedSeries is one series whose inputs are complete and whose Runtime
@@ -2908,6 +2955,19 @@ func primaryIncompleteBindings(inputs []execution.SeriesEvaluationInputRequest) 
 		primaryIncomplete = append(primaryIncomplete, primaryIncompleteIn(input.Inputs)...)
 	}
 	return primaryIncomplete
+}
+
+// partialRoundProvable is whether a series of due whose PRIMARY came back
+// PARTIAL is evaluated rather than set aside as incomplete (016 B3b): by the
+// predicates the evaluation reads too, so the two never disagree - every
+// Level registered for the input's evidence, under a guard of the Slot's
+// loaded markers its proofs stand on.
+func partialRoundProvable(due execution.DuePlan, inputs []execution.SeriesEvaluationInputRequest, gaps execution.GapLoadResult) bool {
+	var bindings []execution.NamedInputBinding
+	for _, input := range inputs {
+		bindings = append(bindings, input.Inputs...)
+	}
+	return execution.PartialPrimaryProvable(due, bindings) && execution.PartialGuardCompatible(due, gaps)
 }
 
 // primaryIncompleteIn is the PRIMARY bindings of a series that are not FULL.
@@ -4090,6 +4150,66 @@ func physicalFailureReason(facts execution.ProviderRouteFacts) (execution.Reason
 
 func provisionalResult(result execution.EvaluationResult) (observability.Result, execution.ReasonCode) {
 	return result.Result, result.ReasonCode
+}
+
+// checkedCompletionBindings is a completion's bindings by (consumer,
+// requirement), each checked against the frozen requirement and query
+// prepared indexes, its window at evaluation, and its physical completion,
+// none repeated. observe, when given, is told each binding as it is
+// checked, with its completion: the Slot's evidence of it, in the order it
+// always took. It reads and writes no Slot: the Slot's completion and an
+// early judgement of a realtime point check a completion alike (016 B5 4b).
+func checkedCompletionBindings(prepared *preparedNamedInputIndex, evaluation execution.EvaluationTime,
+	physical map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, bindings []execution.NamedInputBinding,
+	observe func(execution.NamedInputBinding, classifiedPhysicalCompletion),
+) (map[struct {
+	consumer    execution.ConsumerRef
+	requirement execution.RequirementID
+}]execution.NamedInputBinding, error) {
+	completionBindings := make(map[struct {
+		consumer    execution.ConsumerRef
+		requirement execution.RequirementID
+	}]execution.NamedInputBinding, len(bindings))
+	for _, binding := range bindings {
+		key := struct {
+			consumer    execution.ConsumerRef
+			requirement execution.RequirementID
+		}{consumer: binding.Consumer, requirement: binding.RequirementID}
+		requirement, known := prepared.requirementByKey[key]
+		item, ok := physical[binding.Provenance.PhysicalQuery]
+		query, queryOK := prepared.queries[binding.Provenance.PhysicalQuery]
+		if !known || !ok || !queryOK || execution.LogicalQueryRef(query.QueryRevision) != requirement.LogicalQueryRef ||
+			binding.DatasetName != requirement.DatasetName || binding.Role != requirement.Role ||
+			binding.QueryWindow != requirement.AbsoluteWindow(evaluation) ||
+			binding.Provenance.AttemptNo == 0 {
+			return nil, completionContractError(codeCompletionBindingMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
+		}
+		if err := execution.ValidateNamedInputCompletion(binding, item.PhysicalQueryCompletion); err != nil {
+			return nil, completionContractError(codeCompletionBindingPhysicalMismatch, "alarmd worker: completion binding differs from frozen requirement or physical completion")
+		}
+		if _, duplicate := completionBindings[key]; duplicate {
+			return nil, completionContractError(codeDuplicateCompletionBinding, "alarmd worker: duplicate completion binding")
+		}
+		if observe != nil {
+			observe(binding, item)
+		}
+		completionBindings[key] = binding
+	}
+	return completionBindings, nil
+}
+
+// classifiedPhysicalCompletions is a completion's physical queries by
+// digest, each classified: whether it failed on the source backend, and
+// whether a timeout of it was sent late. It reads and writes no Slot: the
+// Slot's completion and an early judgement classify alike (016 B5 4b).
+func classifiedPhysicalCompletions(completions []execution.PhysicalQueryCompletion) map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion {
+	physical := make(map[execution.PhysicalQueryDigest]classifiedPhysicalCompletion, len(completions))
+	for _, item := range completions {
+		sourceBackend := physicalFailureCategory(item.RouteFacts) == observability.QueryFailureCategorySourceBackend || backendDidNotAnswer(item.RouteFacts)
+		physical[item.PhysicalQuery] = classifiedPhysicalCompletion{PhysicalQueryCompletion: item, sourceBackend: sourceBackend,
+			sentLate: !sourceBackend && timedOutSentLate(item.RouteFacts)}
+	}
+	return physical
 }
 
 type classifiedPhysicalCompletion struct {

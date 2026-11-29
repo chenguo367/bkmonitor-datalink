@@ -543,6 +543,17 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	if f := observation.SlotBudgetUsage; f != nil {
 		attributes = append(attributes, slog.Any("slot_budget_usage", f))
 	}
+	// Flat, so a log query can group a Query Group's failed attempts by them.
+	if f := observation.SliceAttempt; f != nil {
+		attributes = append(attributes,
+			slog.Uint64("input_slices", f.InputSlices),
+			slog.Uint64("input_slice_timeouts", f.InputSliceTimeouts),
+			slog.Uint64("input_slice_timeout_deepening", f.InputSliceTimeoutDeepening),
+			slog.Uint64("shape_leaves", f.ShapeLeaves),
+			slog.String("timed_out_slice", f.TimedOutSlice),
+			slog.Bool("timed_out_slice_truncated", f.TimedOutSliceTruncated),
+			slog.Int("timed_out_slice_bytes", f.TimedOutSliceBytes))
+	}
 	if f := observation.WarmingPeak; f != nil {
 		attributes = append(attributes,
 			slog.Time("warming_hour_start", f.HourStart),

@@ -34,6 +34,15 @@ import (
 )
 
 type Ports struct {
+	// ObserveRealtimeEarlyMismatches hears the records of a Plan an event
+	// was written early for that closed with another, by why
+	// (observability.RealtimeEarlyMismatchReasons); nil hears nothing.
+	ObserveRealtimeEarlyMismatches func(reason string, records uint64)
+	// ObserveRealtimeEarlyCompared hears every record of a Plan whose output
+	// was written that an event was written early for, by how it was held
+	// against its closing event (observability.RealtimeEarlyComparedResults);
+	// nil hears nothing.
+	ObserveRealtimeEarlyCompared func(result string, records uint64)
 	// EffectiveTime supplies bounded legacy facts; nil yields UNKNOWN for legacy schedules.
 	EffectiveTime strategy.EffectiveTimeProvider
 	// Now is the wall clock the effective time is judged at: the moment the
@@ -747,6 +756,15 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 	}
 	started := time.Now()
 	stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request}}
+	// A failed attempt read in slices says what it read on its line, the
+	// usage a completed Slot carries left to those (SliceAttemptOf).
+	defer func() {
+		if executeErr != nil {
+			if facts := stream.sliceAttemptFacts(); facts != nil {
+				executeErr = &sliceAttemptError{err: executeErr, facts: facts}
+			}
+		}
+	}()
 	defer stream.releaseProvisional()
 	// Before the release: no read ahead outlives the Slot, and what it holds
 	// goes back with the rest.
@@ -1120,6 +1138,9 @@ func (stream *streamedExecution) budgetUsage() execution.SlotBudgetUsage {
 		InputSliceShapeFolded:               shapes[20],
 		InputSliceShapeLeafCapReached:       shapes[21],
 		InputSliceShapeSwitchedToSuffix:     shapes[22],
+		InputSliceShapeKeptAfterRefusal:     shapes[23],
+		InputSliceShapeRoomMadeForSize:      shapes[24],
+		InputSliceShapeDeferredForSize:      shapes[25],
 		InputSliceCutOn:                     stream.sliceCutFrom(),
 		InputSliceDimension:                 stream.sliceDimension(),
 		InputSlicesDeferred:                 stream.slicesDeferred(),
@@ -2041,8 +2062,11 @@ func (coordinator *SlotExecutionCoordinator) finalizeSummarized(
 		}
 		if planResult.HistoryCoverage.Resumed > 0 {
 			// Series an earlier attempt applied, resumed before evaluation:
-			// the segment shadow cannot tell this round's membership.
+			// the segment shadow cannot tell this round's membership, nor
+			// are its events written early held against what this round
+			// writes.
 			apply.shadow.retried(due)
+			apply.noteEarlyResumed(due.Identity)
 		}
 		output, err := apply.applyPlanState(ctx, due, planResult.StateResults, loadedState, stateIndex)
 		if err != nil {
@@ -3719,6 +3743,17 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 	}
 	if err != nil && stream.slicing() && errors.Is(err, errSliceOverflow) {
 		if refused := stream.splitSlice(leaf); refused != nil {
+			// Let go for its size in a tree cut by prefix with no room for
+			// its split, even with the slices this Slot read empty folded
+			// (sliceReading.makeRoom): read last, every other slice read and
+			// foldable by then, in this Slot - its time is not spent - and
+			// split there (deferForSize); read last and still without room,
+			// it is refused for it by name, INPUT_SLICE_LEAVES_EXHAUSTED (015
+			// C2 section 4.9).
+			if word, _ := InputSliceRefusal(refused); word == contract.ReasonInputSliceLeavesExhausted && stream.slices.byPrefix() &&
+				stream.slices.deferForSize(leaf) {
+				return sliceAgain, execution.SlotExecutionResult{}, nil
+			}
 			refused = stream.finalSliceRefusal(refused)
 			coordinator.voidRefusedShape(run.request.Contract.Slot.QueryGroup, stream.slices, refused)
 			coordinator.observeQueryFailure(ctx, run.request.Operation, run.started, "execute", refused)
@@ -3727,7 +3762,13 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 		return sliceAgain, execution.SlotExecutionResult{}, nil
 	}
 	if err != nil && stream.slicing() && sliceReadTimedOut(err) && !isReadinessDeferred(err) {
-		if took, provider := timedOutTook(err, time.Since(sliceStarted)); provider && stream.splitsOnTimeout(ctx, took) {
+		took, provider := timedOutTook(err, time.Since(sliceStarted))
+		// The slice the provider timed out, for a failed attempt's line
+		// (sliceAttemptFacts).
+		if provider {
+			stream.slices.timedOutSlice = leaf.Slice
+		}
+		if provider && stream.splitsOnTimeout(ctx, took) {
 			// Put on its size: let go and split as a slice past its
 			// limit is, its children read in its place, once a Slot. A
 			// Slot whose children complete is no timeout of its group's
@@ -3809,8 +3850,17 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 		return sliceFailed, execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedQueryFailed, fmt.Errorf("alarmd worker: query: %w", err))
 	}
 	stream.seams.readEnded(ended)
+	// The query returns as its last read does: each read judged marks it
+	// again, the last the Slot's input whole. The post-query tail the
+	// scheduler measures from it sizes the Query Group's live reserve
+	// (execution.LiveReserve); marked at a sliced Slot's first slice, the
+	// tail held every later slice's read, the reserve grew with the reads
+	// and the next Slot's read window shrank until its later slices started
+	// past their deadline (015 O5). A Slot read whole marks it once, here, as
+	// before slices. Reads are judged one at a time, on the Slot's own
+	// stream or the dispatch's, so the last marked is the latest.
+	execution.MarkQueryReturned(ctx, time.Now())
 	if !run.read {
-		execution.MarkQueryReturned(ctx, time.Now())
 		run.completionCtx, run.cancelCompletion = shortPeriodCompletionContext(ctx, run.request.Operation, stream.header)
 		stream.applyCtx = run.completionCtx
 		run.read = true

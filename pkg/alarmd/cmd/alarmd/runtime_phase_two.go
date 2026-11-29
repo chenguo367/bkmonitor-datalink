@@ -679,6 +679,10 @@ type phaseTwoQueryGroupRuntime interface {
 
 type phaseTwoWorkerBundleDependencies struct {
 	Config config.Config
+	// FrozenPlans resolves a Slot contract to its Plans, the worker's own
+	// (newProductionFrozenExecution): what FrozenPlanAt answers a Slot peeked
+	// ahead of its Runner with, observing no freeze (016 B5, B6).
+	FrozenPlans peekedFrozenPlans
 	// Flights is the process's query coordinator, whose budget the bundle
 	// sizes from the work it owns (schedulerShaper); nil keeps the startup
 	// shape.

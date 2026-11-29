@@ -17,9 +17,11 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -83,7 +85,7 @@ func (reading *sliceReading) forgetDimensions() {
 		reading.shape.started, reading.shape.dropped = false, observability.InputSliceShapeVoidedDimensions
 	}
 	reading.tree, reading.dimensions, reading.cutFrom, reading.deferred, reading.asked = nil, nil, "", nil, 1
-	reading.starting = nil
+	reading.starting, reading.sizedLast = nil, nil
 }
 
 // sliceSampleValues bounds the values a slice keeps of each dimension it may
@@ -166,8 +168,13 @@ type sliceReading struct {
 	// hold is not known (inputslice.LeafRead.TimedOut).
 	timedOutLeaves map[int]bool
 	// roomFolded is the slices this read folded into their rest to make room
-	// for a split for a timeout (makeRoom), counted folded.
+	// for a split (makeRoom), counted folded.
 	roomFolded uint64
+	// roomMadeForSize is the slices this read let go for their size and split
+	// once room was made for it (makeRoom), counted room_made_for_size;
+	// deferredForSize the ones it let go for their size with no room even
+	// so, read last instead (deferForSize), counted deferred_for_size.
+	roomMadeForSize, deferredForSize uint64
 	// deepeningBefore is the Slots in a row before this one that split the
 	// Query Group's tree cut by prefix deeper for a timeout
 	// (slicedReading.timeoutDeepening).
@@ -229,6 +236,14 @@ type sliceReading struct {
 	// deferredRead how many slices read last for it landed.
 	deferred, degraded map[string]bool
 	deferredRead       uint64
+	// sizedLast is the slices this read let go for their size with no room
+	// to split them, read last in it (deferForSize): its own, apart from
+	// deferred, which is the provider's timeouts the Slot before and what
+	// deferredRead counts. The order reads the two together.
+	sizedLast map[string]bool
+	// timedOutSlice is the last slice the provider timed out in this read,
+	// for a failed attempt's line (sliceAttemptFacts).
+	timedOutSlice execution.InputSlice
 	// starting is the leaves this read started in from its memory - counted
 	// on the cut a read before chose, or in its shape - and startDiscarded
 	// whether one of them was let go for its size: the cut remembered did not
@@ -336,10 +351,13 @@ func (stream *streamedExecution) sliceTimeoutDeepening() uint64 {
 	return stream.slices.deepeningBefore + 1
 }
 
-// makeRoom is whether the split for a timeout that err refused for the leaves
-// a tree may have can be made again: a tree cut by prefix folds the slices
-// this read read empty into their rest until a split by prefix fits
-// (inputslice.Tree.MakeRoom), counted folded. Called under treeMu.
+// makeRoom is whether the split that err refused for the leaves a tree may
+// have - for a timeout, or for a slice let go for its size - can be made
+// again: a tree cut by prefix folds the slices this read read empty into
+// their rest until a split by prefix fits (inputslice.Tree.MakeRoom), counted
+// folded. A split for a slice's size is of no more leaves than one by prefix:
+// the classes of its values' ends, or a split by prefix at the root. Called
+// under treeMu.
 func (reading *sliceReading) makeRoom(err error) bool {
 	var concentrated *inputslice.ValueConcentratedError
 	if !errors.As(err, &concentrated) || concentrated.Reason != inputslice.ReasonMaxLeaves || !reading.byPrefix() {
@@ -369,13 +387,13 @@ func (reading *sliceReading) roomReads() map[int]inputslice.LeafRead {
 // Group whose slice the provider times out a level deeper every Slot would
 // start over every time. A tree it cannot bring within them is kept as it is,
 // and dropped so, counted voided_max_leaves.
-func (reading *sliceReading) compactForNext() {
+func (reading *sliceReading) compactForNext(children int) {
 	reading.treeMu.Lock()
 	defer reading.treeMu.Unlock()
-	if reading.tree == nil || !reading.tree.ByPrefix() || reading.tree.Leaves() <= inputslice.MaxLeaves-3 {
+	if reading.tree == nil || !reading.tree.ByPrefix() {
 		return
 	}
-	folded, _ := reading.tree.CompactForNext(reading.roomReads())
+	folded, _ := reading.tree.CompactForNext(reading.roomReads(), children)
 	reading.roomFolded += folded
 }
 
@@ -386,13 +404,36 @@ func (reading *sliceReading) compactForNext() {
 // room to make.
 func (reading *sliceReading) deferLeaf(leaf inputslice.Leaf) bool {
 	digest := leaf.Slice.Digest()
-	if reading.deferred[digest] {
+	if reading.deferred[digest] || reading.sizedLast[digest] {
 		return false
 	}
 	if reading.degraded == nil {
 		reading.degraded = make(map[string]bool)
 	}
 	reading.degraded[digest] = true
+	return true
+}
+
+// deferForSize has this read read leaf last - every other slice read first,
+// those read empty foldable into their rests by then (makeRoom) - for a slice
+// let go for its size whose split has no room in a tree cut by prefix (015
+// C2 section 4.9): its time is not spent, so the Slot reads on rather than
+// fail. Once a slice: false for one read last already, which, still without
+// room, is refused for it. Kept apart from deferred (sizedLast): it is not
+// what the next read is told (degraded), nor a slice the provider timed out
+// the Slot before (deferredRead).
+func (reading *sliceReading) deferForSize(leaf inputslice.Leaf) bool {
+	digest := leaf.Slice.Digest()
+	if reading.deferred[digest] || reading.sizedLast[digest] {
+		return false
+	}
+	reading.treeMu.Lock()
+	if reading.sizedLast == nil {
+		reading.sizedLast = make(map[string]bool)
+	}
+	reading.sizedLast[digest] = true
+	reading.treeMu.Unlock()
+	reading.deferredForSize++
 	return true
 }
 
@@ -591,11 +632,17 @@ func (stream *streamedExecution) noteSliceLetGo(ctx context.Context, limit, reta
 }
 
 // sliceOthers is what the Slot's side holds beside the slice being read:
-// not the slice's input, nor what the windows in flight give back as they
-// land, nor what the apply side holds.
+// not what the slice holds of its input, nor what the windows in flight give
+// back as they land, nor what the apply side holds. What the slice holds is
+// what its series not yet cut into a window hold (heldInput), not all it
+// took as it was read (slice.input): cut, theirs is a window's give-back;
+// landed, nothing. The two differ once the slice's series are cut - a
+// consumer's limit asked between its slices, as the dispatch sizes a slice
+// it reads ahead by it - and taking off all it took clamped the consumer's
+// others to nothing and its limit to its own size (015 C1, c1-k2-share).
 func (stream *streamedExecution) sliceOthers() uint64 {
 	total := stream.boundTotal()
-	inside := stream.slice.input + stream.applyHeld()
+	inside := stream.heldInput + stream.applyHeld()
 	for phase := range retainPhaseCount {
 		inside += stream.inflightRelease(phase)
 	}
@@ -810,7 +857,7 @@ func (stream *streamedExecution) resetSliceStream() {
 	stream.streamed = make(map[streamedInputKey]streamedInput)
 	stream.shared = sharedBindings{}
 	stream.planSeries = make(map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]struct{})
-	stream.inputHolds = nil
+	stream.inputHolds, stream.heldInput = nil, 0
 	stream.delivered = nil
 	stream.hostOverlays = nil
 }
@@ -890,6 +937,9 @@ type sliceTrees struct {
 	swept   time.Time
 	evicted uint64
 	voided  uint64
+	// keptAfterRefusal is the shapes refused Slots compacted and kept, not
+	// yet counted (keepRefusedShape, takeKeptAfterRefusal).
+	keptAfterRefusal uint64
 }
 
 // sliceStart is when a Query Group last started a Slot on this replica, and
@@ -1592,6 +1642,17 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 	if on.IsZero() {
 		leaves = 1
 	}
+	// A cold start - the read whole ran out of time, no value of it ever
+	// delivered - about to start in slices cut by the fixed alphabet for
+	// want of any value: the values its provider lists cut it past a
+	// dimension of one value instead, at their common prefix (015 C2 section
+	// 4.9, (d)). A Query Group that read whole and answered none is read
+	// whole again and asks nothing.
+	if leaves > 1 && last.timedOutMillis > 0 && from == observability.InputSliceCutOnFirstDimension && last.series == 0 && last.bytes == 0 {
+		if listed, ok := coordinator.listedCut(ctx, request, dimensions); ok {
+			on, from = listed, observability.InputSliceCutOnListedValues
+		}
+	}
 	reading.plannedSliceMillis = last.timedOutMillis / uint64(max(leaves, 1))
 	reading.asked = max(leaves, 1)
 	if leaves <= 1 {
@@ -1673,7 +1734,9 @@ func (reading *sliceReading) cutOnNext(slice *sliceRead, dimensions []string, be
 
 // pending is the slices left to read, in the order to read them: the
 // whole Query Group while no slice has been split off it; the tree's, the
-// slices the provider timed out the Slot before (deferred) after the rest.
+// slices the provider timed out the Slot before (deferred) after the rest,
+// and those let go for their size this Slot with no room to split them
+// (deferForSize).
 // A slice the provider times out with no slice read before it cannot be put
 // on its size - the backend may be slow as a whole - and, read first again,
 // never would be: read after the others, it is judged against them, as any
@@ -1683,16 +1746,22 @@ func (reading *sliceReading) pending() []inputslice.Leaf {
 	if reading.tree == nil {
 		return []inputslice.Leaf{{}}
 	}
+	// The order under treeMu with the tree: a slice let go for its size is
+	// put last as the Slot reads (deferForSize).
 	reading.treeMu.Lock()
-	pending := reading.tree.Pending()
+	pending, deferred := reading.tree.Pending(), reading.deferred
+	sizedLast := make(map[string]bool, len(reading.sizedLast))
+	for digest := range reading.sizedLast {
+		sizedLast[digest] = true
+	}
 	reading.treeMu.Unlock()
-	if len(reading.deferred) == 0 {
+	if len(deferred) == 0 && len(sizedLast) == 0 {
 		return pending
 	}
 	ordered := make([]inputslice.Leaf, 0, len(pending))
 	var last []inputslice.Leaf
 	for _, leaf := range pending {
-		if reading.deferred[leaf.Slice.Digest()] {
+		if digest := leaf.Slice.Digest(); deferred[digest] || sizedLast[digest] {
 			last = append(last, leaf)
 		} else {
 			ordered = append(ordered, leaf)
@@ -1750,10 +1819,13 @@ func (stream *streamedExecution) splitSliceAs(leaf inputslice.Leaf, kept bool) e
 		// The root is cut by the cut its sample makes (inputslice.BestCut):
 		// the dimension and the classes that split its series most evenly.
 		// That cut is what this Slot's retry and the Slot after it start in
-		// (RootCut, NewCut), the same root slices - first-seen by slice, the
-		// markers and the replays hold to them. Only with no sample to cut by
-		// is the first dimension cut by the fixed alphabet, and the row says
-		// so (first_dimension_fallback).
+		// (RootCut, NewCut), the same root slices unless a shape compacted
+		// for the next read folded them (015 C2 section 4.9): nothing holds
+		// to a slice but the estimates and the order carried by its digest -
+		// the markers are a Plan's, first-seen is not judged in slices, a
+		// replay is a read ahead within the Slot. Only with no sample to cut
+		// by is the first dimension cut by the fixed alphabet, and the row
+		// says so (first_dimension_fallback).
 		if cut, ok := inputslice.BestCut(dimensions, sample); ok {
 			// A read whole split for its time is cut by prefix on the
 			// dimension the sample chose, as every tree split for its time
@@ -1783,8 +1855,14 @@ func (stream *streamedExecution) splitSliceAs(leaf inputslice.Leaf, kept bool) e
 	}
 	reading.treeMu.Lock()
 	_, err := split(leaf.ID, sample)
-	if kept && reading.makeRoom(err) {
-		_, err = split(leaf.ID, sample)
+	// No room for it in a tree cut by prefix: room is made by the slices this
+	// read read empty, for a slice let go for its size as for one split for
+	// its time (015 C2 section 4.9); with none, a slice let go for its size is
+	// read last in this read (judgeSliceRead, deferForSize).
+	if reading.makeRoom(err) {
+		if _, err = split(leaf.ID, sample); err == nil && !kept {
+			reading.roomMadeForSize++
+		}
 	}
 	switched := reading.tree.Switched()
 	reading.treeMu.Unlock()
@@ -1960,10 +2038,15 @@ func (coordinator *SlotExecutionCoordinator) rememberSlotInput(request execution
 		if remembered.revision != before.revision {
 			remembered.shape, remembered.history = inputslice.Shape{}, nil
 		}
-		// A tree that switched from prefix keeps the shape it started in for
-		// the retry: the same root slices (inputslice.Tree.RootCut), switched
-		// again at the same slice. Only a Slot that completes leaves it.
-		// A tree cut by prefix keeps the split this Slot made in place of the
+		// A tree that switched from prefix keeps, for the retry, the shape it
+		// started in with the splits this Slot made for the provider's
+		// timeouts, the switch left out (inputslice.Tree.ShapeUnswitched):
+		// the same root slices (inputslice.Tree.RootCut), leaves cut by
+		// prefix alone, switched again at the same slice. Only a Slot that
+		// completes leaves it for a tree cut from the end. Kept as it
+		// started, a Slot that timed out a level deeper and switched each
+		// time would start in the same leaves every time, and never be read
+		// (015 C2 section 4.9). A tree cut by prefix keeps the split this Slot made in place of the
 		// slice the provider timed out (splitsOnTimeout) even when the split
 		// of its child that failed the Slot was refused: a split by prefix is
 		// of up to 41 leaves, and the two of one Slot pass the leaves a tree
@@ -1971,7 +2054,7 @@ func (coordinator *SlotExecutionCoordinator) rememberSlotInput(request execution
 		// refused one, the Query Group would split the same slice the same
 		// way every Slot and never come out of it.
 		keep := reading.keptOnFailure || reading.timeoutSplit && reading.tree != nil && reading.tree.ByPrefix()
-		if keep && (reading.tree == nil || !reading.tree.Switched()) {
+		if keep {
 			remembered.shape, remembered.shapeQuickRounds = coordinator.shapeOnFailure(reading), 0
 			// What its nodes carried goes on with the shape kept, and a split
 			// this Slot made for a slice the provider timed out is judged the
@@ -2198,4 +2281,60 @@ func (err *finalSliceRefusalError) Unwrap() error { return err.err }
 
 func (err *finalSliceRefusalError) DeterministicShareRefusal() (execution.ShareRefusal, bool) {
 	return err.refusal, true
+}
+
+// sliceAttemptFacts is what this attempt read in slices, for its line when
+// it fails (observability.SliceAttemptFacts): the slices it read, the
+// timeouts it split and the Slots in a row cut deeper for one, the slices it
+// started in, and the last slice the provider timed out, its conditions cut
+// to observability.TimedOutSliceMaxBytes. None for a Slot not read in slices.
+func (stream *streamedExecution) sliceAttemptFacts() *observability.SliceAttemptFacts {
+	if !stream.slicing() || stream.slices.tree == nil {
+		return nil
+	}
+	reading := stream.slices
+	facts := &observability.SliceAttemptFacts{InputSlices: stream.slicesRead(),
+		InputSliceTimeouts: stream.sliceTimeoutsSplit(), InputSliceTimeoutDeepening: stream.sliceTimeoutDeepening(),
+		ShapeLeaves: uint64(len(reading.starting))}
+	if len(reading.timedOutSlice.Conditions) != 0 {
+		parts := make([]string, 0, len(reading.timedOutSlice.Conditions))
+		for _, condition := range reading.timedOutSlice.Conditions {
+			op := "req"
+			if condition.Negated {
+				op = "nreq"
+			}
+			parts = append(parts, condition.Dimension+" "+op+" "+condition.Pattern)
+		}
+		text := strings.Join(parts, "; ")
+		facts.TimedOutSliceBytes = len(text)
+		if len(text) > observability.TimedOutSliceMaxBytes {
+			cut := observability.TimedOutSliceMaxBytes
+			for cut > 0 && !utf8.RuneStart(text[cut]) {
+				cut--
+			}
+			text, facts.TimedOutSliceTruncated = text[:cut], true
+		}
+		facts.TimedOutSlice = text
+	}
+	return facts
+}
+
+// sliceAttemptError is a failed attempt's error with what it read in slices
+// (observability.SliceAttemptFacts); its text and its chain are the error's.
+type sliceAttemptError struct {
+	err   error
+	facts *observability.SliceAttemptFacts
+}
+
+func (err *sliceAttemptError) Error() string { return err.err.Error() }
+func (err *sliceAttemptError) Unwrap() error { return err.err }
+
+// SliceAttemptOf is what a failed attempt of a Slot read in slices read, when
+// err is its error (observability.SliceAttemptFacts); nil otherwise.
+func SliceAttemptOf(err error) *observability.SliceAttemptFacts {
+	var attempt *sliceAttemptError
+	if errors.As(err, &attempt) {
+		return attempt.facts
+	}
+	return nil
 }

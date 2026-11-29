@@ -123,6 +123,8 @@ type phaseTwoMetrics struct {
 	sliceReadAheadWaitingSeconds   prometheus.Counter
 	inputSliceTimeouts             *prometheus.CounterVec
 	inputSliceTimeoutDeepening     prometheus.Histogram
+	inputSliceValues               *prometheus.CounterVec
+	inputSliceValuesSeconds        prometheus.Histogram
 	inputSliceShapes               *prometheus.CounterVec
 	noDataStagesAhead              *prometheus.CounterVec
 	noDataGroupsStagedAhead        prometheus.Counter
@@ -194,6 +196,10 @@ type phaseTwoMetrics struct {
 	recoveryBeside                  *prometheus.CounterVec
 	recoveryWithheld                *prometheus.CounterVec
 	multiDetectRecoveryHeld         *prometheus.CounterVec
+	realtimePartialUnavailable      prometheus.Counter
+	realtimeEarlyMismatches         *prometheus.CounterVec
+	realtimeEarlyCompared           *prometheus.CounterVec
+	realtimeEarlyPoints             *prometheus.CounterVec
 	multiDetectUndecided            *prometheus.CounterVec
 	noDataEnd                       *prometheus.CounterVec
 	levelAbnormal                   *prometheus.CounterVec
@@ -202,6 +208,7 @@ type phaseTwoMetrics struct {
 	levelOutcomes                   *prometheus.CounterVec
 	openAlertGate                   *prometheus.CounterVec
 	activeCopy                      *activeCopyCollector
+	realtimeCrosscheck              *realtimeCrosscheckCollector
 	fleetTracker                    *fleetTrackerCollector
 	effectiveTimeRefresh            *effectiveTimeRefreshCollector
 	activationRebuild               *activationRebuildCollector
@@ -662,8 +669,14 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 				"on its own - a history roster only grows, so a Plan that did not fit this round does " +
 				"not fit the next one either, and a steady zero on it is the expected reading; and " +
 				"SKIPPED_ANSWER_TRUNCATED is an answer the query service may have cut at its group cap " +
-				"(uq_answer_truncated_total), which lasts as long as the strategy's groups stay at the cap. " +
-				"Any non-zero on those last two is worth acting on. Every outcome's label is created at startup so a zero can " +
+				"(uq_answer_truncated_total), which lasts as long as the strategy's groups stay at the cap; and " +
+				"SKIPPED_REALTIME_CHANNEL_PENDING is a Plan read from a realtime input whose channel has not taken effect " +
+				"for its item, or whose channel record could not be read: its points are judged, nothing of its no-data " +
+				"is - no group judged absent or present, its memory left as it was - and it lasts from an item's switch " +
+				"to the realtime path until its channel's applied_at and 90 s, which a filter_rules change moves on. " +
+				"Any non-zero on SKIPPED_SLOT_BUDGET or SKIPPED_ANSWER_TRUNCATED is worth acting on; " +
+				"SKIPPED_REALTIME_CHANNEL_PENDING past a few minutes is a channel that is not applying. " +
+				"Every outcome's label is created at startup so a zero can " +
 				"be told from a label nothing ever wrote. " +
 				"Read the fleet's sum over every outcome over a minute against the leader's " +
 				"sum(catalog_no_data_plans) times the Slots in that minute: they are the same Plans " +
@@ -1176,6 +1189,29 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 			metrics.inputSliceTimeouts.WithLabelValues(outcome, cause)
 		}
 	}
+	metrics.inputSliceValues = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem,
+		Name: "worker_input_slice_values_total", Help: "Listings of a Query Group's dimension values asked of the provider " +
+			"at its cold start - its read whole timed out by the provider, no value of it ever delivered, nothing to cut " +
+			"its starting slices by - by how each came out: complete, every dimension listed within the limit asked less " +
+			"two; truncated, a dimension listed past it, cut short by the provider without saying so, each dimension's " +
+			"list cut on its own; empty, none listed, a " +
+			"route that found nothing told from a dimension of no value by nothing; failed, the provider's error; timeout, " +
+			"the listing's budget passing first. cut is what the starting slices were cut by (listed_values on the " +
+			"completion row): listed, past the dimensions listed whole of one value, the first listed whole at its values' " +
+			"common prefix or the first cut short at its root by the fixed alphabet; fixed, the fixed alphabet on the first " +
+			"dimension as with no listing - every outcome but complete and truncated, and those where no dimension told " +
+			"two values apart (015 C2 section 4.9). Asked once a cold start: the Slot after it is cut on its root's split. " +
+			"Which Query Group is not a label here. Every cell exists from the start."}, []string{"outcome", "cut"})
+	for _, outcome := range observability.InputSliceValuesOutcomes {
+		for _, cut := range observability.InputSliceValuesCuts {
+			metrics.inputSliceValues.WithLabelValues(outcome, cut)
+		}
+	}
+	metrics.inputSliceValuesSeconds = prometheus.NewHistogram(prometheus.HistogramOpts{Subsystem: metricSubsystem,
+		Name: "worker_input_slice_values_seconds", Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2},
+		Help: "How long each listing of a Query Group's dimension values took (worker_input_slice_values_total), its " +
+			"budget, 2 s, the last bucket's bound: read beside the timeouts, listings near it are a backend to give a " +
+			"longer one."})
 	metrics.inputSliceShapes = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem,
 		Name: "worker_input_slice_shapes_total", Help: "Slots by what they did with their Query Group's shape, the leaves a " +
 			"slice that ran out of time for its size was split into, which the next Slot starts in: started, read in it; " +
@@ -1186,7 +1222,12 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 			"voided_revision, voided_dimensions, voided_max_leaves, dropped as the query revision or the dimensions " +
 			"changed or it grew past a starting tree's leaves; voided_max_leaves also counts, on the next Slot to " +
 			"complete, the shape of a Slot started in it and refused INPUT_SLICE_LEAVES_EXHAUSTED, dropped there so " +
-			"that the next Slot starts in slices counted rather than in the same leaves to be refused again; " +
+			"that the next Slot starts in slices counted rather than in the same leaves to be refused again, its data alone " +
+			"leaving no room for the split refused; kept_after_refusal, the shape of such a Slot compacted for the next read " +
+			"and kept instead, room left for that split, counted on the next Slot to complete as well (015 C2 section 4.9); " +
+			"room_made_for_size, a slice let go for its size in a tree cut by prefix, split once the slices its Slot read " +
+			"empty were folded to make room, and read in that Slot; deferred_for_size, one with no room even so, read " +
+			"last in that Slot and split then, refused INPUT_SLICE_LEAVES_EXHAUSTED only if still without room; " +
 			"refused_not_a_leaf, refused_not_a_partition, " +
 			"refused_max_leaves, dropped as its leaves were not a partition of every value. A dropped shape's Slot " +
 			"starts in slices counted anew. evicted_idle counts the Query Groups whose slice memory, shape or none, " +
@@ -1842,6 +1883,36 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, position := range observability.MultiDetectHeldPositions {
 		metrics.multiDetectRecoveryHeld.WithLabelValues(string(position))
 	}
+	metrics.realtimeEarlyMismatches = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_early_event_mismatches_total",
+		Help: "Records of realtime Plans an event was written for early, as their point first crossed a Level, whose period's Slot wrote another event for them as the period closed, by why (016 B5 section 3): late_point_within_lateness (the record's point is not the one the event was judged on), period_closed_partial (the Plan read the period PARTIAL, its Levels short of a provable trigger UNKNOWN), closing_not_abnormal (the record closed without an ABNORMAL event) or other (ABNORMAL with another event id). Both events reach the consumer, under one dedupe and two event ids. The early judgement waits on every period a Level's result turns on, so every reason but period_closed_partial is meant to stay at zero. A Plan whose output was withheld is not held against its early events. Every reason exists from the start.",
+	}, []string{"reason"})
+	for _, reason := range observability.RealtimeEarlyMismatchReasons() {
+		metrics.realtimeEarlyMismatches.WithLabelValues(reason)
+	}
+	metrics.realtimeEarlyCompared = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_early_events_compared_total",
+		Help: "Records of realtime Plans an event was written for early, held against the event their period's Slot wrote as the period closed, by how (016 B5 section 3): matched (the same event), mismatched (another, or none: realtime_early_event_mismatches_total says why) or resumed (not held: the Plan resumed series an earlier attempt of the Slot applied, which send no event this attempt). The denominator of the mismatches; a Plan whose output was withheld is not counted. Every result exists from the start.",
+	}, []string{"result"})
+	for _, result := range observability.RealtimeEarlyComparedResults() {
+		metrics.realtimeEarlyCompared.WithLabelValues(result)
+	}
+	metrics.realtimeEarlyPoints = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_early_points_total",
+		Help: "Realtime points first to cross a Level of their series in their period, handed to the early writer, by how each went (016 B5 section 5): fired (the record's ABNORMAL event was written early), deferred_open_period (a Level's result turns on how a period before it closes, more are open than are judged, or which are open is not known), not_abnormal (every way gives the same results, not ABNORMAL), refused_no_lease (the group's lease is not held here, is past its deadline, or is too near it for the write), state_unread, activation_not_settled (the Plan's activation is not the one its period's Slot is frozen with, or its forced warming is not over), plan_revised (the point crossed the Levels of another revision of the Plan than the Slot is frozen with), dimensions_conflict (two labels of the point are one dimension), judge_failed, write_failed, queue_full (the point found the early queue full and was filed all the same), not_admitted (its period's delivery admits no record of its series: its targets or groups as resolved now leave it out) or slot_applied (its period's Slot applied the series, and wrote its event, before it was judged). Every point not fired is judged by its period's Slot as it closes; fired against deferred_open_period is how much the open periods hold back.",
+	}, []string{"result"})
+	for _, result := range observability.RealtimeEarlyPointResults() {
+		metrics.realtimeEarlyPoints.WithLabelValues(result)
+	}
+	metrics.realtimePartialUnavailable = prometheus.NewCounter(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_partial_unavailable_levels_total",
+		Help: "Levels of realtime Plans whose point, in a period read PARTIAL, crossed the Level short of its trigger and was " +
+			"written as a hole rather than an anomaly. A PARTIAL period proves an ABNORMAL from the points that came back " +
+			"but an UNKNOWN Level may write no anomalous fact of an input not whole (016 design B3b, way 2), so such a " +
+			"crossing does not count in the windows after it: an alert of a trigger of several in a window can open a " +
+			"period later than its points crossed. Counted per series per period; it says how often that delay happens, " +
+			"which decides whether the result contract is to take a proven anomalous fact for an UNKNOWN Level.",
+	})
 	metrics.multiDetectUndecided = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "multi_detect_undecided_total",
 		Help: "Rounds of items detected over several inputs that could not be decided, one per series and Level, by why: " +
@@ -1905,6 +1976,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 		metrics.openAlertGate.WithLabelValues(string(outcome))
 	}
 	metrics.activeCopy = newActiveCopyCollector()
+	metrics.realtimeCrosscheck = newRealtimeCrosscheckCollector()
 	metrics.fleetTracker = newFleetTrackerCollector()
 	metrics.effectiveTimeRefresh = newEffectiveTimeRefreshCollector()
 	metrics.activationRebuild = newActivationRebuildCollector()
@@ -2602,16 +2674,16 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryAdmission, m.queryDownstreamDistress,
 		m.noDataSlotPlans, m.noDataAbsences, m.noDataManualCloseDropped, m.noDataManualCloseReadFailures, m.targetPlanResolutions, m.targetSelectorResolutions, m.targetExcludedAbsentMembers, m.noDataStalls, m.noDataMemoryRefusals, m.noDataMemoryWrites, m.gapGuardScopeRounds, m.noDataPlansSeen, m.noDataPlansByHop, m.segmentContent, m.inPlaceWaits, m.inPlaceHeldInputBytes, m.sourceWithheldLines,
 		m.activeQGSetCount, m.activeQGSetBytes, m.activeQGSetRedis,
-		m.scheduleCutoverPayload, m.scheduleCutoverTimelineMax, m.scheduleTimelineBytes, m.scheduleSegmentsPruned, m.retainedShareApproaching, m.inputSlices, m.slicedSlots, m.slotApplyWaitSeconds, m.slotLandSeconds, m.slotApplyOverlapSeconds, m.firstSeenCandidates, m.sliceReadAhead, m.seriesNotEvaluated, m.sliceReadAheadYields, m.windowZeroBoundCuts, m.windowAccountingClamped, m.sliceReadAheadWaits, m.sliceReadAheadWaitSeconds, m.sliceReadsInFlight, m.sliceReadAheadWaitingSeconds, m.inputSliceTimeouts, m.inputSliceTimeoutDeepening, m.inputSliceShapes, m.noDataStagesAhead, m.noDataStageAheadDiffers, m.noDataGroupsStagedAhead, m.schedulePruneSkipped, m.scheduleCutoverDuration,
+		m.scheduleCutoverPayload, m.scheduleCutoverTimelineMax, m.scheduleTimelineBytes, m.scheduleSegmentsPruned, m.retainedShareApproaching, m.inputSlices, m.slicedSlots, m.slotApplyWaitSeconds, m.slotLandSeconds, m.slotApplyOverlapSeconds, m.firstSeenCandidates, m.sliceReadAhead, m.seriesNotEvaluated, m.sliceReadAheadYields, m.windowZeroBoundCuts, m.windowAccountingClamped, m.sliceReadAheadWaits, m.sliceReadAheadWaitSeconds, m.sliceReadsInFlight, m.sliceReadAheadWaitingSeconds, m.inputSliceTimeouts, m.inputSliceTimeoutDeepening, m.inputSliceValues, m.inputSliceValuesSeconds, m.inputSliceShapes, m.noDataStagesAhead, m.noDataStageAheadDiffers, m.noDataGroupsStagedAhead, m.schedulePruneSkipped, m.scheduleCutoverDuration,
 		m.scheduleCutovers,
 		m.scheduleCutoverQueryGroups, m.scheduleCutoverReadHoldLinks, m.fleetOverdueEpisodes, m.fleetRestoreUnread, m.scheduleCutoverTimelinesRead, m.scheduleCutoverFirstDuration,
 		m.scheduleCutoverFirstTimelines, m.replayExpiries, m.replayTakeovers, m.slotDiversions, m.rangeGateDecisions, m.statePreflights, m.stateAdmissions,
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
-		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
+		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
 		m.redisPool, m.renewalGate, m.stateCache, m.stateWitness, m.stateRedisReads, m.canonicalEncoding, m.datasetRecordIDs, m.legacyPodCache,
 		m.seriesAdmission, m.cmdbAddressDiffers, m.cmdbPlacedByHostID, m.cmdbIndexHosts, m.cmdbIndexServiceInstances, m.cmdbIndexBusinessMappings, m.cmdbIndexRecordsRefused, m.hostDisableMonitorStates, m.cmdbIndexAge, m.cmdbIndexPublish,
@@ -2807,6 +2879,10 @@ func (m phaseTwoMetrics) observe(observation observability.Observation) {
 	}
 	if facts := observation.ReplayExpiry; facts != nil {
 		m.replayExpiries.WithLabelValues(facts.Reason).Inc()
+	}
+	if facts := observation.InputSliceValues; facts != nil {
+		m.inputSliceValues.WithLabelValues(facts.Outcome, facts.Cut).Inc()
+		m.inputSliceValuesSeconds.Observe(facts.Seconds)
 	}
 	if facts := observation.ReplayTakeover; facts != nil {
 		m.replayTakeovers.WithLabelValues(facts.Outcome).Inc()
@@ -3777,6 +3853,51 @@ var (
 		string(execution.NamedOutputMissing), string(execution.NamedOutputError), string(execution.NamedOutputUnsupported), "_other"}
 )
 
+// ObserveRealtimeEarlyCompared counts the records an event was written
+// early for, by how they were held against their closing event (worker's
+// Ports.ObserveRealtimeEarlyCompared); a result outside the closed set is
+// not counted.
+func (r *Recorder) ObserveRealtimeEarlyCompared(result string, records uint64) {
+	if r == nil || r.phaseTwo.realtimeEarlyCompared == nil || records == 0 ||
+		!slices.Contains(observability.RealtimeEarlyComparedResults(), result) {
+		return
+	}
+	r.phaseTwo.realtimeEarlyCompared.WithLabelValues(result).Add(float64(records))
+}
+
+// ObserveRealtimeEarlyPoint counts a realtime point handed to the early
+// writer by how it went (realtimeperiod's EarlyWriterConfig.Observe and
+// BucketsConfig.ObserveEarly); a result outside the closed set is not
+// counted.
+func (r *Recorder) ObserveRealtimeEarlyPoint(result string) {
+	if r == nil || r.phaseTwo.realtimeEarlyPoints == nil || !slices.Contains(observability.RealtimeEarlyPointResults(), result) {
+		return
+	}
+	r.phaseTwo.realtimeEarlyPoints.WithLabelValues(result).Inc()
+}
+
+// ObserveRealtimeEarlyMismatches counts the records an event was written
+// early for that closed with another, by why (worker's
+// Ports.ObserveRealtimeEarlyMismatches); a reason outside the closed set is
+// not counted.
+func (r *Recorder) ObserveRealtimeEarlyMismatches(reason string, records uint64) {
+	if r == nil || r.phaseTwo.realtimeEarlyMismatches == nil || records == 0 ||
+		!slices.Contains(observability.RealtimeEarlyMismatchReasons(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeEarlyMismatches.WithLabelValues(reason).Add(float64(records))
+}
+
+// ObserveRealtimePartialUnavailableLevels counts the Levels of a provable
+// PARTIAL round written as a hole (evaluation's
+// WithRealtimePartialUnavailableLevels).
+func (r *Recorder) ObserveRealtimePartialUnavailableLevels(levels uint32) {
+	if r == nil || r.phaseTwo.realtimePartialUnavailable == nil || levels == 0 {
+		return
+	}
+	r.phaseTwo.realtimePartialUnavailable.Add(float64(levels))
+}
+
 // ObserveMultiDetectRecoveryHeld counts the recovery windows undecided rounds
 // held in one Level's walk, by position (evaluation's
 // WithMultiDetectRecoveryHeld).
@@ -3974,7 +4095,8 @@ func (m phaseTwoMetrics) observeSlicing(usage *observability.SlotBudgetUsageFact
 	for outcome, count := range [...]uint64{usage.InputSliceShapeStarted, usage.InputSliceShapeKept, usage.InputSliceShapeMerged, usage.InputSliceShapeVoidedRevision, usage.InputSliceShapeVoidedDimensions, usage.InputSliceShapeVoidedMaxLeaves, usage.InputSliceShapeRefusedNotALeaf, usage.InputSliceShapeRefusedNotAPartition, usage.InputSliceShapeRefusedMaxLeaves, usage.InputSliceShapeEvictedIdle, usage.InputSliceShapeRefusedCondition, usage.InputSliceShapeRefusedSingleValue, usage.InputSliceShapeRefusedSplitError, usage.InputSliceShapeMergeRefused, usage.InputSliceStartDiscarded, usage.InputSliceShapeSizedKept,
 		usage.InputSliceShapeSplitTime, usage.InputSliceShapeSplitHeldUniform, usage.InputSliceShapeSplitUnhelpful,
 		usage.InputSliceShapeSplitHeldMark, usage.InputSliceShapeFolded, usage.InputSliceShapeLeafCapReached,
-		usage.InputSliceShapeSwitchedToSuffix} {
+		usage.InputSliceShapeSwitchedToSuffix, usage.InputSliceShapeKeptAfterRefusal, usage.InputSliceShapeRoomMadeForSize,
+		usage.InputSliceShapeDeferredForSize} {
 		m.inputSliceShapes.WithLabelValues(observability.InputSliceShapeOutcomes[outcome]).Add(float64(count))
 	}
 	for outcome, count := range [...]uint64{usage.NoDataStagesAheadCarried, usage.NoDataStagesAheadDiffers,

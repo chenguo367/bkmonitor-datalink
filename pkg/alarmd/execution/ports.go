@@ -11,6 +11,7 @@ package execution
 
 import (
 	"context"
+	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -26,6 +27,26 @@ type QueryProvider interface {
 // never receives evaluation or side-effect ports.
 type QueryExecutionSource interface {
 	Execute(context.Context, QueryExecutionRequest, QueryExecutionConsumer) (QueryExecutionCompletion, error)
+}
+
+// DimensionValuesSource is a QueryExecutionSource that can also list the
+// values the dimensions of a frozen execution's Query Group hold, as its
+// provider lists them, at most limit of each, keyed by dimension: what a
+// Query Group whose read whole the provider timed out, no value of it ever
+// delivered, is cut by at its cold start (015 C2 section 4.9, (d)). The
+// values are a shape, never a completeness: a list may be cut short without
+// saying so, or name values no series holds now.
+//
+// budget bounds the listing on the clock its queries are timed on, so a
+// listing and the reads after it share one clock.
+type DimensionValuesSource interface {
+	DimensionValues(ctx context.Context, request QueryExecutionRequest, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
+}
+
+// DimensionValuesProvider is a QueryProvider that can list the values the
+// dimensions of a physical query's series hold (DimensionValuesSource).
+type DimensionValuesProvider interface {
+	DimensionValues(ctx context.Context, spec PhysicalQuerySpec, dimensions []string, limit int, budget time.Duration) (map[string][]string, error)
 }
 
 type SequencingScope struct {
