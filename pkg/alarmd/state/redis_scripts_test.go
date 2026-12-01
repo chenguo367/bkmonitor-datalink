@@ -24,6 +24,8 @@ func TestTheDigestsSentByHandReadAsTheirScripts(t *testing.T) {
 		{"state_swap_staged_hash", swapStagedHashSHA},
 		{"state_discard_staged_hash", discardStagedHashSHA},
 		{"state_renew_if_below", renewIfBelowSHA},
+		{"state_remove_staged_fields", removeStagedFieldsSHA},
+		{"state_seal_staged_in_place", sealStagedInPlaceSHA},
 	} {
 		if script, _, _ := redisscript.Resolve("evalsha", []interface{}{"evalsha", test.digest}); script != test.name {
 			t.Errorf("the digest of %s reads as %q", test.name, script)

@@ -51,7 +51,12 @@ const (
 func SeriesPlanBound(coordinator *SlotExecutionCoordinator, group execution.QueryGroupIdentity) uint64 {
 	share := coordinator.qgShareBytes()
 	perSeriesPlan, statePeak := coordinator.seriesPlans.estimate(group, share)
-	return seriesPlanBoundOf(share, statePeak, perSeriesPlan)
+	bound := seriesPlanBoundOf(share, statePeak, perSeriesPlan)
+	if limit := coordinator.budget.PieceSeriesPlansCap; limit > 0 && bound > limit {
+		// The operator's cap below the share: more pieces, each holding less.
+		return limit
+	}
+	return bound
 }
 
 // seriesPlanBoundOf is the bound SeriesPlanBound gives for an estimate under

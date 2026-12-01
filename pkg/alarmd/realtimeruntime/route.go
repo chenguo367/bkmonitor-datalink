@@ -30,7 +30,6 @@ func (runtime *Runtime) handleOn(kind string, on *readers, message realtimeinput
 	if message.Err != nil {
 		return
 	}
-	groups := on.groups
 	created := int64(0)
 	if !message.CreateTime.IsZero() {
 		created = message.CreateTime.UnixMilli()
@@ -38,7 +37,7 @@ func (runtime *Runtime) handleOn(kind string, on *readers, message realtimeinput
 	for _, row := range message.Rows {
 		if row.Metric != nil {
 			if _, referenced := on.metrics[*row.Metric]; !referenced {
-				for range groups {
+				for range on.dispatch {
 					runtime.observePoint(PointNotReferenced)
 				}
 				continue
@@ -51,11 +50,43 @@ func (runtime *Runtime) handleOn(kind string, on *readers, message realtimeinput
 		}
 		for _, point := range points {
 			point.CreateTimeMs = created
-			for _, group := range groups {
+			for _, entry := range on.dispatch {
+				group := entry.group
+				if entry.pieces != nil {
+					var why string
+					if group, why = runtime.pieceOf(entry, point); group == nil {
+						runtime.observePoint(why)
+						continue
+					}
+				}
 				runtime.observePoint(runtime.route(group, point))
 			}
 		}
 	}
+}
+
+// pieceOf is the piece of a split group held here that point's series falls in (016 B9 sections 4 and 5), by the
+// series identity digest its record and State key carry, found once for the split group: nil and why where no Plan of
+// it reads the point's metric (not_referenced), two of its labels are one dimension, or its piece is held elsewhere
+// (not_owned) - each counted once the split group, before its conditions are judged.
+func (runtime *Runtime) pieceOf(entry dispatched, point realtimeinput.Point) (*heldGroup, string) {
+	var any *heldGroup
+	for _, piece := range entry.pieces {
+		any = piece
+		break
+	}
+	if len(any.byMetric[point.Metric]) == 0 {
+		return nil, PointNotReferenced
+	}
+	digest, err := realtimeperiod.PointSeriesDigest(any.facts, point)
+	if err != nil {
+		return nil, PointDimensionsConflict
+	}
+	piece, held := entry.pieces[execution.SeriesHashPiece(digest, entry.count)]
+	if !held {
+		return nil, PointNotOwned
+	}
+	return piece, ""
 }
 
 // route is what became of point for group: filed for the Plans of it that read the point's metric and admit its

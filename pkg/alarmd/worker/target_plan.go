@@ -31,6 +31,9 @@ type resolvedTarget struct {
 	// definitive is the resolution's own account of whether its members are
 	// the whole target; see Definitive.
 	definitive bool
+	// publishedAt is when the host snapshot it was resolved on was published,
+	// zero when none was read (targetplan.Resolution.PublishedAt).
+	publishedAt time.Time
 }
 
 // summary is what the round's completion carries for this Plan.
@@ -255,6 +258,7 @@ func newResolvedTarget(resolution *targetplan.Resolution) *resolvedTarget {
 		target.absence.State = nodata.TargetResolutionUnavailable
 	}
 	target.absence.Members = resolution.Members()
+	target.publishedAt = resolution.PublishedAt
 	// A topology reference to a node the topology cache does not list, or to
 	// one under another business, is a resolved, empty answer for that
 	// reference (decision-017 section 3.2): a node the full and fresh

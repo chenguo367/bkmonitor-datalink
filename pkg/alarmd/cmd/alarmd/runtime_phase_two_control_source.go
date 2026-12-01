@@ -52,6 +52,9 @@ type controlSourceState struct {
 	// came back -- what one round's composition cannot say. Nil until the
 	// first composition, so a follower publishes no account of its own.
 	set *fleet.SourceSetLedger
+	// splits is each realtime Query Group's last split this process made
+	// as the Leader, for the fleet.
+	splits fleet.RealtimePieceSplitLedger
 	// composition is what the Catalog this process last saw built is made
 	// of. Kept from the last round that built one: a degraded round and an
 	// activation load compose nothing, and reporting empty then would read
@@ -124,6 +127,7 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		state.lastFailureExit = ""
 		state.lastFailure = ""
 	}
+	state.splits.Note(pieceSplitFactsOf(result.PieceSplits, bundle.dependencies.Now()))
 	if result.Composition != nil {
 		state.composition = result.Composition
 		at := bundle.dependencies.Now()
@@ -135,6 +139,7 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		}
 		state.source = sourceFactsOf(result, at)
 		state.source.Set = state.set.Facts(at)
+		state.source.PieceSplits = state.splits.Facts()
 	}
 	bundle.noteActivationLocked(result.Activation)
 }
@@ -311,6 +316,16 @@ func sourceSetRoundOf(composition *controlplane.CatalogComposition, at time.Time
 		}
 	}
 	return round
+}
+
+// pieceSplitFactsOf is a round's splits as the fleet keeps them, made at at.
+func pieceSplitFactsOf(splits []controlplane.RealtimePieceSplit, at time.Time) []fleet.RealtimePieceSplitFacts {
+	facts := make([]fleet.RealtimePieceSplitFacts, 0, len(splits))
+	for _, split := range splits {
+		facts = append(facts, fleet.RealtimePieceSplitFacts{QueryGroup: string(split.QueryGroup), From: split.From, To: split.To,
+			Reason: split.Reason, At: at.UTC()})
+	}
+	return facts
 }
 
 // sourceFleetFacts is what the fleet publishes about the source: the last

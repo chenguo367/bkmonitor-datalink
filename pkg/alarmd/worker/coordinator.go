@@ -41,6 +41,13 @@ type Ports struct {
 	// ObservePieceInherited hears how a piece's Slot that read its sources
 	// took them up (016 B9 6.1), by what it read and how; nil hears nothing.
 	ObservePieceInherited func(kind, result string)
+	// ObserveCrossPieceJudged hears how piece 0's round of its split went (nodata.CrossPieceJudgeResults);
+	// ObserveCrossPieceConfirmation how a piece read its split's watermark (nodata.CrossPieceConfirmationResults).
+	ObserveCrossPieceJudged       func(result string)
+	ObserveCrossPieceConfirmation func(result string)
+	// ObserveCrossPieceBehind hears a round of piece 0 that judged a period two or more behind the latest round some
+	// piece of its split had written: such a piece may have lost a gap of a group since the period (016 B9 section 6.2).
+	ObserveCrossPieceBehind func()
 	// ObservePieceConsumedRead hears a Slot read which of its group's Plans
 	// consumed their sources itself, its request not saying, by why.
 	ObservePieceConsumedRead func(reason string)
@@ -67,6 +74,14 @@ type Ports struct {
 	// sign would be no-data alerts that never fire - which is indistinguishable
 	// from nothing being absent.
 	NoData execution.PlanNoDataStore
+	// CrossPieces keeps the pieces' records of their periods and their hashes of the no-data groups spanning a Plan's
+	// pieces (execution.CrossPieceStore, 016 B9 section 6.2). Optional: without it a piece of a split Plan skips its
+	// no-data by name, as a worker that does not judge absence across pieces does.
+	CrossPieces execution.CrossPieceStore
+	// NoDataMerges merges a piece's several sources' no-data memories into one record its round starts from
+	// (execution.NoDataMerger, 016 B9 6.1). Optional: without it a piece joined back from several sources starts from
+	// nothing, counted source_unread.
+	NoDataMerges execution.NoDataMerger
 	// NoDataEnds keeps the no-data end index (execution.NoDataEndIndex).
 	// Optional: without it a level written to end on no data ends only while
 	// its group is in the answer.
@@ -195,6 +210,12 @@ type SlotExecutionCoordinator struct {
 	// One per process, because a streak is about rounds rather than about one
 	// Slot. See no_data_skip_streak.go.
 	noDataSkips noDataSkipStreaks
+	// crossRechecks is the holding each split's watermark was last moved
+	// under by this process as its piece 0 (crossPieceRechecks).
+	crossRechecks crossPieceRechecks
+	// crossRelists is the holding each piece's last record landed whole under
+	// (crossPieceRelists).
+	crossRelists crossPieceRelists
 	// effectiveSeen is when each Plan's effective-time requirement came into
 	// effect for this process, the bound below which a window hole's minute
 	// is not judged against the schedule. See out_of_hours.go.
@@ -288,6 +309,11 @@ type ProvisionalBudget struct {
 	// reads at most sliceReadWidth of them at once. Zero, as tests build it,
 	// reads one slice ahead.
 	QueryPermits int
+	// PieceSeriesPlansCap is the operator's cap on the (series, Plan)
+	// records one Slot of a realtime group holds (SeriesPlanBound), below
+	// what its share would (config phase_two.realtime_input.
+	// piece_series_plans_cap, 016 B9 section 11, item 4). Zero caps nothing.
+	PieceSeriesPlansCap uint64
 }
 
 // sliceReadWidth is how many slices of one Slot are read at once: the one it
@@ -882,7 +908,7 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		sliceCompletion, err, replayed := stream.replayReadAhead(ctx, leaf)
 		if !replayed {
 			if stream.slicing() {
-				stream.noteReadBegan(1)
+				stream.handRead(1, false)
 			}
 			sliceCompletion, err = coordinator.ports.Query.Execute(ctx, run.queryRequest, stream)
 		}
@@ -965,8 +991,8 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		err = coordinator.ports.Sequencer.Sequence(ctx, sequencingScope(stream.header, stream.stateItems, stream.gapItems), func(sequenceCtx context.Context) error {
 			var executeErr error
 			result, executeErr = coordinator.finalizeSummarized(
-				withFirstSeenJudging(withUnseenPlans(withNoDataEnds(withNoDataAbsenceStarts(sequenceCtx, stream.noDataAbsenceStarts),
-					stream.noDataEndRound()), stream.unseenPlans()), stream.judgingFirstSeen()),
+				withCrossPieces(withFirstSeenJudging(withUnseenPlans(withNoDataEnds(withNoDataAbsenceStarts(sequenceCtx, stream.noDataAbsenceStarts),
+					stream.noDataEndRound()), stream.unseenPlans()), stream.judgingFirstSeen()), stream.crossPieceRounds()),
 				request, stream.header, stream.bindings, stream.state, stream.gaps, stream.withWindow(), &stream.summary,
 				stream.noDataMutations, stream.queryEvidence, stream.seriesCensus, stream.targetSummaries(),
 			)
@@ -3485,6 +3511,8 @@ func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx contex
 		HistoryCoverage: coverageFacts, ExecutionEvidence: executionEvidenceFacts(evidence),
 		PrimaryInput: primaryInputFacts(primary),
 		HeldBy:       heldBy,
+		// What the Slot's pieces 0 read judging their splits (016 B9 6.2, item 8).
+		CrossPiece: crossPieceProgressFacts(crossPiecesFrom(ctx)),
 	})
 }
 

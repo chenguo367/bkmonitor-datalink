@@ -854,6 +854,20 @@ func periodRecord(facts execution.QueryPlanFacts, start, receivedAt int64, point
 		Dimensions:        dimensions, ReceivedTime: receivedAt}, identity, true, nil
 }
 
+// PointSeriesDigest is the digest of point's series as its group's facts derive it - the series identity digest its
+// record carries, and its State key (016 B9 section 4).
+func PointSeriesDigest(facts execution.QueryPlanFacts, point realtimeinput.Point) (string, error) {
+	dimensions, err := PointDimensions(facts, point)
+	if err != nil {
+		return "", err
+	}
+	identity, err := execution.DeriveSeriesIdentity(facts, dimensions)
+	if err != nil {
+		return "", err
+	}
+	return identity.Encoding.Digest, nil
+}
+
 // periodSeries is a record's series as its physical query delivers it:
 // periodRecord's record, so the series is the one its queried form would
 // be. false for a value JSON has no number for: nothing judges it.

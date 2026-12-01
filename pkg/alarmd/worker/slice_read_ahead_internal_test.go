@@ -188,7 +188,7 @@ func TestTheSlicesAfterTheSlotsAreReadAheadUpToTheWidth(t *testing.T) {
 	// 5 beside 3 and 4; 7 and 8, the reads let go no longer among them, as
 	// the first and second, 3 kept beside them uncounted again. The Slot's
 	// own read, beside the three, is a fourth.
-	stream.noteReadBegan(1)
+	stream.handRead(1, false)
 	if got := stream.readsInFlight; got != [6]uint64{2, 2, 2, 1} {
 		t.Fatalf("reads by how many were in flight as each began %v, want [2 2 2 1 0 0]", got)
 	}

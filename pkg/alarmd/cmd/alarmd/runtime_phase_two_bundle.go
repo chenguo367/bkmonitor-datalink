@@ -258,7 +258,7 @@ func openProductionPhaseTwoBundleWithDependencies(
 		if closeResources != nil {
 			err = closeResources(shutdownCtx)
 		}
-		return errors.Join(err, runtime.Close())
+		return errors.Join(err, shutdownStep("close role runtime", runtime.Close()))
 	}
 	return bundle, nil
 }
@@ -751,8 +751,8 @@ func openProductionPhaseTwoBundleAssembly(
 	stopDiagnosticWriter := func() {}
 	closeLegacyClients := func() error {
 		var errs []error
-		for _, client := range legacyClients {
-			errs = append(errs, client.Close())
+		for index, client := range legacyClients {
+			errs = append(errs, shutdownStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
 		}
 		return errors.Join(errs...)
 	}
@@ -894,7 +894,7 @@ func openProductionPhaseTwoBundleAssembly(
 		EffectiveTime: legacyTime.Provider(),
 		Finalization:  frozen, Activation: repository, Query: realtime.router, Sequencer: sequencer,
 		Evaluator: evaluator, Admission: admitter, GapGuard: executionStore, Events: events,
-		NoData: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
+		NoData: executionStore, CrossPieces: executionStore, NoDataMerges: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
 		SourceLiveness:    sourceLiveness,
 		ExecutionEvidence: slotAppliedMarks,
 		// How each BeginSlot went, and why a begun Slot was not written down.
@@ -916,18 +916,15 @@ func openProductionPhaseTwoBundleAssembly(
 		// group consumed (016 B9 6.1).
 		ObservePieceInherited:    recorder.ObservePieceInherited,
 		ObservePieceConsumedRead: recorder.ObservePieceConsumedRead,
-		Targets:                  targetResolver,
-		ScopeGroups:              scopeGroups,
+		ObserveCrossPieceJudged:  recorder.ObserveCrossPieceJudged, ObserveCrossPieceConfirmation: recorder.ObserveCrossPieceConfirmation,
+		ObserveCrossPieceBehind: recorder.ObserveCrossPieceBehind,
+		Targets:                 targetResolver,
+		ScopeGroups:             scopeGroups,
 		// The State cache borrows what no Slot has reserved of the retained
 		// pool and gives it back when a Slot needs it.
 		RetainedBorrower: executionStore.StateCacheBorrower(),
 	}
-	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, worker.ProvisionalBudget{
-		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
-		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
-		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
-		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits,
-	})
+	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, phaseTwoProvisionalBudget(cfg))
 	if err != nil {
 		return nil, err
 	}
@@ -1441,18 +1438,19 @@ func openProductionPhaseTwoBundleAssembly(
 			stopLiveness()
 			viewServer.Close()
 			eventsClosed = true
-			closers := []error{realtimeErr, events.Shutdown(shutdownCtx), closeCLI(), shutdownTraces(shutdownCtx, traces)}
+			closers := []error{shutdownStep("stop realtime", realtimeErr), shutdownStep("shut down events", events.Shutdown(shutdownCtx)),
+				shutdownStep("close cli", closeCLI()), shutdownStep("shut down traces", shutdownTraces(shutdownCtx, traces))}
 			if !runtimeClientIsSource {
-				closers = append(closers, runtimeClient.Close())
+				closers = append(closers, shutdownStep("close runtime client", runtimeClient.Close()))
 			}
 			if cmdbClientOwned {
-				closers = append(closers, cmdbClient.Close())
+				closers = append(closers, shutdownStep("close cmdb client", cmdbClient.Close()))
 			}
 			if dynamicConfigClientOwned {
-				closers = append(closers, dynamicConfigClient.Close())
+				closers = append(closers, shutdownStep("close dynamic config client", dynamicConfigClient.Close()))
 			}
 			if targetGroupClientOwned {
-				closers = append(closers, targetGroupClient.Close())
+				closers = append(closers, shutdownStep("close target group client", targetGroupClient.Close()))
 			}
 			return errors.Join(append(closers, closeLegacyClients())...)
 		},
@@ -2068,4 +2066,14 @@ func listenStoreCalls(recorder *metric.Recorder, tracker *fleet.Tracker) {
 	recorder.OnRedisCallerFailure(func(caller, reason string, at time.Time) {
 		tracker.ObserveStoreCall(fleet.StoreCallFailure{Caller: caller, Reason: reason, At: at})
 	})
+}
+
+// phaseTwoProvisionalBudget is the Slot coordinator's budget under cfg.
+func phaseTwoProvisionalBudget(cfg config.Config) worker.ProvisionalBudget {
+	return worker.ProvisionalBudget{
+		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
+		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
+		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
+		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits, PieceSeriesPlansCap: cfg.PhaseTwo.RealtimeInput.PieceSeriesPlansCap,
+	}
 }

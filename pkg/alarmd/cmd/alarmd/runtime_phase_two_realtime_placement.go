@@ -61,20 +61,31 @@ func (placement *realtimePlacement) Eligible(queryGroup execution.QueryGroupIden
 	if placement == nil {
 		return true
 	}
+	return placement.Missing(queryGroup, worker) == ""
+}
+
+// Missing is the capability worker lacks for queryGroup, the first of realtime input, judging absence across pieces
+// and taking a piece's series alone it needs and the worker does not declare; empty when it lacks none, or before the
+// first read (scheduler.CapabilityExplainer): a Query Group every ready worker lacks one for is held for it, counted
+// apart from the unplaceable (016 B9 section 11, 3e).
+func (placement *realtimePlacement) Missing(queryGroup execution.QueryGroupIdentity, worker ownership.WorkerRegistration) string {
+	if placement == nil {
+		return ""
+	}
 	groups := placement.groups.Load()
 	if groups == nil {
-		return true
+		return ""
 	}
 	if _, realtime := groups.Realtime[queryGroup]; realtime && !worker.Declares(ownership.CapabilityRealtimeInput) {
-		return false
+		return ownership.CapabilityRealtimeInput
 	}
 	if _, split := groups.Split[queryGroup]; split && !worker.Declares(ownership.CapabilityCrossPieceNoData) {
-		return false
+		return ownership.CapabilityCrossPieceNoData
 	}
 	if _, piece := groups.Piece[queryGroup]; piece && !worker.Declares(ownership.CapabilitySeriesHashPieces) {
-		return false
+		return ownership.CapabilitySeriesHashPieces
 	}
-	return true
+	return ""
 }
 
 // currentRealtimeGroups reads the Query Groups of the current publication a capability decides (placementGroups),

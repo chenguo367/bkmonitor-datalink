@@ -1786,6 +1786,12 @@ type RebalanceFacts struct {
 	// name, with how many workers declined each and the stage each hung in.
 	DeclinedEverywhere       int                        `json:"declined_everywhere"`
 	DeclinedEverywhereSample []DeclinedEverywhereSample `json:"declined_everywhere_sample,omitempty"`
+	// CapabilityHeld is how many Query Groups no ready worker took because
+	// each lacks a capability they need, apart from Unplaceable: a roll on
+	// its way, not a Query Group nothing can run (016 B9 section 11, 3e);
+	// the first few with the capabilities they wait for.
+	CapabilityHeld       int                    `json:"capability_held"`
+	CapabilityHeldSample []CapabilityHeldSample `json:"capability_held_sample,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7), which runs before the count correction above.
 	Bytes *ByteConstraintFacts `json:"bytes,omitempty"`
@@ -3108,7 +3114,10 @@ type Observation struct {
 	// the result -- the data's; one missing from a round whose query did not
 	// answer was never asked for -- this side's. Nil when the completion
 	// carried no primary fact (a Slot skipped without a query).
-	PrimaryInput      *PrimaryInputFacts
+	PrimaryInput *PrimaryInputFacts
+	// CrossPiece is, on a Slot's progress line, what its pieces 0 of split no-data Plans read judging their splits:
+	// the groups listed absent somewhere and those read by name in every piece's memory (016 B9 section 6.2, item 8).
+	CrossPiece        *CrossPieceFacts
 	Dispatcher        *DispatcherFacts
 	DispatchTurnaway  *DispatchTurnawayFacts
 	PermitWait        *PermitWaitFacts
@@ -3242,7 +3251,9 @@ type Observation struct {
 	// slot (StageSlotStarted); nil for a Slot started without a dispatch.
 	ExecutionSlotWait *ExecutionSlotWaitFacts
 	// SegmentFallback is one Plan's fallback page (StageSegmentRenewalFallback).
-	SegmentFallback     *SegmentFallbackFacts
+	SegmentFallback *SegmentFallbackFacts
+	// CrossPieceWatermark is one split's watermark as its piece 0 wrote it (StageRealtimeCrossPieceWatermark).
+	CrossPieceWatermark *CrossPieceWatermarkFacts
 	ObjectCatalog       *ObjectCatalogFacts
 	ObjectRead          *ObjectReadFacts
 	StateGenerationSkew *StateGenerationSkewFacts
@@ -4375,6 +4386,8 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentScheduler, StageSlotWait}, {ComponentScheduler, StageSlotExecuteSlow},
 	{ComponentScheduler, StageSeriesNotEvaluated},
 	{ComponentState, StageSegmentRenewalFallback},
+	// A split's watermark as its piece 0 wrote it (016 B9 section 6.2, item 4).
+	{ComponentState, StageRealtimeCrossPieceWatermark},
 	{ComponentAccess, StageQueryCompleted},
 	{ComponentAccess, StageInputSliceLetGo},
 	// A cold start's listing of dimension values: its own families
@@ -4414,6 +4427,8 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentAccess, StageRealtimePeriodClosed},
 	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
 	{ComponentState, StageRealtimePieceSourceUnsettled},
+	// A piece's merge of several sources truncated past its Plan's bound (016 B9 6.1).
+	{ComponentState, StageRealtimePieceSourcesTruncated},
 }
 
 var allComponentStages = append(
@@ -4708,7 +4723,7 @@ var allResourceReasons = joinReasons(
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)
@@ -4946,4 +4961,10 @@ func mergeLevelOutcomes(into, next []LevelOutcomeFact) []LevelOutcomeFact {
 		}
 	}
 	return into
+}
+
+// CrossPieceFacts is what a Slot's pieces 0 read judging their splits' groups spanning pieces.
+type CrossPieceFacts struct {
+	Candidates int
+	ByName     int
 }

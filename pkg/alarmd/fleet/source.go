@@ -76,6 +76,9 @@ type SourceFacts struct {
 	// and since when, and how often the set drops strategies and lists them
 	// again, by the hour. Absent on a build before it.
 	Set *SourceSetFacts `json:"set,omitempty"`
+	// PieceSplits is each realtime Query Group's last split into more pieces this Leader process made, the latest
+	// first (RealtimePieceSplitLedger). Absent while it made none, and on a build before it.
+	PieceSplits []RealtimePieceSplitFacts `json:"piece_splits,omitempty"`
 }
 
 // WithheldGroup is one (disposition, reason) pair the round withheld

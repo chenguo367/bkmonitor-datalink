@@ -811,6 +811,10 @@ type PlanNoDataLoadItem struct {
 	ApplyVersion     ApplyVersion
 	ScheduleRevision PlanScheduleRevision
 	Retention        []StateRetentionRequirement
+	// WithoutRenewal reads the memory without renewing it: a source's memory, read for a piece that inherits from it
+	// (016 B9 6.1, item 3), stopped being written at its cutover and lives out the life its last write gave it, not
+	// as long as the piece reads it.
+	WithoutRenewal bool `json:",omitempty"`
 }
 
 // InternalExecution is retained as an execution-package validation aggregate.
@@ -1950,6 +1954,12 @@ type PlanNoDataMutation struct {
 // leave the record holding exactly that and nothing it held before.
 func (mutation PlanNoDataMutation) ReplacesWholeRecord() bool {
 	return mutation.DerivedFrom != NoDataRepresentationPerGroup
+}
+
+// ExpectsRecord reports whether this statement was derived over a record it names the revision of - a delta, or a
+// piece's statement from its sources over its own older record - rather than over none.
+func (mutation PlanNoDataMutation) ExpectsRecord() bool {
+	return mutation.DerivedFrom != NoDataRepresentationNone
 }
 
 type StateEvaluation struct {

@@ -241,6 +241,12 @@ func TestARoundAfterAWritesFenceRefusedTheLeaseAsksTheStore(t *testing.T) {
 // rewritten in place, its owner the record's own - a restated segment skip
 // word, which TestARoundThatRewroteItsRecordsSendsThemWithoutTheirFieldsUntilTheNextRead
 // runs through the Leader's whole round.
+//
+// The fence script's count is every caller's: the effective-time maintenance
+// checks the fence twice on a tick of the real clock once the lease's content
+// or timeline moved, as the first rounds' fallback to the store moved it. The
+// round waits those out (settledFenceChecks) before it counts; its own
+// fallback learns the record the store already holds, which moves nothing.
 func TestARoundAfterTheLeaderRewroteItsRecordAsksTheStore(t *testing.T) {
 	fixture := startLocalLeaseFixture(t)
 	ctx := context.Background()
@@ -297,11 +303,19 @@ func TestARoundAfterTheLeaderRewroteItsRecordAsksTheStore(t *testing.T) {
 	}
 
 	missing := localCheckReading(reading, "fallback_redis", "view_fields_missing")
-	read := map[string]func() float64{"checks": checks, "local": local["local"], "missing": missing}
-	delta, _ := runSteadyRound(t, fixture, 9, read)
-	if delta["checks"] != 1 || delta["missing"] != 1 || delta["local"] != 0 {
-		t.Fatalf("the round after the rewrite sent %v fence checks, %v under view_fields_missing and %v admitted locally, "+
-			"want the store asked once under view_fields_missing", delta["checks"], delta["missing"], delta["local"])
+	fallbacks := func() float64 {
+		return reading.counter("alarmd_ownership_local_check_total", map[string]string{"outcome": "fallback_redis"})
+	}
+	settledFenceChecks(t, checks)
+	read := map[string]func() float64{"checks": checks, "local": local["local"], "missing": missing, "fallbacks": fallbacks}
+	delta, quiet := runSteadyRound(t, fixture, 9, read)
+	if !quiet {
+		t.Fatalf("fixture: the round after the rewrite sent events, so its writes' fences are checked too; checks:%s", localChecksSaid(reading))
+	}
+	if delta["checks"] != 1 || delta["fallbacks"] != 1 || delta["missing"] != 1 || delta["local"] != 0 {
+		t.Fatalf("the round after the rewrite sent %v fence checks, went to the store %v times, %v under view_fields_missing, "+
+			"and %v admitted locally; want the store asked once under view_fields_missing",
+			delta["checks"], delta["fallbacks"], delta["missing"], delta["local"])
 	}
 }
 

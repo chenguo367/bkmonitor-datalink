@@ -12,6 +12,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -37,6 +38,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 )
 
 const (
@@ -340,7 +342,10 @@ func (full *realtimeSwitchFull) warmPolled(polled execution.QueryGroupIdentity) 
 }
 
 // toRealtime has the channel apply the item, runs the rounds that compile it in process, and returns its Query
-// Group and first Slot.
+// Group and first Slot. The Worker's executable view is sent by the control stream on its own: on a loaded host the
+// rounds can end before the view holds the new group, or before the Worker holds its runner. Either is asked again
+// after the view is given a moment to settle and another round, until the test's deadline; any other refusal fails
+// at once.
 func (full *realtimeSwitchFull) toRealtime() (execution.QueryGroupIdentity, int64) {
 	full.t.Helper()
 	full.channel(true)
@@ -348,11 +353,22 @@ func (full *realtimeSwitchFull) toRealtime() (execution.QueryGroupIdentity, int6
 		full.rounds()
 	}
 	group := full.realtimeGroup()
-	first, err := full.worker.realtimeNextSlot(context.Background(), group)
-	if err != nil {
-		full.diagnose()
-		full.t.Fatalf("the realtime Query Group's first Slot: %v", err)
-	}
+	var first execution.EvaluationTime
+	testwait.Until(full.t, "the realtime Query Group's first Slot in the Worker's view", func() bool {
+		var err error
+		first, err = full.worker.realtimeNextSlot(context.Background(), group)
+		if err == nil {
+			return true
+		}
+		var view *scheduler.ViewNotExecutableError
+		if !(errors.As(err, &view) && view.Reason == string(viewGateNotInView)) && !errors.Is(err, errFrozenPlanNotHeld) {
+			full.diagnose()
+			full.t.Fatalf("the realtime Query Group's first Slot: %v", err)
+		}
+		settleExecutableViewBestEffort(context.Background(), full.worker, 300*time.Millisecond)
+		full.rounds()
+		return false
+	})
 	return group, int64(first)
 }
 

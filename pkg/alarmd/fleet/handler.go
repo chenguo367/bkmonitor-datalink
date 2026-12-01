@@ -399,6 +399,11 @@ type HealthResponse struct {
 	// them all); FallbackWritesEvicted the older ones not named.
 	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
 	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
+	// CrossPieceSplits names the splits, across the replicas, by the watermark their piece 0 last wrote, those
+	// standing first, each with its replica, at most MaxCrossPieceSplits; CrossPieceSplitsEvicted the ones not named
+	// (016 B9 section 6.2, item 4).
+	CrossPieceSplits        []CrossPieceSplitFacts `json:"cross_piece_splits,omitempty"`
+	CrossPieceSplitsEvicted uint64                 `json:"cross_piece_splits_evicted,omitempty"`
 	// TrackerDropped is what the replicas' object tables lost because they
 	// were full: rounds, truncations and ranges never recorded, with the
 	// latest objects named. Absent while nothing was lost.
@@ -1130,6 +1135,7 @@ func healthOf(view *View, part ReplicaPart, at time.Time) HealthResponse {
 		Overdue: view.Overdue, Dispatch: view.Dispatch, Schedule: view.Schedule, AddressDiffers: view.AddressDiffers, TrackerDropped: view.TrackerDropped,
 		LookbackUncovered: view.LookbackUncovered, ReadinessSlack: view.ReadinessSlack,
 		FallbackWrites: view.FallbackWrites, FallbackWritesEvicted: view.FallbackWritesEvicted,
+		CrossPieceSplits: view.CrossPieceSplits, CrossPieceSplitsEvicted: view.CrossPieceSplitsEvicted,
 		EffectiveTimeUnread: view.EffectiveTimeUnread, EffectiveTimeUnreadTotal: view.EffectiveTimeUnreadTotal,
 		AwaitingFirstRound: view.AwaitingFirstRound, Undetermined: view.Undetermined, UndeterminedTotal: view.UndeterminedTotal,
 		Gaps: view.Gaps, Capacity: view.Capacity,
