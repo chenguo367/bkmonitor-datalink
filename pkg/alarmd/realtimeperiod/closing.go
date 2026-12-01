@@ -124,11 +124,18 @@ func waitedOn(partitions map[int32]realtimeinput.PartitionProgress, known bool, 
 }
 
 // coverageGapWithin is whether a partition no longer holds some of
-// [start, end).
+// [start, end): a gap of the reader's own, or one the group carried in as it
+// was taken over.
 func coverageGapWithin(partitions map[int32]realtimeinput.PartitionProgress, start, end time.Time) bool {
+	overlaps := func(gap realtimeinput.CoverageGap) bool { return gap.From.Before(end) && gap.To.After(start) }
 	for _, partition := range partitions {
-		if gap := partition.Gap; gap != nil && gap.From.Before(end) && gap.To.After(start) {
+		if gap := partition.Gap; gap != nil && overlaps(*gap) {
 			return true
+		}
+		for _, gap := range partition.Carried {
+			if overlaps(gap) {
+				return true
+			}
 		}
 	}
 	return false

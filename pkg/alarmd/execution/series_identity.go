@@ -34,8 +34,9 @@ type SeriesIdentity struct {
 // DeriveSeriesIdentity is a series' identity from its dimensions, named and
 // encoded as its Query Group's normalization has them: the dataset
 // contract's identity fields - every dimension, where its dimensions are
-// dynamic - in name order, one the series lacks bound to null, added to
-// dimensions and counted. One derivation for every provider of a group, so
+// dynamic, but those the contract excludes, which are taken out of
+// dimensions too - in name order, one the series lacks bound to null, added
+// to dimensions and counted. One derivation for every provider of a group, so
 // a series read from a realtime input and the same series queried are one
 // series, its State the same whichever way it is read.
 func DeriveSeriesIdentity(facts QueryPlanFacts, dimensions map[string]json.RawMessage) (SeriesIdentity, error) {
@@ -43,6 +44,9 @@ func DeriveSeriesIdentity(facts QueryPlanFacts, dimensions map[string]json.RawMe
 	identityFields := make([]contract.DimensionFieldV2, 0, len(facts.Normalization.DatasetContract.IdentityFields))
 	names := facts.Normalization.DatasetContract.IdentityFields
 	if facts.Normalization.DatasetContract.DynamicDimensions {
+		for _, name := range facts.Normalization.DatasetContract.DynamicDimensionsExclude {
+			delete(dimensions, name)
+		}
 		names = make([]string, 0, len(dimensions))
 		for name := range dimensions {
 			names = append(names, name)

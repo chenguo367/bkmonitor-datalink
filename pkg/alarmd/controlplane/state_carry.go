@@ -55,9 +55,10 @@ func (reconciler *ScheduleActivationReconciler) observeStateCarry(ctx context.Co
 	})
 }
 
-// applyStateCarries puts the decided carries on their records. A record whose
-// Query Group is back from retirement carries nothing: there is a hole between
-// the old state and now, and it warms up whole. Every other carried record
+// applyStateCarries puts the decided carries on their records. A record back
+// from retirement with its Query Group, absent while the group was, carries
+// nothing: there is a hole between the old state and now, and it warms up
+// whole. Every other carried record
 // carries and is not forced to warm up: its first Slot under the new
 // generation writes the carried history and evaluates on it, as the Slots
 // after it would. A warm-up would re-decide nothing - the state holds each
@@ -80,9 +81,9 @@ func applyStateCarries(records []PlanActivationRecord, carries map[int]*executio
 }
 
 // applyNoDataCarries puts the decided no-data carries on their records,
-// except on a record whose Query Group is back from retirement: the hole
-// between the old state and now is the Query Group's whole absence, so
-// nothing is carried across it.
+// except on a record back from retirement with its Query Group, absent while
+// the group was: the hole between the old state and now is its whole
+// absence, so nothing is carried across it.
 func applyNoDataCarries(records []PlanActivationRecord, carries map[int]*execution.NoDataCarry, returned map[int]struct{}) {
 	for index, carry := range carries {
 		if _, back := returned[index]; !back {

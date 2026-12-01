@@ -248,6 +248,17 @@ type ActivatedPlan struct {
 	// which groups the query returns or what their absence means. Nil
 	// everywhere else, and omitted.
 	NoDataCarry *NoDataCarry `json:",omitempty"`
+	// ShardSources names, on an activation whose Plan changed pieces under the
+	// same state generation - split into more, or joined back into one - the
+	// pieces of earlier activations its series were judged under, by level:
+	// level 0 the activation before's, each next level the sources the level
+	// before named on their own activations. The Worker reads its gap marker
+	// and its no-data memory from the first level that holds them, while its
+	// own piece holds none written under this activation (016 B9 section
+	// 6.1). A pointer for the reason Shard is: nil everywhere else, and
+	// omitted, so a record without it serializes exactly as before, and an
+	// activation stays comparable; compare it through Equal.
+	ShardSources *ShardSourceLevels `json:",omitempty"`
 }
 
 // NoDataCarry is where an activation's no-data state may be carried from.
@@ -341,7 +352,7 @@ func (plan ActivatedPlan) Equal(other ActivatedPlan) bool {
 		plan.StateApplyEpoch == other.StateApplyEpoch && plan.ScheduleRevision == other.ScheduleRevision &&
 		plan.RequiredFullSlots == other.RequiredFullSlots && plan.ForceWarming == other.ForceWarming &&
 		plan.Arrived == other.Arrived && ShardsEqual(plan.Shard, other.Shard) && carriesEqual(plan.Carry, other.Carry) &&
-		noDataCarriesEqual(plan.NoDataCarry, other.NoDataCarry)
+		noDataCarriesEqual(plan.NoDataCarry, other.NoDataCarry) && shardSourcesEqual(plan.ShardSources, other.ShardSources)
 }
 
 // IsZero reports an activation that selected nothing.
@@ -447,6 +458,9 @@ func (result PlanActivationResult) Validate(request PlanActivationRequest) error
 				return err
 			}
 			if err := fact.Selected.NoDataCarry.Validate(fact.Selected); err != nil {
+				return err
+			}
+			if err := ValidateShardSources(fact.Selected); err != nil {
 				return err
 			}
 		default:

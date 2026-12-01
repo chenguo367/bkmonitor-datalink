@@ -1866,6 +1866,12 @@ type ByteConstraintFacts struct {
 	AllOver      bool     `json:"all_over,omitempty"`
 	Held         bool     `json:"held,omitempty"`
 	OverShare    int      `json:"over_share,omitempty"`
+	// CutUnread is how many pieces of a re-split were counted at the
+	// estimate for want of their sources' readings, CutUnreadSample up to
+	// five of them: a source that left the roster before a round named its
+	// pieces.
+	CutUnread       int      `json:"cut_unread,omitempty"`
+	CutUnreadSample []string `json:"cut_unread_sample,omitempty"`
 }
 
 // ByteMoveSample is one byte-constraint move with the peak it was judged by.
@@ -3252,6 +3258,13 @@ type Observation struct {
 	// SlotDrain is one wait for in-flight Slots: a handover's, on
 	// handover_drained, or a stop's, on the shutdown line.
 	SlotDrain *SlotDrainFacts
+	// Realtime is a realtime input holding's line (realtime_hold_waiting,
+	// realtime_held, realtime_hold_refused, realtime_coverage_gap).
+	Realtime *RealtimeHoldingFacts
+	// RealtimeRoutes is a realtime_route_baseline line's publication (RealtimeRouteFacts).
+	RealtimeRoutes *RealtimeRouteFacts
+	// RealtimePieceSplit is a realtime_piece_split line's split (RealtimePieceSplitFacts).
+	RealtimePieceSplit *RealtimePieceSplitFacts
 	// LeaseHolder is the lease a refused takeover ran into, or why it is not
 	// known, on the takeover_completed line that failed.
 	LeaseHolder *LeaseHolderFacts
@@ -4334,6 +4347,12 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentOwnership, StageAssignmentAcquired}, {ComponentOwnership, StageAssignmentLost},
 	{ComponentOwnership, StageRebalancePlanned},
 	{ComponentOwnership, StageControlReadsSpent},
+	// The Leader's read of which Query Groups are realtime, for their placement (016 B7).
+	{ComponentOwnership, StageRealtimePlacementRead},
+	// A Control Leader term's first publication of REAL_TIME items, its switches' baseline (016 B7).
+	{ComponentControlPlane, StageRealtimeRouteBaseline},
+	// A Control Leader's publication that split a realtime Query Group into more pieces (016 B9).
+	{ComponentControlPlane, StageRealtimePieceSplit},
 	{ComponentOwnership, StageAssignmentIndexWritten}, {ComponentOwnership, StageAssignmentIndexRead},
 	{ComponentOwnership, StageAssignmentSwept}, {ComponentOwnership, StageAssignmentApplied},
 	{ComponentOwnership, StageHandoverDrained}, {ComponentRuntime, StageShutdownDrainBegan},
@@ -4389,6 +4408,12 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentState, StageStateApplied}, {ComponentState, StageOutputUnapplied},
 	{ComponentOutput, StageEventACKed}, {ComponentOutput, StageNoDataManualCloseChecked},
 	{ComponentProgress, StageProgressCommitted},
+	// A Worker's realtime input holdings, each a line beside its count (016 B6 section 2).
+	{ComponentAccess, StageRealtimeHoldWaiting}, {ComponentAccess, StageRealtimeHeld},
+	{ComponentAccess, StageRealtimeHoldRefused}, {ComponentAccess, StageRealtimeCoverageGap},
+	{ComponentAccess, StageRealtimePeriodClosed},
+	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
+	{ComponentState, StageRealtimePieceSourceUnsettled},
 }
 
 var allComponentStages = append(
@@ -4683,7 +4708,7 @@ var allResourceReasons = joinReasons(
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)

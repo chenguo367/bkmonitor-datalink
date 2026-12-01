@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 )
 
 const (
@@ -114,7 +116,6 @@ func TestASupplementOfASlotBeforeAnEditIsWritten(t *testing.T) {
 	if closed, err := fixture.production.dependencies.Catalog.ReadFrozenSchedule(ctx, fixture.queryGroup, held); err != nil || closed.Segment.End == nil {
 		t.Fatalf("the Slot's Segment after the edit = (%+v, %v), want it closed", closed.Segment, err)
 	}
-
 	late = false
 	series := []execution.SeriesIdentityDigest{digests[supplementHostA], digests[supplementHostB]}
 	sort.Slice(series, func(i, j int) bool { return series[i] < series[j] })
@@ -123,7 +124,7 @@ func TestASupplementOfASlotBeforeAnEditIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := runtime.Supplement(access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: series})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -185,7 +186,7 @@ func TestASupplementWrittenUnderAGenerationTheNewOneHasRunPastIsCounted(t *testi
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := runtime.Supplement(access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -246,7 +247,7 @@ func TestASupplementUnderAnOpenGuardIsNotCarriedAcrossAnEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := runtime.Supplement(access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
+	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
 		fixture.progress(ctx).LastCompletion.Contract.ReadHoldMillis, execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil || facts.Admitted != 1 {
 		t.Fatalf("Supplement() = (%+v, %v), want host B admitted", facts, err)
@@ -287,4 +288,21 @@ func TestASupplementUnderAnOpenGuardIsNotCarriedAcrossAnEdit(t *testing.T) {
 	if valid[supplementHostB] != 1 || valid[supplementHostA] != 2 {
 		t.Fatalf("valid positions %v, want host B 1 (started over) and host A 2 (carried with its hole)", valid)
 	}
+}
+
+// supplementOnceTheViewAllows is Supplement once the executable view lets the Query Group through. An edit cut it
+// over, and the view and the lease bring the new timeline revision and content scope each on its own clock; until
+// both have, the view refuses the supplement by name (timeline_stale, scope_mismatch) before it reads or writes
+// anything - by design, the Runner asking again within the renewal interval. The test asks again the same way.
+func supplementOnceTheViewAllows(t *testing.T, runtime *productionPhaseTwoQueryGroup, ctx context.Context,
+	at execution.EvaluationTime, readHoldMillis int64, scope execution.SupplementScope) (execution.SupplementFacts, error) {
+	t.Helper()
+	var facts execution.SupplementFacts
+	var err error
+	testwait.Until(t, "the executable view lets the supplement through", func() bool {
+		facts, err = runtime.Supplement(ctx, at, readHoldMillis, scope)
+		var refused *scheduler.ViewNotExecutableError
+		return !errors.As(err, &refused)
+	})
+	return facts, err
 }

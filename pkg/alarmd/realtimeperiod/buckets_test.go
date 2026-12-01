@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/detect"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
@@ -362,6 +364,76 @@ func TestAPlansHeldRevisionIsItsLevelsDetectionInOrder(t *testing.T) {
 	}
 	if got, err := realtimeperiod.HeldRevision(nil); err == nil {
 		t.Errorf("a Plan not compiled held at %q, want refused", got)
+	}
+}
+
+// A realtime Plan's held revision takes in its realtime part too: which points are filed for it - the metric they
+// carry, the condition groups their series passes - is judged on the point stream and nowhere after, so a Plan whose
+// metric or conditions changed, its thresholds as they were, lets go of the records its old part filed as it is held
+// again, rather than hand them over as its new part's (016 B6). The same part compiled again is the same
+// revision.
+func TestAPlansHeldRevisionTakesInItsRealtimePart(t *testing.T) {
+	revision := func(plan *strategy.CompiledPlan) string {
+		t.Helper()
+		got, err := realtimeperiod.HeldRevision(plan)
+		if err != nil || got == "" {
+			t.Fatalf("held revision %q err %v", got, err)
+		}
+		return got
+	}
+	conditions := func(values ...string) [][]contract.RealtimeConditionV2 {
+		return [][]contract.RealtimeConditionV2{{{Key: "host", Method: contract.RealtimeConditionEq, Values: values}}}
+	}
+	first := revision(realtimePlanOf(t, "7", "cpu_usage", conditions("a", "b")))
+	if again := revision(realtimePlanOf(t, "7", "cpu_usage", conditions("a", "b"))); again != first {
+		t.Errorf("the same realtime part compiled again held at %q, want %q", again, first)
+	}
+	for name, plan := range map[string]*strategy.CompiledPlan{
+		"its metric changed":           realtimePlanOf(t, "7", "mem_usage", conditions("a", "b")),
+		"a condition's value changed":  realtimePlanOf(t, "7", "cpu_usage", conditions("a", "c")),
+		"its conditions dropped":       realtimePlanOf(t, "7", "cpu_usage", nil),
+		"its realtime part not frozen": thresholdPlan(t, "7"),
+	} {
+		if moved := revision(plan); moved == first {
+			t.Errorf("%s: held at %q, the same as before", name, moved)
+		}
+	}
+}
+
+// A Plan held again whose thresholds are as they were but one of whose conditions changed is held at another revision,
+// so its records of the open period - filed under the condition it no longer has - are let go of, and the period reads
+// PARTIAL for it as plan_changed rather than handing them over as its new condition's (016 B6).
+func TestAPlanHeldAgainWithAnotherConditionLetsGoOfItsRecordsOfTheOpenPeriod(t *testing.T) {
+	evaluator, err := detect.NewEvaluator(detect.NewDefaultRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := func(host string) realtimeperiod.HeldPlan {
+		t.Helper()
+		compiled := realtimePlanOf(t, "7", "cpu_usage",
+			[][]contract.RealtimeConditionV2{{{Key: "host", Method: contract.RealtimeConditionEq, Values: []string{host}}}})
+		revision, err := realtimeperiod.HeldRevision(compiled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared, err := evaluator.PreparePlan(compiled)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return realtimeperiod.HeldPlan{Identity: planOf("7"), Revision: revision, Metric: "cpu_usage", Levels: 2,
+			Judge: realtimeperiod.DetectJudge{Evaluator: evaluator, Prepared: prepared}, Compiled: compiled, Facts: realtimeFacts(t)}
+	}
+	buckets := realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{Now: func() time.Time { return time.Unix(periodStart+30, 0) }})
+	if err := buckets.Hold(group, []realtimeperiod.HeldPlan{held("a")}, 1<<20, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	add(t, buckets, planOf("7"), at("a", 10, periodStart, 1))
+	if err := buckets.Hold(group, []realtimeperiod.HeldPlan{held("b")}, 1<<20, time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	period, taken := buckets.Take(group, periodStart)
+	if !taken || len(period.Records[planOf("7")]) != 0 || period.PlanPartial[planOf("7")] != realtimeperiod.PeriodPartialPlanChanged {
+		t.Fatalf("period = %+v (taken %v), want the Plan's old records let go of and the period plan_changed for it", period, taken)
 	}
 }
 

@@ -75,6 +75,11 @@ type slotApply struct {
 	// the next round finds no group and says nothing, and the alert stays
 	// open.
 	withheldNoData map[execution.PlanIdentity]struct{}
+	// gapStated is the Plans that stated a marker of their own this attempt,
+	// written now or by an earlier attempt of the Slot (noteGapStated): what
+	// a Plan that took up a hole from its piece's sources has to have done
+	// before it has consumed them (sourcesFact).
+	gapStated map[execution.PlanIdentity]struct{}
 	// keys is every State key this Slot has asked the store to write or
 	// renew, held for a Slot applied window by window (slotStateKeys); nil
 	// for a Slot applied whole.
@@ -305,6 +310,23 @@ func (apply *slotApply) planGapsBefore(
 	ctx context.Context, due execution.DuePlan, planResult *execution.PlanEvaluationResult,
 ) (execution.GenerationRetention, error) {
 	coordinator, request := apply.coordinator, apply.request
+	// Whether the Plan states a marker of its own this Slot, asked before the
+	// lists are cut to what is still to write: what an earlier attempt wrote
+	// was stated too. A Plan withheld below writes no clear, and consumes
+	// nothing either way (sourcesFact).
+	stated := len(planResult.GuardBeforeEvents)+len(planResult.GuardAfterState) > 0
+	// The first statement the Plan writes carries every hole it took up from
+	// its piece's sources (openTakenUpScopes): the one before its events, or
+	// its clear where it has none.
+	var err error
+	if len(planResult.GuardBeforeEvents) > 0 {
+		planResult.GuardBeforeEvents, err = apply.openTakenUpScopes(due, planResult.GuardBeforeEvents)
+	} else {
+		planResult.GuardAfterState, err = apply.openTakenUpScopes(due, planResult.GuardAfterState)
+	}
+	if err != nil {
+		return execution.GenerationRetention{}, err
+	}
 	// A first-seen Plan's judgement is recorded before anything of it is
 	// written, so a retry finds it whatever the attempt got to. A Plan
 	// whose evaluation writes a marker of its own this Slot has its
@@ -339,6 +361,9 @@ func (apply *slotApply) planGapsBefore(
 	if err := coordinator.applyGap(ctx, request.Operation, request.Contract, planResult.GuardBeforeEvents, gapRetention, GapSiteBeforeEvents); err != nil {
 		return execution.GenerationRetention{}, err
 	}
+	if stated {
+		apply.noteGapStated(due.Identity)
+	}
 	return gapRetention, nil
 }
 
@@ -359,6 +384,8 @@ func (apply *slotApply) firstSeenMarker(ctx context.Context, due execution.DuePl
 	if err != nil {
 		return err
 	}
+	// Not a statement a Plan has consumed its sources by: the marker it
+	// writes carries no hole it took up (sourcesFact).
 	return apply.coordinator.applyGap(ctx, apply.request.Operation, apply.request.Contract,
 		[]execution.PlanGapMutation{marker}, retention, site)
 }
@@ -838,6 +865,11 @@ func (apply *slotApply) complete(
 		completion.Result = evaluatedResult
 		completion.ReasonCode = evaluatedReason
 	}
+	// What the Slot says of its Plans' sources goes with whichever completion
+	// commits: the Plans that consumed theirs did whatever became of the
+	// others (016 B9 6.1).
+	sources := apply.sourcesFact()
+	completion.Sources = sources
 	if apply.deterministicTerminalReason != "" {
 		completion.Kind = execution.CompletionTerminal
 		completion.Result = observability.ResultTerminal
@@ -870,6 +902,7 @@ func (apply *slotApply) complete(
 	if !apply.guardActivations.SameSelections(progressActivations) {
 		driftCompletion, driftAttribution := activationChangeCompletion(request.Contract, &primary,
 			classifyActivationChange(header.DuePlans, progressActivations, loadedGaps, unseenPlansFrom(ctx)), bindings, targets)
+		driftCompletion.Sources = sources
 		changedSelected := changedSelectedActivations(apply.guardActivations, progressActivations)
 		return execution.SlotExecutionResult{}, &activationProtectionRequiredError{
 			activationRequest: apply.activationRequest,

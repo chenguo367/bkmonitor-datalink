@@ -466,6 +466,10 @@ func (stream *streamedExecution) sliceShapeOutcomes() [len(observability.InputSl
 			counts[index] += stream.slices.roomMadeForSize
 		case observability.InputSliceShapeDeferredForSize:
 			counts[index] += stream.slices.deferredForSize
+		case observability.InputSliceShapePresplitForSize:
+			if stream.slices.listed != nil {
+				counts[index] += stream.slices.listed.presplit
+			}
 		}
 		switch {
 		case outcome == observability.InputSliceShapeStarted && usage.started,

@@ -56,6 +56,9 @@ type EarlyWriterConfig struct {
 	// Observe hears each point the writer is handed, once, by how it went
 	// (observability.RealtimeEarlyPointResults).
 	Observe func(result string)
+	// ObserveLatency hears, for each event written, how long after its point's message was written to Kafka it was
+	// (LatencyEarly); a point whose message's timestamp is not known is not heard.
+	ObserveLatency func(path string, latency time.Duration)
 	// Now is the writer's clock; zero is time.Now.
 	Now func() time.Time
 }
@@ -157,5 +160,8 @@ func (writer *EarlyWriter) write(ctx context.Context, point EarlyPoint) string {
 	}
 	writer.buckets.NoteEarly(point.QueryGroup, point.Plan, point.PeriodStart, point.Point.Identity(),
 		EarlyEvent{EventID: verdict.Event.EventID, EventTimeMs: point.Point.EventTimeMs})
+	if writer.config.ObserveLatency != nil && point.Point.CreateTimeMs > 0 {
+		writer.config.ObserveLatency(LatencyEarly, writer.config.Now().Sub(time.UnixMilli(point.Point.CreateTimeMs)))
+	}
 	return observability.RealtimeEarlyFired
 }

@@ -161,8 +161,9 @@ func (router *Router) ranked(
 // selectFitting is Select under the round's byte projection: the highest
 // rendezvous score the Query Group fits (byteProjection.fits). When it fits
 // none, a placement still has to be made - an unknown fit is not a reason
-// to leave a Query Group unplaced - and Select's own choice is returned,
-// reported unfit, for the byte constraint to correct on a later round.
+// to leave a Query Group unplaced - and the Worker it puts least over the
+// line is returned (byteProjection.leastOver), reported unfit, for the byte
+// constraint to correct on a later round.
 func (router *Router) selectFitting(
 	queryGroup execution.QueryGroupIdentity,
 	workers []ownership.WorkerRegistration,
@@ -178,7 +179,7 @@ func (router *Router) selectFitting(
 			return worker, false, nil
 		}
 	}
-	return ranked[0], true, nil
+	return projection.leastOver(queryGroup, ranked), true, nil
 }
 
 // incumbentEligible reports whether the Worker named by workerID is in the

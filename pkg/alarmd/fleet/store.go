@@ -278,6 +278,37 @@ func (store *RedisStore) lookbackKey(replica string) string {
 	return store.replicaKey("fleet-lookback", replica)
 }
 
+// seriesPlansKey is where a replica's series plan readings are written,
+// beside its snapshot.
+func (store *RedisStore) seriesPlansKey(replica string) string {
+	return store.replicaKey("fleet-series-plans", replica)
+}
+
+// LoadSeriesPlans reads the named replicas' series plan readings: by replica,
+// each realtime Query Group it holds and what it observed of it. A replica
+// with none readable is absent - expired with its snapshot, or of a build
+// before them - and is no reading, never zero.
+func (store *RedisStore) LoadSeriesPlans(ctx context.Context, replicas []string) (map[string]map[string]SeriesPlanReading, error) {
+	readings := make(map[string]map[string]SeriesPlanReading, len(replicas))
+	var decodeErr error
+	_, err := store.read(ctx, replicas, store.seriesPlansKey, nil, func(index int, text string) error {
+		var reading map[string]SeriesPlanReading
+		if err := json.Unmarshal([]byte(text), &reading); err != nil {
+			decodeErr = fmt.Errorf("alarmd fleet: decode series plan readings for %s: %w", replicas[index], err)
+			return decodeErr
+		}
+		readings[replicas[index]] = reading
+		return nil
+	})
+	if err != nil && decodeErr == nil {
+		return nil, fmt.Errorf("alarmd fleet: read series plan readings: %w", err)
+	}
+	if decodeErr != nil {
+		return nil, decodeErr
+	}
+	return readings, nil
+}
+
 func (store *RedisStore) replicaKey(kind, replica string) string {
 	digest := sha256.Sum256([]byte(replica))
 	return store.prefix + ":" + kind + ":" + hex.EncodeToString(digest[:])
@@ -398,9 +429,13 @@ func (store *RedisStore) PublishSummarized(ctx context.Context, snapshot Snapsho
 	if err != nil {
 		return ReplicaSummary{}, fmt.Errorf("alarmd fleet: encode lookback late list: %w", err)
 	}
+	seriesPlansPayload, err := json.Marshal(snapshot.SeriesPlans)
+	if err != nil {
+		return ReplicaSummary{}, fmt.Errorf("alarmd fleet: encode series plan readings: %w", err)
+	}
 	ttl := max(store.ttl.Milliseconds(), 1)
 	keys := []string{store.compressedSnapshotKey(snapshot.Replica), store.summaryKey(snapshot.Replica), store.ownedKey(snapshot.Replica),
-		store.lookbackKey(snapshot.Replica), store.snapshotKey(snapshot.Replica)}
+		store.lookbackKey(snapshot.Replica), store.snapshotKey(snapshot.Replica), store.seriesPlansKey(snapshot.Replica)}
 	store.ownedMu.Lock()
 	same := store.ownedWritten[snapshot.Replica] == summary.Owned
 	store.ownedMu.Unlock()
@@ -410,7 +445,7 @@ func (store *RedisStore) PublishSummarized(ctx context.Context, snapshot Snapsho
 			ownedArg = ownedPayload
 		}
 		result, err := publishSummarizedWrite.Run(ctx, store.client, keys, payload, summaryPayload, ownedArg, ttl, latePayload,
-			boolArg(whole)).Int()
+			boolArg(whole), seriesPlansPayload).Int()
 		if err != nil {
 			return ReplicaSummary{}, fmt.Errorf("alarmd fleet: publish snapshot and summary: %w", err)
 		}
@@ -440,8 +475,8 @@ func boolArg(value bool) string {
 	return "0"
 }
 
-// publishSummarizedWrite sets a replica's compressed snapshot, summary and
-// lookback late list, each with the store's life, and its owned list whole
+// publishSummarizedWrite sets a replica's compressed snapshot, summary,
+// lookback late list and series plan readings, each with the store's life, and its owned list whole
 // when ARGV[6] says so, else only the list's life, as one script rather than
 // a MULTI/EXEC (see redisatomic for why); and lets go of the JSON snapshot an
 // earlier build left, which a reader on this build would never read again
@@ -456,6 +491,7 @@ var publishSummarizedWrite = redisscript.New("fleet_publish_summarized", `
 redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[4])
 redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[4])
 redis.call('SET', KEYS[4], ARGV[5], 'PX', ARGV[4])
+redis.call('SET', KEYS[6], ARGV[7], 'PX', ARGV[4])
 redis.call('DEL', KEYS[5])
 if ARGV[6] == '1' then
   redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[4])

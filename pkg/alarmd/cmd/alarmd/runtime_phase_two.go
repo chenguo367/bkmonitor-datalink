@@ -36,6 +36,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
@@ -626,6 +627,11 @@ type phaseTwoQueryGroupLifecycle struct {
 	// waits on idle waits for exactly what is already running.
 	inflight int
 	idle     chan struct{}
+	// realtime numbers the lifecycle for the realtime input runtime, which holds the group's realtime input under it
+	// (realtimeruntime.Lifecycle); realtimeHeld says the runtime was asked to, once a lifecycle, by the Runner's first
+	// realtime Slot.
+	realtime     realtimeruntime.Lifecycle
+	realtimeHeld atomic.Bool
 }
 
 // declinedQueryGroup is a Query Group this replica will not run while the
@@ -679,6 +685,10 @@ type phaseTwoQueryGroupRuntime interface {
 
 type phaseTwoWorkerBundleDependencies struct {
 	Config config.Config
+	// RealtimeHoldings is the realtime input runtime, holding a group's realtime input under its Runner's lifecycle;
+	// nil on a worker that reads none. RealtimeForget drops what the query port knows of a group let go of.
+	RealtimeHoldings phaseTwoRealtimeHoldings
+	RealtimeForget   func(execution.QueryGroupIdentity)
 	// FrozenPlans resolves a Slot contract to its Plans, the worker's own
 	// (newProductionFrozenExecution): what FrozenPlanAt answers a Slot peeked
 	// ahead of its Runner with, observing no freeze (016 B5, B6).
@@ -805,6 +815,8 @@ type phaseTwoWorkerBundle struct {
 	dependencies  phaseTwoWorkerBundleDependencies
 	// liveness is what the liveness probe judges; see phaseTwoLiveness.
 	liveness *phaseTwoLiveness
+	// realtimeLifecycles numbers the Runners' lifecycles for the realtime input runtime, from one.
+	realtimeLifecycles atomic.Uint64
 	// workerPorts is what this runtime actually handed the coordinator.
 	//
 	// Kept so a test can read it. A port that may be nil is a port a production
@@ -1741,6 +1753,9 @@ func (dispatcher *phaseTwoRunnerDispatcher) executeScheduled(ctx context.Context
 	result := phaseTwoScheduledResult{scheduled: scheduled}
 	runCtx := dispatcher.bundle.dependencies.TargetFlow.Context(ctx, string(scheduled.queryGroup))
 	runCtx = withDispatchSlotWait(runCtx, scheduled.slotWait, scheduled.place.cohort, scheduled.place.interval)
+	// The lifecycle the Slot runs under, for the realtime input runtime: a realtime Slot holds its group's input under
+	// it, and is compared with that lifecycle's holding only.
+	runCtx = realtimeruntime.WithLifecycle(runCtx, scheduled.lifecycle.realtime)
 	if observability.TargetFlowEnabled(runCtx) {
 		runCtx = observability.ContextWithTraceFields(runCtx, observability.TraceFields{QueryGroupKey: string(scheduled.queryGroup)})
 		observability.EmitTargetFlow(runCtx, "runner_dispatch", observability.TraceFields{},
@@ -3256,8 +3271,7 @@ func phaseTwoWorkerRegistration(
 		Applied:                 applied, Load: load,
 		// The control contracts this binary takes part in. The leader
 		// starts a contract only when every ready worker declares it.
-		Capabilities: []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware, ownership.CapabilitySegmentSkip,
-			ownership.CapabilitySegmentSkipNoData, ownership.CapabilityMultiDetect, ownership.CapabilityViewAssignment},
+		Capabilities: phaseTwoWorkerCapabilities(cfg),
 		// Where this process serves the view stream and what a Worker must
 		// present to it (decision-016); empty for a process without one.
 		Endpoint: stream.Endpoint, StreamToken: stream.Token,
@@ -3266,6 +3280,22 @@ func phaseTwoWorkerRegistration(
 		return ownership.WorkerRegistration{}, err
 	}
 	return registration, nil
+}
+
+// phaseTwoWorkerCapabilities is the control contracts a worker of this
+// binary takes part in under cfg. Realtime input is one only where the worker
+// reads it: configured with its clusters, the same judgement the bundle
+// builds the realtime runtime by, and a bundle that cannot build it does not
+// open. A worker that does not read it refuses a realtime Query Group by name,
+// so the Leader compiles none while any ready worker is not configured
+// (016 B7 section 6).
+func phaseTwoWorkerCapabilities(cfg config.Config) []string {
+	capabilities := []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware, ownership.CapabilitySegmentSkip,
+		ownership.CapabilitySegmentSkipNoData, ownership.CapabilityMultiDetect, ownership.CapabilityViewAssignment}
+	if cfg.PhaseTwo.RealtimeInput.Configured() {
+		capabilities = append(capabilities, ownership.CapabilityRealtimeInput)
+	}
+	return capabilities
 }
 
 func (bundle *phaseTwoWorkerBundle) startMaintenance() {
@@ -3819,7 +3849,8 @@ func (bundle *phaseTwoWorkerBundle) startQueryGroup(
 		return false
 	}
 	leaseCtx, cancel := context.WithCancel(bundle.maintenanceCtx)
-	lifecycle := &phaseTwoQueryGroupLifecycle{runner: runner, cancel: cancel, done: make(chan struct{})}
+	lifecycle := &phaseTwoQueryGroupLifecycle{runner: runner, cancel: cancel, done: make(chan struct{}),
+		realtime: realtimeruntime.Lifecycle(bundle.realtimeLifecycles.Add(1))}
 	bundle.setRunnerLocked(queryGroup, lifecycle)
 	bundle.maintenanceWG.Add(1)
 	bundle.mu.Unlock()
@@ -3898,6 +3929,8 @@ func (bundle *phaseTwoWorkerBundle) handOverQueryGroup(
 	case <-lifecycle.done:
 	case <-time.After(bound):
 	}
+	// After the drain: the Slot that was running took its period first.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	releaseCtx, cancel := context.WithTimeout(context.Background(), bound)
 	defer cancel()
 	// After the Runner stopped, so every Slot that ran here is in it; under
@@ -3942,6 +3975,8 @@ func (bundle *phaseTwoWorkerBundle) stopLostQueryGroup(
 	if !bundle.detachQueryGroup(queryGroup, lifecycle, lostForgetReason(err)) {
 		return
 	}
+	// Off the Runner table, at once: a lost lease waits for no Slot.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	lifecycle.cancel()
 	select {
 	case <-lifecycle.done:
@@ -3964,6 +3999,8 @@ func (bundle *phaseTwoWorkerBundle) detachLostQueryGroup(
 	if !bundle.detachQueryGroup(queryGroup, lifecycle, lostForgetReason(err)) {
 		return
 	}
+	// Off the Runner table, at once: a lost lease waits for no Slot.
+	bundle.releaseRealtime(queryGroup, lifecycle)
 	releaseCtx, cancel := context.WithTimeout(context.Background(), bundle.dependencies.Config.ShutdownTimeout.Duration())
 	defer cancel()
 	if releaseErr := lifecycle.runner.Release(releaseCtx); releaseErr != nil {

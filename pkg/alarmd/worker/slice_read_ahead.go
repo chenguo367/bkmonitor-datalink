@@ -577,6 +577,13 @@ func (stream *streamedExecution) replayReadAhead(ctx context.Context, leaf input
 	return stream.replayAhead(ctx, ahead)
 }
 
+// readAheadOut says a read ahead of leaf is out and not taken yet: the
+// consumer handed leaf takes it (takeReadAhead). On the stream that
+// dispatches the Slot's slices.
+func (stream *streamedExecution) readAheadOut(leaf inputslice.Leaf) bool {
+	return slices.ContainsFunc(stream.aheads, func(ahead *sliceReadAhead) bool { return ahead.leaf.ID == leaf.ID })
+}
+
 // takeReadAhead takes the read ahead of leaf off the Slot's, nil when none
 // is there or the one there failed or ran out of its context - let go and
 // counted. On the stream that dispatches the Slot's slices: a consumer is

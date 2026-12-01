@@ -107,6 +107,9 @@ type Point struct {
 	Value       float64
 	EventTimeMs int64
 	Labels      []Label
+	// CreateTimeMs is the Kafka timestamp of the message the point was read from, zero when not known: what the
+	// input-to-event latency is counted from (016 B8 section 4).
+	CreateTimeMs int64
 }
 
 // Identity is the series identity: the metric and its labels, each part length-prefixed so no value can stand for a

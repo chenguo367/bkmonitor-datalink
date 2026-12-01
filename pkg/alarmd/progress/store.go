@@ -536,6 +536,9 @@ func (store *Store) commitProgressOn(ctx context.Context, request execution.Prog
 		next.LastFullSlot = current.LastFullSlot
 		next.CurrentOrRecentGap = current.CurrentOrRecentGap
 	}
+	// Which Plans consumed their pieces' sources is kept as an anchor is,
+	// less a Plan whose activation no longer names those sources.
+	next.SourcesConsumed = execution.MergeSourcesConsumed(current.SourcesConsumed, request.Completion.Sources)
 	if request.Completion.Primary != nil && request.Completion.Primary.Completeness == execution.CompletenessFull {
 		next.LastFullSlot = request.ExpectedNextSlot
 	}
@@ -803,6 +806,11 @@ func encodeValidated(progress execution.ScheduleProgress) ([]byte, error) {
 			schema = schemaRangeV2
 		}
 		progress.LastCompletion = rangeLastCompletion(progress.LastCompletion)
+		// Nor which Plans consumed their pieces' sources, which the range
+		// decoder before it rejects: after the range a Plan whose own records
+		// are gone or older than its sources reads them again (016 B9 6.1,
+		// known scope).
+		progress.SourcesConsumed = nil
 	}
 	raw, err := json.Marshal(envelope{Schema: schema, Progress: progress})
 	if err == nil && progress.UnfinishedRange != nil && len(raw) > execution.MaxExpiredRangeProjectionBytes {
@@ -1027,6 +1035,9 @@ func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.Pro
 	// before the cursor are gone from the timeline. The two facts about
 	// records are not anchors and survive it, as they survive any skip.
 	noteDataAndEmptyRun(&next, current, execution.CompletionGapSkipped, request.ExpectedNextSlot)
+	// Nor is which Plans consumed their pieces' sources: a pruned Slot is not
+	// a source read again.
+	next.SourcesConsumed = current.SourcesConsumed
 	encoded, err := encode(next)
 	if err != nil {
 		return execution.ProgressSkipResult{}, err

@@ -72,3 +72,38 @@ func (bundle *phaseTwoWorkerBundle) FrozenPlanAt(ctx context.Context, queryGroup
 	}
 	return contract, plan, nil
 }
+
+// nextSlotPeeker is a Query Group's runtime that tells the Slot its Runner runs next, writing nothing
+// (scheduler.ProductionSlotSource.PeekNextSlot).
+type nextSlotPeeker interface {
+	peekNextSlot(context.Context) (execution.EvaluationTime, error)
+}
+
+// The production runtime peeks its next Slot: were its method renamed, no realtime group would be held.
+var _ nextSlotPeeker = (*productionPhaseTwoQueryGroup)(nil)
+
+// peekNextSlot is the Slot the Query Group's Runner runs next, peeked from its Slot source.
+func (runtime *productionPhaseTwoQueryGroup) peekNextSlot(ctx context.Context) (execution.EvaluationTime, error) {
+	if runtime == nil || runtime.source == nil {
+		return 0, errFrozenPlanNotHeld
+	}
+	return runtime.source.PeekNextSlot(ctx)
+}
+
+// realtimeNextSlot is the Slot the Query Group's Runner runs next (realtimeruntime's NextSlot): its Progress' next
+// Slot, or its schedule's first while it has no Progress yet, so a group new to the catalog is held from its first
+// Slot rather than waiting for a Progress that Slot writes (016 B6 section 2).
+func (bundle *phaseTwoWorkerBundle) realtimeNextSlot(ctx context.Context, queryGroup execution.QueryGroupIdentity) (
+	execution.EvaluationTime, error) {
+	bundle.mu.RLock()
+	lifecycle, owned := bundle.runners[queryGroup]
+	bundle.mu.RUnlock()
+	if !owned || lifecycle == nil {
+		return 0, errFrozenPlanNotHeld
+	}
+	peeker, peeks := lifecycle.runner.(nextSlotPeeker)
+	if !peeks {
+		return 0, errFrozenPlanNotHeld
+	}
+	return peeker.peekNextSlot(ctx)
+}

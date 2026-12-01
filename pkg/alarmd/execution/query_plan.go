@@ -124,6 +124,16 @@ func (spec DatasetNormalizationSpec) Validate() error {
 	if spec.DatasetContract.DynamicDimensions && len(spec.DatasetContract.IdentityFields) != 0 {
 		return errors.New("alarmd execution: dynamic identity cannot declare fixed fields")
 	}
+	if excluded := spec.DatasetContract.DynamicDimensionsExclude; len(excluded) != 0 {
+		if !spec.DatasetContract.DynamicDimensions {
+			return errors.New("alarmd execution: excluded dimensions need dynamic dimensions")
+		}
+		for index, name := range excluded {
+			if name == "" || index > 0 && excluded[index-1] >= name {
+				return errors.New("alarmd execution: excluded dimensions must be named, sorted and unique")
+			}
+		}
+	}
 	if spec.DatasetContract.SchemaDigest == "" || spec.DatasetContract.NormalizationDigest == "" ||
 		spec.DatasetContract.IdentityFields == nil || spec.DatasetContract.SourceTimeField == "" ||
 		spec.DatasetContract.ReceivedTimeField == "" || spec.SourceTimeUnit != TimeUnitMillisecond ||

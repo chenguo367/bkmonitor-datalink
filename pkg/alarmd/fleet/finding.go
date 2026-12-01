@@ -734,6 +734,10 @@ var codeChecks = map[string]verdict{
 	// This deployment's own stores and infrastructure did not answer. Retrying
 	// may help, and nobody outside can help.
 	"REDIS_UNAVAILABLE": storeDown(),
+	// A piece's Plan put off for the group it was re-cut from to land its
+	// Slot in flight: waiting on something outside the Slot, which lets it go
+	// by itself at that Slot's deadline, as VIEW_NOT_EXECUTABLE does (016 B9).
+	"PIECE_SOURCE_UNSETTLED": otherDown(),
 	// Not DEPENDENCY_DOWN: this deployment asked for more than it left time to
 	// receive, and the fix is the size of the read rather than the health of
 	// the store. Landing it with the dependencies is what made 163 of these in

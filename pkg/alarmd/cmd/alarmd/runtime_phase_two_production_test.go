@@ -63,6 +63,8 @@ func TestProductionFrozenExecutionResolvesExactPersistedContract(t *testing.T) {
 			DownstreamExecutionReserveMilliSec: 5_000,
 		}}}},
 	}}
+	// The frozen activation's Plans that name sources travel with the frozen Plans to the Slot (016 B9 6.1).
+	catalog.fact.Sourced = &execution.PlansSourced{Plans: []execution.PlanSourcesFrom{{Plan: execution.PlanKeyOf(plan, execution.ShardRef{}), From: 60}}}
 	repository := &fakeProductionCatalogRepository{snapshot: controlplane.PublishedSnapshot{
 		Publication: controlplane.SnapshotPublicationRef{SnapshotRevision: "snapshot-1", PublicationEpoch: 1},
 		QueryGroups: []controlplane.QueryGroup{{Identity: "query-group-1", QueryPlan: queryFacts}},
@@ -84,6 +86,9 @@ func TestProductionFrozenExecutionResolvesExactPersistedContract(t *testing.T) {
 	if !reflect.DeepEqual(catalog.request, wantRequest) || len(frozen.DuePlans) != 1 ||
 		frozen.QueryFacts[queryRef].QueryRevision != queryFacts.QueryRevision {
 		t.Fatalf("resolved request/facts = %+v / %+v", catalog.request, frozen)
+	}
+	if frozen.Sourced == nil || !reflect.DeepEqual(frozen.Sourced, catalog.fact.Sourced) {
+		t.Fatalf("resolved sourced Plans %+v, want the frozen activation's %+v", frozen.Sourced, catalog.fact.Sourced)
 	}
 	request := productionRequest(catalog.fact, execution.OperationNormal)
 	finalization, err := resolver.ResolveFinalization(context.Background(), request)

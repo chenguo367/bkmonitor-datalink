@@ -164,6 +164,9 @@ func EvaluateV2(request EvaluationRequestV2) (EvaluationResultV2, error) {
 			return EvaluationResultV2{}, invariantV2("build TriggerEvent", 0, err)
 		}
 		result.TriggerEvent = event
+		// The evaluation observed an item detected over several inputs input
+		// by input, each value under its reference; the output is told so.
+		event.ObservedByInput = multiDetectPlan(request.Plan)
 		// A Plan with named outputs carries what its detection decided on, as
 		// does an item detected over several inputs - its event names each;
 		// every other Plan's event carries nothing more than it did.

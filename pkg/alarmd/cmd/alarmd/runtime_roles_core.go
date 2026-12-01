@@ -34,18 +34,25 @@ type phaseTwoCoreResources struct {
 	Ownership  *ownership.RedisStore
 	// MultiDetect is the release gate of items detected over several inputs,
 	// recorded by the ownership round and read by the source round.
-	MultiDetect     *multiDetectGate
-	Progress        *progress.Store
-	Control         *productionPhaseTwoControl
-	Reconciler      *controlplane.SourceReconciler
-	Activator       *controlplane.ScheduleActivationReconciler
-	TimelineRepairs *controlplane.TimelineRepairRequests
-	TimelineCache   config.DerivedControlTimelineCache
-	RecoveryLimits  scheduler.RecoveryLimits
-	Retention       execution.SlotRetention
-	StorageRouter   *state.FixedRouter
-	ExecutionStore  *state.ExecutionStore
-	StrategySource  controlplane.StrategySource
+	ReadyWorkers *readyWorkersGate
+	// RealtimeInput is the source round's realtime input, nil without a
+	// strategy cache to read it from; the control role gives it the fleet
+	// store its series plan readings are read from.
+	RealtimeInput *realtimeInputRound
+	// RealtimePlacement keeps realtime Query Groups off workers that do not read
+	// realtime input, for both roles' routers (realtimePlacement).
+	RealtimePlacement *realtimePlacement
+	Progress          *progress.Store
+	Control           *productionPhaseTwoControl
+	Reconciler        *controlplane.SourceReconciler
+	Activator         *controlplane.ScheduleActivationReconciler
+	TimelineRepairs   *controlplane.TimelineRepairRequests
+	TimelineCache     config.DerivedControlTimelineCache
+	RecoveryLimits    scheduler.RecoveryLimits
+	Retention         execution.SlotRetention
+	StorageRouter     *state.FixedRouter
+	ExecutionStore    *state.ExecutionStore
+	StrategySource    controlplane.StrategySource
 	// NoDataCloses is where the control role records manual closes of no-data
 	// alerts (decision-024): the runtime-state store workers read them from.
 	// Nil for a process without the control role.
@@ -318,17 +325,22 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	}
 	// Items detected over several inputs enter the Catalog only while every
 	// ready worker declares the capability: the ownership round records the
-	// ready set it reads, the source round reads the gate (multiDetectGate).
-	multiDetect := &multiDetectGate{list: ownershipStore.ListReadyWorkers, now: now,
+	// ready set it reads, the source round reads the gate (readyWorkersGate).
+	readyWorkers := &readyWorkersGate{list: ownershipStore.ListReadyWorkers, now: now,
 		fresh: 2 * cfg.PhaseTwo.Control.ReconcileInterval.Duration()}
-	if err := reconciler.ConfigureMultiDetectAdmission(multiDetect.admission); err != nil {
+	if err := reconciler.ConfigureMultiDetectAdmission(readyWorkers.multiDetect); err != nil {
 		return nil, err
 	}
 	// REAL_TIME items are read in process only when their channel has
 	// applied them under an admitted realtime input; the records are read
 	// each round with the strategies (realtimeInputRound).
+	var realtimeInput *realtimeInputRound
 	if controlClient != nil {
-		realtimeInput := newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix)
+		realtimeInput = newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix,
+			readyWorkers.realtimeInput, recorder.ObserveRealtimeChannelRead)
+		// The split gates on the same ready set (016 B9 section 11, 3c); the
+		// readings come with the control role's fleet store.
+		realtimeInput.pieces = readyWorkers.pieces
 		if err := reconciler.ConfigureRealtimeInput(realtimeInput.read); err != nil {
 			return nil, err
 		}
@@ -452,21 +464,23 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		return nil, err
 	}
 	return &phaseTwoCoreResources{
-		Repository:      repository,
-		Catalog:         catalog,
-		Ownership:       ownershipStore,
-		MultiDetect:     multiDetect,
-		Progress:        progressStore,
-		Control:         control,
-		Reconciler:      reconciler,
-		Activator:       activator,
-		TimelineRepairs: timelineRepairs,
-		TimelineCache:   timelineCache,
-		RecoveryLimits:  recoveryLimits,
-		Retention:       retention,
-		StorageRouter:   storageRouter,
-		ExecutionStore:  executionStore,
-		StrategySource:  strategySource,
-		NoDataCloses:    noDataCloses,
+		Repository:        repository,
+		Catalog:           catalog,
+		Ownership:         ownershipStore,
+		ReadyWorkers:      readyWorkers,
+		RealtimeInput:     realtimeInput,
+		RealtimePlacement: &realtimePlacement{},
+		Progress:          progressStore,
+		Control:           control,
+		Reconciler:        reconciler,
+		Activator:         activator,
+		TimelineRepairs:   timelineRepairs,
+		TimelineCache:     timelineCache,
+		RecoveryLimits:    recoveryLimits,
+		Retention:         retention,
+		StorageRouter:     storageRouter,
+		ExecutionStore:    executionStore,
+		StrategySource:    strategySource,
+		NoDataCloses:      noDataCloses,
 	}, nil
 }

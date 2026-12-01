@@ -15,6 +15,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/inputslice"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
@@ -289,6 +290,11 @@ type slotStream struct {
 	peakMu       sync.Mutex
 	peakRetained uint64
 	peakByPhase  [retainPhaseCount]uint64
+	// phasePeak is each phase's own highest, whenever it came: the input a
+	// Slot read whole holds at once before its first window gives any back,
+	// which peakByPhase, taken at the total's highest, can be short of. A
+	// group's series bound is read from it (016 B9 3).
+	phasePeak [retainPhaseCount]uint64
 	// consumers is how many streams consume the Slot's slices side by side
 	// (k, 015 C1); none set is one. accounts is every stream holding bytes of
 	// the Slot when there are several - the dispatch and its consumers - each
@@ -414,6 +420,10 @@ type slotStream struct {
 	// slices is the Slot read slice by slice (sliceReading); nil for a Slot
 	// read whole.
 	slices *sliceReading
+	// splitSample is what the read of the slice it last let go to split
+	// sampled (splitSliceAs): what the slice, held for the slices out to land
+	// with its read let go, is split by again (awaitedSlice).
+	splitSample inputslice.Sample
 }
 
 // slotPhase says which part of a Slot a stretch of wall clock was spent in.
@@ -603,8 +613,17 @@ func (stream *streamedExecution) chargeRetained(phase retainPhase, retained uint
 func (stream *streamedExecution) retainedCharged(phase retainPhase, retained uint64) {
 	stream.peakMu.Lock()
 	defer stream.peakMu.Unlock()
+	phases := stream.phasesNow()
+	// Each phase as it holds now, the read ahead's input and the apply
+	// side's State with it, as retainedTotal counts them.
+	held := phases
+	held[retainPhaseInput] += stream.aheadBytes.Load()
+	held[retainPhaseState] += stream.applyHeld()
+	for phase := range held {
+		stream.phasePeak[phase] = max(stream.phasePeak[phase], held[phase])
+	}
 	if total := stream.retainedTotal(); total > stream.peakRetained {
-		stream.peakRetained, stream.peakByPhase = total, stream.phasesNow()
+		stream.peakRetained, stream.peakByPhase = total, phases
 	}
 	if retained > 0 && !stream.holding {
 		stream.holding, stream.heldSince = true, time.Now()
@@ -1176,6 +1195,14 @@ func (stream *streamedExecution) reserveProvisionalAt(ctx context.Context, serie
 	}
 	var exceeded *provisionalBudgetExceededError
 	if errors.As(err, &exceeded) {
+		if exceeded.share && charge == retainPhaseInput {
+			// The input the share refused: what it held per series × Plan is
+			// at least what each needs. With none held it says only that one
+			// reservation - a frame, a slice - was more than the share, and
+			// nothing of a series' need: none is taken (observeRefused).
+			stream.coordinator.seriesPlans.observeRefused(stream.request.Contract.Slot.QueryGroup,
+				stream.phasesNow()[retainPhaseInput]+stream.aheadBytes.Load(), stream.series)
+		}
 		stream.coordinator.observeCapacityRejection(ctx, stream.request.Operation, exceeded.budget, err)
 	}
 	return err
@@ -2355,6 +2382,12 @@ func (stream *streamedExecution) loadGaps(ctx context.Context) error {
 		stream.coordinator.observe(ctx, observability.ComponentState, observability.StageGapLoaded,
 			stream.request.Operation, started, "", "", err)
 		return fmt.Errorf("alarmd worker: gap preflight: %w", err)
+	}
+	// A piece stands under what its sources give it, until it has consumed
+	// them (016 B9 6.1).
+	if stream.gaps, err = takeUpPieceGaps(ctx, stream.header.Contract, stream.header.DuePlans, items, stream.gaps,
+		stream.pieceSourceReads()); err != nil {
+		return fmt.Errorf("alarmd worker: piece sources: %w", err)
 	}
 	result, reason := summarizeGapLoad(stream.gaps)
 	stream.coordinator.observeWithCounts(ctx, observability.ComponentState, observability.StageGapLoaded,

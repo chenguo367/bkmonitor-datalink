@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
@@ -76,15 +77,45 @@ func AddResults() []AddResult {
 	return []AddResult{AddAccepted, AddLateAfterClose, AddReplaySkipped, AddOverQuota, AddNotHeld, AddPlanRevised}
 }
 
-// TopicProgress is how far the reader of a topic has read each of its
-// partitions: what a period's watermark is taken over (016 section 3.3).
+// TopicProgress is how far a topic's partitions have been read for a group:
+// what a period's watermark is taken over (016 section 3.3). It is the
+// group's own: a group taken over while the topic's reader reads ahead of it
+// is not caught up until its catch-up has read up to where it registered, and
+// a period of it closing by another group's watermark would be handed over
+// short (016 B6).
+// Holdings is the runtime that holds the groups' buckets (realtimeruntime.Runtime), as the period source tells and asks
+// it of each realtime Slot.
+type Holdings interface {
+	// SlotFrozen shows it a realtime Slot's frozen Plan as the Slot reads its period, under the Slot's ctx - the
+	// lifecycle of the Runner it runs under rides on it: a group held for other Plans, or whose holding was refused
+	// for Plans the Slot no longer freezes, is held again for these. It reads no store.
+	SlotFrozen(ctx context.Context, queryGroup execution.QueryGroupIdentity, contractRef execution.FrozenExecutionContractRef,
+		frozen access.FrozenPlan)
+	// Refusal is why the group's holding was refused, one of RefusalDetails; false while it was not.
+	Refusal(queryGroup execution.QueryGroupIdentity) (detail string, refused bool)
+}
+
+// InputUnconfigured is the holdings of a worker configured to read no realtime input: every group's holding refused,
+// as RealtimeInputUnconfiguredDetail, and nothing held.
+type InputUnconfigured struct{}
+
+// SlotFrozen holds nothing.
+func (InputUnconfigured) SlotFrozen(context.Context, execution.QueryGroupIdentity, execution.FrozenExecutionContractRef,
+	access.FrozenPlan) {
+}
+
+// Refusal refuses every group.
+func (InputUnconfigured) Refusal(execution.QueryGroupIdentity) (string, bool) {
+	return RealtimeInputUnconfiguredDetail, true
+}
+
 type TopicProgress interface {
 	// Progress is every partition of cluster's topic as Kafka's metadata
-	// last listed it, by partition, as read now: one listed and not yet
-	// placed, or placed and failed or closed, is there and not Ready. known
-	// is false while the metadata has not been read: no partition, and no
-	// watermark.
-	Progress(cluster, topic string) (partitions map[int32]realtimeinput.PartitionProgress, known bool)
+	// last listed it, by partition, as read now for queryGroup: one listed
+	// and not yet placed, or placed and failed or closed, is there and not
+	// Ready. known is false while the metadata has not been read: no
+	// partition, and no watermark.
+	Progress(queryGroup execution.QueryGroupIdentity, cluster, topic string) (partitions map[int32]realtimeinput.PartitionProgress, known bool)
 }
 
 // The PARTIAL reasons a Plan reads a period by the crosscheck of its

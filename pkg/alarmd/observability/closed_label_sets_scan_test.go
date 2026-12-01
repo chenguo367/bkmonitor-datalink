@@ -63,6 +63,7 @@ var labelSetFoldAllowed = map[string]string{
 	"level_outcome_reason|BACKEND_CAPABILITY_MISSING": "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|GAPPED":                     "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|REDIS_UNAVAILABLE":          "(c) folded by design: LevelOutcomeReasonLabel",
+	"level_outcome_reason|PIECE_SOURCE_UNSETTLED":     "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_BUDGET_EXCEEDED":      "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_CORRUPT":              "(c) folded by design: LevelOutcomeReasonLabel",
 	"level_outcome_reason|STATE_READ_DEADLINE":        "(c) folded by design: LevelOutcomeReasonLabel",

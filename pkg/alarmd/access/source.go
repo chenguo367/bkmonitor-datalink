@@ -162,6 +162,9 @@ type FrozenPlan struct {
 	Requirements       []execution.DataRequirement
 	EffectiveTimeFacts []execution.BoundEffectiveTimeFact
 	QueryFacts         map[execution.LogicalQueryRef]execution.QueryPlanFacts
+	// Sourced is the frozen activation's Plans that name sources
+	// (execution.FrozenSlotContractFact.Sourced), nil where it was not said.
+	Sourced *execution.PlansSourced
 }
 
 type FrozenPlanSource interface {
@@ -1106,7 +1109,7 @@ func prepare(
 	header := execution.InternalExecutionHeader{ExecutionID: executionDigest, Contract: contractRef,
 		DuePlans: append([]execution.DuePlan(nil), frozen.DuePlans...), Requirements: append([]execution.DataRequirement(nil), frozen.Requirements...),
 		EffectiveTimeFacts: append([]execution.BoundEffectiveTimeFact(nil), frozen.EffectiveTimeFacts...), RequiredPhysicalQueries: refs,
-		DeadlineUnixMilli: deadline, QueryFacts: frozen.QueryFacts}
+		DeadlineUnixMilli: deadline, QueryFacts: frozen.QueryFacts, Sourced: frozen.Sourced}
 	if err := header.Validate(contractRef); err != nil {
 		return PreparedExecution{}, err
 	}

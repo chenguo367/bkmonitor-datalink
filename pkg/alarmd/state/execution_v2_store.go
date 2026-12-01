@@ -642,8 +642,8 @@ func storedLoadStatus(levels []execution.RuntimeLevelStateView, guard *execution
 	return status
 }
 
-// readOneRenewing reads one generation-scoped key and, when it is there and its
-// life is running out, extends it.
+// readOne reads one generation-scoped key and, when renew is set and it is
+// there and its life is running out, extends it.
 //
 // The renewal is on this path because this is the path a live key is on every
 // Slot. A key whose Plan no longer exists, or whose execution content changed,
@@ -653,10 +653,12 @@ func storedLoadStatus(levels []execution.RuntimeLevelStateView, guard *execution
 //
 // A key that is not there is not renewed, which saves the command for every
 // Plan that has never written a record - that being every Plan until its first
-// no-data round.
-func (store *ExecutionStore) readOneRenewing(
+// no-data round. Nor is a key read with renew unset: a source's marker read
+// for a piece that inherits from it, which lives out the life its source's
+// last write gave it (016 B9 6.1).
+func (store *ExecutionStore) readOne(
 	ctx context.Context, plan execution.PlanIdentity, retention []execution.StateRetentionRequirement,
-	key func() (string, error),
+	key func() (string, error), renew bool,
 ) ([]byte, error) {
 	resolved, err := key()
 	if err != nil {
@@ -673,8 +675,8 @@ func (store *ExecutionStore) readOneRenewing(
 	if len(values) != 1 {
 		return nil, fmt.Errorf("state: invalid backend read cardinality")
 	}
-	if values[0] == nil {
-		return nil, nil
+	if values[0] == nil || !renew {
+		return values[0], nil
 	}
 	if err := RenewGenerationKey(ctx, target, resolved, retention,
 		store.options.RestartMargin, store.options.MinTTL, store.options.MaxTTL, store.renewals, store.options.ReadHoldBound); err != nil {
@@ -707,8 +709,10 @@ func (store *ExecutionStore) LoadGapsInto(ctx context.Context, request execution
 			return err
 		}
 		snapshot := execution.GapGuardSnapshot{Identity: item.Identity, Status: execution.GapMissing}
-		raw, err := store.readOneRenewing(ctx, item.Identity.Plan, item.Retention,
-			func() (string, error) { return PlanGapKeyV2(store.options.Prefix, item.Identity) })
+		// A source's marker, read for a piece that inherits from it, is read
+		// and left to the life its last write gave it.
+		raw, err := store.readOne(ctx, item.Identity.Plan, item.Retention,
+			func() (string, error) { return PlanGapKeyV2(store.options.Prefix, item.Identity) }, !item.WithoutRenewal)
 		if err != nil {
 			var identityErr *IdentityError
 			if errors.Is(err, ErrLifetimeUnsupported) {

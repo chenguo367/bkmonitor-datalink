@@ -186,6 +186,18 @@ const (
 	// absence open before left open and not said again - until the channel
 	// takes effect (016 section 5.4).
 	OutcomeSkippedRealtimeChannelPending SlotOutcome = "SKIPPED_REALTIME_CHANNEL_PENDING"
+	// OutcomeSkippedPieceUnsupported means the Plan is a piece of a split
+	// strategy and this build does not judge absence across a split
+	// strategy's pieces (016 B9 6.2): a group may have series in pieces this
+	// one does not see, so a piece alone cannot say it is absent, and the
+	// whole item never can. Its points are judged; nothing of its no-data is
+	// - no group judged absent or present, its memory left as it was. The
+	// Leader places such a piece only on a worker declaring
+	// ownership.CapabilityCrossPieceNoData; this is what a worker that does
+	// not declare it reads where one is placed on it all the same - by a
+	// Leader of a build before the placement, or in the round between a
+	// strategy turning no-data on and the placement moving its piece off.
+	OutcomeSkippedPieceUnsupported SlotOutcome = "SKIPPED_PIECE_UNSUPPORTED"
 )
 
 // SlotOutcomes is every outcome a Plan that detects no-data can land on, for a
@@ -194,7 +206,7 @@ var SlotOutcomes = []SlotOutcome{
 	OutcomeEvaluated, OutcomeSkippedQueryNotFull, OutcomeSkippedSlotBudget, OutcomeSkippedMemoryUnreadable,
 	OutcomeSkippedHostsUnresolved, OutcomeSkippedTargetSelectorUnavailable, OutcomeSkippedTargetMembersDropped,
 	OutcomeSkippedDerivationFailed, OutcomeSkippedOutputFailed, OutcomeSkippedAnswerTruncated,
-	OutcomeSkippedRealtimeChannelPending,
+	OutcomeSkippedRealtimeChannelPending, OutcomeSkippedPieceUnsupported,
 }
 
 // TargetResolutionState is what the worker's resolution of a target plan

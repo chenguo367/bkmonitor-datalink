@@ -300,8 +300,14 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// realtimeMissingAt is when the round that built it must build
 			// again rather than reuse it (a pending REAL_TIME item turning
 			// missing): the reconciler reads it, nothing persists it.
+			// realtimeRoutes is which way each REAL_TIME item is read, for the
+			// reconciler to count switches by: what it says is the Query
+			// Groups' Plans, which are digested, and nothing persists it.
+			// pieceSplits is which realtime Query Groups the build split
+			// further, for the round to report: what it says is the pieces'
+			// Query Groups, which are digested, and nothing persists it.
 			neither: []string{"ObservationID", "SnapshotRevision", "Dispositions", "RetainedStaleRevisions", "LastGoodIdentityChanged",
-				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt"},
+				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits"},
 		},
 		reflect.TypeOf(controlplane.QueryGroup{}): {
 			execution: []string{"Identity", "QueryPlan", "MembershipDigest", "ScheduleRevision"},

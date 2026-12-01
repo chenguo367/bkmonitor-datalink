@@ -138,6 +138,32 @@ func TestAPeriodAPartitionNoLongerHoldsIsReadPartial(t *testing.T) {
 	}
 }
 
+// A coverage gap a group carried in as it was taken over - what its catch-up could not read - has a period it overlaps
+// read PARTIAL as the reader's own does, beside one of the reader's own that does not overlap it (016 B6).
+func TestAPeriodAGapCarriedInOverlapsIsReadPartial(t *testing.T) {
+	L := realtimeperiod.Lateness
+	start := time.Unix(periodStart, 0)
+	carried := func(from, to time.Time) realtimeinput.PartitionProgress {
+		progress := busy(periodEnd.Add(L))
+		progress.Gap = &realtimeinput.CoverageGap{Partition: 1, From: start.Add(-time.Hour), To: start.Add(-50 * time.Minute)}
+		progress.Carried = []realtimeinput.CoverageGap{{Partition: 1, From: from, To: to}}
+		return progress
+	}
+	for name, cell := range map[string]struct {
+		gap     realtimeinput.PartitionProgress
+		partial string
+	}{
+		"overlapping its start": {carried(start.Add(-time.Minute), start.Add(time.Second)), realtimeperiod.PeriodPartialCoverageGap},
+		"within it":             {carried(start.Add(10*time.Second), start.Add(20*time.Second)), realtimeperiod.PeriodPartialCoverageGap},
+		"ending at its start":   {carried(start.Add(-time.Minute), start), ""},
+	} {
+		got := closing(map[int32]realtimeinput.PartitionProgress{0: busy(periodEnd.Add(L)), 1: cell.gap}, periodEnd.Add(L))
+		if !got.Closed || got.Partial != cell.partial {
+			t.Fatalf("a gap carried in %s: %+v, want closed, read %q", name, got, cell.partial)
+		}
+	}
+}
+
 // The moments a period may close at are its end and L by its watermark and
 // its end, L and Lmax by the clock.
 func TestAPeriodsClosingMomentsAreItsEndAndL(t *testing.T) {

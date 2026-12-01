@@ -553,6 +553,9 @@ var AlwaysReportedNoted = []string{
 	ReasonRealtimeRuleRefused,
 	ReasonRealtimeChannelPending,
 	ReasonRealtimeChannelMissing,
+	// "No realtime Query Group here waits for a ready worker to be split
+	// further" (016 B9 section 11, 3c).
+	ReasonPieceSplitHeld,
 }
 
 // WithheldKey pairs what happened to an object with why. Neither half answers

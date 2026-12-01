@@ -329,11 +329,12 @@ const CapabilityShardAware = "shard-aware.v1"
 // RETIRE(0.7): 无产生方，里程碑死代码清点时删
 const ShardSplitHeld = "SHARD_SPLIT_HELD"
 
-// ShardSplitGate is the split contract's answer for one ready set.
-type ShardSplitGate struct {
-	// Admitted says every ready worker declares the contract, so a split
-	// may be published. False for an empty set: a split is admitted for a
-	// fleet, not for nobody.
+// CapabilityGate is a fleet contract's answer for one ready set
+// (capabilityGate): the split contract's, the realtime input's.
+type CapabilityGate struct {
+	// Admitted says every ready worker declares the contract, so what it
+	// gates - a split, realtime input - may be published. False for an empty
+	// set: a contract is admitted for a fleet, not for nobody.
 	Admitted bool
 	// Ready is how many workers were asked; Unaware the ids of those that
 	// do not declare the contract, in id order. Unaware is what the page
@@ -341,6 +342,9 @@ type ShardSplitGate struct {
 	Ready   int
 	Unaware []string
 }
+
+// ShardSplitGate is the split contract's answer for one ready set.
+type ShardSplitGate = CapabilityGate
 
 // ShardSplitAdmission decides the gate for a ready set, the same set the
 // round's placements use; a registration that has expired is not in it, so
@@ -351,8 +355,8 @@ func ShardSplitAdmission(workers []WorkerRegistration) ShardSplitGate {
 
 // capabilityGate is a fleet contract's gate for a ready set: admitted when
 // every ready worker declares the capability, with the ones that do not.
-func capabilityGate(workers []WorkerRegistration, capability string) ShardSplitGate {
-	gate := ShardSplitGate{Ready: len(workers)}
+func capabilityGate(workers []WorkerRegistration, capability string) CapabilityGate {
+	gate := CapabilityGate{Ready: len(workers)}
 	for _, worker := range workers {
 		if !worker.Declares(capability) {
 			gate.Unaware = append(gate.Unaware, worker.WorkerID)
@@ -428,8 +432,34 @@ const RealtimeInputHeld = "REALTIME_INPUT_HELD"
 
 // RealtimeInputAdmission decides the realtime input gate for a ready set, the way MultiDetectAdmission decides its
 // release.
-func RealtimeInputAdmission(workers []WorkerRegistration) ShardSplitGate {
+func RealtimeInputAdmission(workers []WorkerRegistration) CapabilityGate {
 	return capabilityGate(workers, CapabilityRealtimeInput)
+}
+
+// CapabilityCrossPieceNoData is judging absence across the pieces of a split strategy (016 B9 6.2): a worker that
+// declares it writes each piece's no-data record and judges the groups spanning pieces on piece 0. A Query Group whose
+// Plan is such a piece and detects no-data is placed only on a worker declaring it; a worker that does not skips that
+// Plan's no-data by name (SKIPPED_PIECE_UNSUPPORTED) and judges its thresholds. No build declares it until the
+// judgment is in.
+const CapabilityCrossPieceNoData = "cross-piece-no-data.v1"
+
+// CapabilitySeriesHashPieces is reading a realtime Query Group split by series hash piece by piece (016 B9 section
+// 5): of the points of a piece's input a worker that declares it takes only those whose series falls in its piece,
+// the others counted not_owned. A Leader splits a realtime group further only while every ready worker declares it:
+// a worker without it judges every series of the input in each piece it holds, once a piece. No build declares it
+// until the point flow is split by piece.
+const CapabilitySeriesHashPieces = "series-hash-pieces.v1"
+
+// SeriesHashPiecesAdmission decides, for a ready set, whether a realtime Query Group may be split into more pieces:
+// every ready worker declares CapabilitySeriesHashPieces.
+func SeriesHashPiecesAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilitySeriesHashPieces)
+}
+
+// CrossPieceNoDataAdmission decides, for a ready set, whether a Query Group a Plan of which detects no-data may be
+// split into more pieces (016 B9 6.2): every ready worker declares CapabilityCrossPieceNoData.
+func CrossPieceNoDataAdmission(workers []WorkerRegistration) CapabilityGate {
+	return capabilityGate(workers, CapabilityCrossPieceNoData)
 }
 
 // Declares reports whether the registration names the capability.

@@ -125,6 +125,33 @@ type earlyJudgeRig struct {
 	revision    string
 	state       execution.StateStore
 	delivery    worker.EarlyDelivery
+	// frozenReads counts the reads of the period's Slot (FrozenPlans);
+	// revise, when set, is how the Slot's contract is frozen now, and
+	// resolving runs as one is read. delivered is the contract each point
+	// was delivered by.
+	frozenReads int
+	revise      func(*execution.FrozenExecutionContractRef)
+	resolving   func()
+	delivered   []execution.FrozenExecutionContractRef
+	// now, when set, is the judge's clock; the Slot's evaluation time
+	// otherwise.
+	now time.Time
+
+	// slotReads is how the Slot of each point's period was come by, as the judge said.
+	slotReads []string
+}
+
+// contractsDelivered is a delivery that keeps the contract each point is
+// delivered by.
+type contractsDelivered struct {
+	worker.EarlyDelivery
+	seen *[]execution.FrozenExecutionContractRef
+}
+
+func (delivery contractsDelivered) DeliverEarly(ctx context.Context, contractRef execution.FrozenExecutionContractRef, plan access.FrozenPlan,
+	point realtimeperiod.EarlyPoint, consumer execution.QueryExecutionConsumer) (execution.QueryExecutionCompletion, error) {
+	*delivery.seen = append(*delivery.seen, contractRef)
+	return delivery.EarlyDelivery.DeliverEarly(ctx, contractRef, plan, point, consumer)
 }
 
 func newEarlyJudgeRig(t *testing.T, configure func(*earlyJudgeRig)) *earlyJudgeRig {
@@ -157,9 +184,11 @@ func newEarlyJudgeRig(t *testing.T, configure func(*earlyJudgeRig)) *earlyJudgeR
 	if r.delivery != nil {
 		delivery = r.delivery
 	}
+	delivery = contractsDelivered{EarlyDelivery: delivery, seen: &r.delivered}
 	r.judge, err = worker.NewEarlyJudge(coordinator, worker.EarlyJudgeConfig{Evaluator: r.early, Delivery: delivery,
 		FrozenPlans: func(_ context.Context, queryGroup execution.QueryGroupIdentity, start int64) (execution.EvaluationTime,
 			execution.FrozenExecutionContractRef, access.FrozenPlan, error) {
+			r.frozenReads++
 			if r.slotMoved {
 				return 0, execution.FrozenExecutionContractRef{}, access.FrozenPlan{}, realtimeperiod.ErrPeriodSlotMoved
 			}
@@ -167,9 +196,19 @@ func newEarlyJudgeRig(t *testing.T, configure func(*earlyJudgeRig)) *earlyJudgeR
 			if queryGroup != contractRef.Slot.QueryGroup || start != earlyPeriod {
 				return 0, execution.FrozenExecutionContractRef{}, access.FrozenPlan{}, errors.New("fixture: another period")
 			}
+			if r.revise != nil {
+				r.revise(&contractRef)
+			}
+			if r.resolving != nil {
+				r.resolving()
+			}
 			return contractRef.Slot.EvaluationTime, contractRef, access.FrozenPlan{}, nil
 		},
+		ObserveSlotRead: func(result string) { r.slotReads = append(r.slotReads, result) },
 		Now: func() time.Time {
+			if !r.now.IsZero() {
+				return r.now
+			}
 			return time.Unix(int64(slotRequest(execution.OperationNormal).Contract.Slot.EvaluationTime), 0)
 		}})
 	if err != nil {

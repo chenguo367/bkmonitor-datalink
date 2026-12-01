@@ -89,14 +89,52 @@ func (stream *testControlStream) stop() {
 }
 
 func reserveBundleAddress() string {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	address, err := holdAddress()
 	if err != nil {
 		return "127.0.0.1:1"
 	}
-	address := listener.Addr().String()
-	_ = listener.Close()
 	return address
 }
+
+// heldListeners are the listeners an address was reserved with, by address, kept bound for listenTracked to take. An
+// address released at reservation and bound again when the stream is served could be taken in between - by another
+// case's listener, or as the local port of one of the many connections a loaded run opens - and the bundle then
+// advertised an address that nothing of its own served: its view never installed, and the case waited out the settle
+// cap with no stream to say why.
+//
+// At most maxHeldListeners are kept: most configurations built never serve a stream, and the oldest held past that is
+// let go of, its address back to being bound again when served.
+var heldListeners sync.Map // address -> net.Listener
+
+const maxHeldListeners = 256
+
+var (
+	heldOrderMu sync.Mutex
+	heldOrder   []string
+)
+
+// holdAddress binds a free loopback port and keeps it bound (heldListeners).
+func holdAddress() (string, error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	address := listener.Addr().String()
+	heldListeners.Store(address, listener)
+	heldOrderMu.Lock()
+	heldOrder = append(heldOrder, address)
+	for len(heldOrder) > maxHeldListeners {
+		if oldest, held := heldListeners.LoadAndDelete(heldOrder[0]); held {
+			_ = oldest.(net.Listener).Close()
+		}
+		heldOrder = heldOrder[1:]
+	}
+	heldOrderMu.Unlock()
+	return address, nil
+}
+
+// controlStreamListenErrors is why a bundle's control stream was not served, by bundle, for the settle's diagnosis.
+var controlStreamListenErrors sync.Map // *phaseTwoWorkerBundle -> error
 
 func serveControlStreamForTest(bundle *phaseTwoWorkerBundle) {
 	if bundle.dependencies.ControlStream == nil {
@@ -109,6 +147,7 @@ func serveControlStreamForTest(bundle *phaseTwoWorkerBundle) {
 	// connection, and http.Server.Close does not reach a hijacked one.
 	listener, err := listenTracked(bundle.dependencies.Config.HTTP.Listen)
 	if err != nil {
+		controlStreamListenErrors.Store(bundle, err)
 		return
 	}
 	handler := h2c.NewHandler(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -271,6 +310,9 @@ func (t settleDeadline) Deadline() (time.Time, bool) { return t.by, true }
 // Query Groups the bundle holds.
 func viewDiagnosis(bundle *phaseTwoWorkerBundle, lacked string, waited time.Duration) string {
 	stream := "none"
+	if failed, ok := controlStreamListenErrors.Load(bundle); ok {
+		stream = fmt.Sprintf("none (listen: %v)", failed)
+	}
 	if served, ok := controlStreamServers.Load(bundle); ok {
 		stream = "served"
 		if served.(*testControlStream).withheld {

@@ -214,6 +214,9 @@ type fleetPublisher struct {
 	// lateSeries is what the lookback's supplements could not recover, by
 	// kind; nil without a lookback.
 	lateSeries func() (map[string]fleet.LatePastRoundFacts, map[string]fleet.LateSeriesMissedFacts)
+	// seriesPlans is what this worker observed of each realtime Query Group
+	// it holds (realtimeSeriesPlans); nil reports none.
+	seriesPlans func() map[string]fleet.SeriesPlanReading
 	// lookbackLate is the Query Groups the lookback reads directed on its
 	// own evidence, by rung: what the control plane plans from.
 	lookbackLate func() map[string]int
@@ -330,6 +333,10 @@ type fleetPublisher struct {
 	// retainedHolders reads what holds this replica's retained pool at the
 	// moment of publishing. Nil on a publisher built by hand.
 	retainedHolders func() *fleet.RetainedHolderFacts
+	// realtimeWorker reads this worker's realtime input once a publish, and
+	// keeps the standings it counts across publishes (realtimeFleetFacts).
+	// Nil on a worker reading no realtime input.
+	realtimeWorker func() *fleet.RealtimeWorkerFacts
 }
 
 // fleetOverdueWakeCeiling bounds how many parked objects one publish carries.
@@ -823,6 +830,9 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	if publisher.retainedHolders != nil {
 		snapshot.RetainedHolders = publisher.retainedHolders()
 	}
+	if publisher.realtimeWorker != nil {
+		snapshot.RealtimeWorker = publisher.realtimeWorker()
+	}
 	// What the tracker keeps to read holes by, and the object keeping the
 	// most: the metrics carry the counts, only the snapshot can name it.
 	roundMemory := publisher.tracker.RoundMemory().Summary()
@@ -897,6 +907,9 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	}
 	if publisher.lookbackLate != nil {
 		snapshot.LookbackLate = publisher.lookbackLate()
+	}
+	if publisher.seriesPlans != nil {
+		snapshot.SeriesPlans = publisher.seriesPlans()
 	}
 	// And the held objects whose normal Slots read their data with the most
 	// slack past 2 s over the last hour: which of them the slack comes from.
@@ -1300,4 +1313,17 @@ func (index *countIndex) counts() []metric.FleetCount {
 		counts = append(counts, *index.byValue[value])
 	}
 	return counts
+}
+
+// realtimeSeriesPlans is the fleet's series plan readings of the realtime
+// Query Groups whose periods were observed: what each observed, beside the
+// bound one Slot of it holds (016 B9 section 11, 3b). A group that handed
+// over no period yet is left out, no reading rather than a zero.
+func realtimeSeriesPlans(observed map[execution.QueryGroupIdentity]uint64,
+	bound func(execution.QueryGroupIdentity) uint64) map[string]fleet.SeriesPlanReading {
+	readings := make(map[string]fleet.SeriesPlanReading, len(observed))
+	for group, most := range observed {
+		readings[string(group)] = fleet.SeriesPlanReading{Observed: most, Bound: bound(group)}
+	}
+	return readings
 }

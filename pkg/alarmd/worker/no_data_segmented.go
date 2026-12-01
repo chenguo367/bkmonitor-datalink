@@ -240,6 +240,13 @@ func (stream *streamedExecution) decideNoDataRound(
 	if stream.noDataWithheld[due.Identity] != "" {
 		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
 	}
+	// A piece of a split strategy: this build does not judge absence across
+	// its pieces, so nothing of its no-data is judged or written; its points
+	// are (016 B9 6.2). The Leader keeps such a piece off a worker like this
+	// one, which does not declare ownership.CapabilityCrossPieceNoData.
+	if !due.Shard.IsZero() {
+		return noDataRound{outcome: nodata.OutcomeSkippedPieceUnsupported}, nil
+	}
 	identity := due.NoDataIdentity()
 	snapshot, found := stream.noData.Find(identity)
 	if !found {

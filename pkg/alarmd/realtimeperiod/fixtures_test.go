@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +53,26 @@ func thresholdPlanWith(t *testing.T, strategyID string, noData *contract.NoDataC
 // triggering on required anomalies in a window as wide.
 func thresholdPlanOf(t *testing.T, strategyID string, noData *contract.NoDataConfigV1, fatal, warning string, required int) *strategy.CompiledPlan {
 	t.Helper()
+	return thresholdPlanReading(t, strategyID, noData, fatal, warning, required, nil)
+}
+
+// realtimePlanOf is thresholdPlan frozen with its realtime part: the item's
+// metric and condition groups.
+func realtimePlanOf(t *testing.T, strategyID, metric string, conditions [][]contract.RealtimeConditionV2) *strategy.CompiledPlan {
+	t.Helper()
+	id, err := strconv.ParseInt(strategyID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return thresholdPlanReading(t, strategyID, nil, fatalAt, warningAt, 1, &contract.RealtimeItemV2{
+		Item: contract.RealtimeItemKey{StrategyID: id, ItemID: 1, QueryMD5: "q" + strategyID}, Metric: metric, Conditions: conditions})
+}
+
+// thresholdPlanReading is thresholdPlanOf frozen with realtime as its
+// realtime part, none for nil.
+func thresholdPlanReading(t *testing.T, strategyID string, noData *contract.NoDataConfigV1, fatal, warning string, required int,
+	realtime *contract.RealtimeItemV2) *strategy.CompiledPlan {
+	t.Helper()
 	strategyRef := contract.StrategyRefV2{TenantID: "tenant", StrategyID: strategyID, Revision: "r1"}
 	projection := contract.InputProjectionV2{
 		ValueFields: []string{"value"}, DimensionFields: []string{"host"}, BusinessIdentityField: "bk_biz_id",
@@ -65,7 +86,7 @@ func thresholdPlanOf(t *testing.T, strategyID string, noData *contract.NoDataCon
 			ExecutionSemantics: contract.ExecutionSemanticsV2{EvaluationScope: contract.EvaluationScopeSeries, QueryWindow: 60,
 				AggregationInterval: 60, EvaluationInterval: 60, LatenessTolerance: 120},
 			InputProjection: projection, Levels: levels,
-		}, NoData: noData}
+		}, NoData: noData, Realtime: realtime}
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 1 << 20, MaxLevelsPerPlan: 32, MaxAlgorithmsPerLevel: 32, MaxGroupsPerAlgorithm: 64,
 		MaxConditionsPerAlgorithm: 256, MaxASTNodesPerLevel: 4096, MaxRequiredHistoryPoints: 4096,

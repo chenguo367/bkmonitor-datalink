@@ -51,3 +51,53 @@ func TestASeriesIdentityIsItsGroupsIdentityFieldsInNameOrder(t *testing.T) {
 		t.Fatalf("dynamic identity %+v (%v), want a and z, nothing null", dynamic, err)
 	}
 }
+
+// Where a group's dimensions are dynamic and its contract excludes some labels, a series' identity is every dimension
+// but those, and they are taken out of its dimensions: the series' record and its events carry none of them. A
+// contract may exclude labels only beside dynamic dimensions, named, sorted and once each.
+func TestADynamicSeriesIdentityLeavesOutTheLabelsItsContractExcludes(t *testing.T) {
+	facts := execution.QueryPlanFacts{TenantID: "tenant", BusinessID: "2"}
+	facts.Normalization.DatasetContract.IdentityFields = []string{}
+	facts.Normalization.DatasetContract.DynamicDimensions = true
+	facts.Normalization.DatasetContract.DynamicDimensionsExclude = []string{"__name__", "db"}
+	dimensions := map[string]json.RawMessage{"host": json.RawMessage(`"192.0.2.1"`), "db": json.RawMessage(`"system"`),
+		"__name__": json.RawMessage(`"usage_value"`)}
+	identity, err := execution.DeriveSeriesIdentity(facts, dimensions)
+	if err != nil || len(identity.Fields) != 1 || identity.Fields[0].Name != "host" {
+		t.Fatalf("identity %+v (%v), want host alone", identity, err)
+	}
+	if len(dimensions) != 1 || dimensions["host"] == nil {
+		t.Fatalf("dimensions %v, want host alone", dimensions)
+	}
+	for name, excluded := range map[string][]string{
+		"without dynamic dimensions": nil, "unsorted": {"db", "__name__"}, "twice": {"db", "db"}, "unnamed": {""},
+	} {
+		spec := validNormalizationSpec()
+		spec.DatasetContract.DynamicDimensionsExclude = []string{"db"}
+		if excluded != nil {
+			spec.DatasetContract.DynamicDimensions, spec.DatasetContract.IdentityFields = true, []string{}
+			spec.DatasetContract.DynamicDimensionsExclude = excluded
+		}
+		if err := spec.Validate(); err == nil {
+			t.Errorf("%s: an excluding contract validated", name)
+		}
+	}
+	spec := validNormalizationSpec()
+	spec.DatasetContract.DynamicDimensions, spec.DatasetContract.IdentityFields = true, []string{}
+	spec.DatasetContract.DynamicDimensionsExclude = []string{"__name__", "db"}
+	if err := spec.Validate(); err != nil {
+		t.Fatalf("a dynamic contract excluding sorted labels: %v", err)
+	}
+}
+
+// validNormalizationSpec is a complete dataset normalization contract of fixed identity fields.
+func validNormalizationSpec() execution.DatasetNormalizationSpec {
+	return execution.DatasetNormalizationSpec{
+		DatasetContract: contract.DatasetContractV2{SchemaDigest: "schema", NormalizationDigest: "normalization",
+			IdentityFields: []string{"host"}, SourceTimeField: "_time", ReceivedTimeField: "_received_time"},
+		SourceTimeUnit: execution.TimeUnitMillisecond, CanonicalSourceTimeUnit: execution.TimeUnitSecond,
+		SeriesIdentityMode: execution.SeriesIdentityUQGroupKeysValuesV1, GroupKeyRule: execution.GroupKeyStripTableSuffixV1,
+		ValueSelectionMode: execution.ValueSelectionResultOrFirstReferenceV1, CanonicalValueField: "value",
+		ReceivedTimeMode: execution.ReceivedTimeProviderReceivedAt, Version: "uq-test-normalization-v1",
+	}
+}

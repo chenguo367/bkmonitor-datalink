@@ -235,7 +235,15 @@ type sliceReading struct {
 	// (timedOutForSize). degraded is this read's own, for the next, and
 	// deferredRead how many slices read last for it landed.
 	deferred, degraded map[string]bool
-	deferredRead       uint64
+	// heldElsewhere, set while the Slot's slices are consumed side by side,
+	// says another consumer holds a slice not landed beside the one with the
+	// leaf ID given - reading it, or completing it - or a read ahead not
+	// taken is out; nil with one stream. On the dispatch's goroutine alone,
+	// as is awaiting: the slice a judgement held for them to land
+	// (sliceAwaitLanding).
+	heldElsewhere func(leaf int) bool
+	awaiting      *awaitedSlice
+	deferredRead  uint64
 	// sizedLast is the slices this read let go for their size with no room
 	// to split them, read last in it (deferForSize): its own, apart from
 	// deferred, which is the provider's timeouts the Slot before and what
@@ -244,6 +252,10 @@ type sliceReading struct {
 	// timedOutSlice is the last slice the provider timed out in this read,
 	// for a failed attempt's line (sliceAttemptFacts).
 	timedOutSlice execution.InputSlice
+	// listed is the values its provider listed of the dimension a cold
+	// start's slices are cut on, for them to be sized by (listedValues); nil
+	// for any other read.
+	listed *listedValues
 	// starting is the leaves this read started in from its memory - counted
 	// on the cut a read before chose, or in its shape - and startDiscarded
 	// whether one of them was let go for its size: the cut remembered did not
@@ -332,6 +344,7 @@ func (reading *sliceReading) noteLeafRead(slice *sliceRead, leaf inputslice.Leaf
 	reading.leafSeriesByID[leaf.ID] = slice.series
 	reading.leafBytesByID[leaf.ID] = slice.input
 	reading.keepSizedSplit(slice, leaf)
+	reading.noteListedRead(slice, leaf)
 }
 
 // deepenedForTimeout reports whether this read split its tree cut by prefix a
@@ -395,6 +408,34 @@ func (reading *sliceReading) compactForNext(children int) {
 	}
 	folded, _ := reading.tree.CompactForNext(reading.roomReads(), children)
 	reading.roomFolded += folded
+}
+
+// awaitedSlice is a slice read last with no room for its split, held for the
+// slices other consumers hold to land (sliceAwaitLanding): let go for its
+// size, or timed out by the provider after took milliseconds.
+type awaitedSlice struct {
+	leaf    inputslice.Leaf
+	forSize bool
+	took    uint64
+	// sample is what its read sampled, let go as it was first judged: what
+	// its split, made again, is cut by.
+	sample inputslice.Sample
+}
+
+// landingAwaited says a split refused for the leaves of leaf, read last
+// already, waits for the slices other consumers hold to land before it is
+// final: room is made by the slices landed alone (inputslice.Tree.MakeRoom),
+// and with k consumers what was handed just before leaf may be in flight as
+// it is judged - with one stream every slice before it has landed (015 C2
+// section 4.8). A slice not read last is read last first, as before.
+func (reading *sliceReading) landingAwaited(leaf inputslice.Leaf) bool {
+	if reading.heldElsewhere == nil || !reading.heldElsewhere(leaf.ID) {
+		return false
+	}
+	digest := leaf.Slice.Digest()
+	reading.treeMu.Lock()
+	defer reading.treeMu.Unlock()
+	return reading.deferred[digest] || reading.sizedLast[digest]
 }
 
 // deferLeaf has the Query Group's next Slot read leaf last, after every other
@@ -1649,8 +1690,11 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 	// 4.9, (d)). A Query Group that read whole and answered none is read
 	// whole again and asks nothing.
 	if leaves > 1 && last.timedOutMillis > 0 && from == observability.InputSliceCutOnFirstDimension && last.series == 0 && last.bytes == 0 {
-		if listed, ok := coordinator.listedCut(ctx, request, dimensions); ok {
+		if listed, values, ok := coordinator.listedCut(ctx, request, dimensions); ok {
 			on, from = listed, observability.InputSliceCutOnListedValues
+			if len(values) > 0 {
+				reading.listed = &listedValues{dimension: listed.Dimension, values: values}
+			}
 		}
 	}
 	reading.plannedSliceMillis = last.timedOutMillis / uint64(max(leaves, 1))
@@ -1660,9 +1704,13 @@ func (coordinator *SlotExecutionCoordinator) sliceReadingFor(ctx context.Context
 	}
 	tree, err := inputslice.NewCut(dimensions, min(leaves, inputslice.MaxLeaves-3), on)
 	if err != nil {
+		reading.listed = nil
 		return reading
 	}
 	reading.tree, reading.dimensions, reading.cutFrom = tree, dimensions, from
+	// Cut by its listed values: each starting slice holding few of them, the
+	// first read before any value's bytes are known (015 C2 section 4.10).
+	reading.refineListed(coordinator.sliceReadWidth(1))
 	reading.noteStarting(tree)
 	return reading
 }
@@ -1754,6 +1802,19 @@ func (reading *sliceReading) pending() []inputslice.Leaf {
 	for digest := range reading.sizedLast {
 		sizedLast[digest] = true
 	}
+	// A cold start cut by its listed values reads the slices holding the
+	// fewest of them first until one lands: the bytes a value takes are known
+	// from it, and the slices after are sized by them (015 C2 section 4.10).
+	// Only until then: kept by the values' count after, the children of a
+	// slice split before it is read would come before a slice read ahead and
+	// push it past the reads ahead kept, let go and read again in pieces.
+	if listed := reading.listed; listed != nil && listed.bytesPerValue == 0 {
+		held := make(map[int]int, len(pending))
+		for _, leaf := range pending {
+			held[leaf.ID] = len(reading.tree.ValuesIn(leaf.ID, listed.dimension, listed.values))
+		}
+		slices.SortStableFunc(pending, func(left, right inputslice.Leaf) int { return held[left.ID] - held[right.ID] })
+	}
 	reading.treeMu.Unlock()
 	if len(deferred) == 0 && len(sizedLast) == 0 {
 		return pending
@@ -1801,11 +1862,20 @@ func (stream *streamedExecution) splitSliceKept(leaf inputslice.Leaf) error {
 }
 
 func (stream *streamedExecution) splitSliceAs(leaf inputslice.Leaf, kept bool) error {
+	stream.splitSample = stream.abandonSlice()
+	return stream.splitLeaf(leaf, kept, stream.splitSample)
+}
+
+// splitLeaf splits leaf by sample, its read let go: what splitSliceAs makes
+// of the slice it lets go, and what a slice held for the slices out to land
+// is split by again, by the sample its read was let go with, its consumer
+// reading another (judgeLanded). Only the slices it touches, shared by the
+// Slot's streams, and the tree: none of the stream's own slice.
+func (stream *streamedExecution) splitLeaf(leaf inputslice.Leaf, kept bool, sample inputslice.Sample) error {
 	reading := stream.slices
 	if !kept && reading.starting[leaf.ID] {
 		reading.startDiscarded = true
 	}
-	sample := stream.abandonSlice()
 	if reading.tree == nil {
 		dimensions, err := stream.sliceDimensions()
 		if err != nil {

@@ -31,6 +31,25 @@ func (stream *streamedExecution) retainTargetBytes(ctx context.Context, count in
 }
 
 func (stream *streamedExecution) loadGapFacts(ctx context.Context, request execution.GapLoadRequest) (execution.GapLoadResult, error) {
+	if err := stream.loadGapFactsInto(ctx, request, &stream.gaps); err != nil {
+		return execution.GapLoadResult{}, err
+	}
+	return stream.gaps, nil
+}
+
+// loadSourceGapFacts reads the markers of a piece's sources (takeUpPieceGaps),
+// each charged as a marker the Slot read and kept apart from the Slot's own.
+func (stream *streamedExecution) loadSourceGapFacts(ctx context.Context, request execution.GapLoadRequest) (execution.GapLoadResult, error) {
+	var sources execution.GapLoadResult
+	if err := stream.loadGapFactsInto(ctx, request, &sources); err != nil {
+		return execution.GapLoadResult{}, err
+	}
+	return sources, nil
+}
+
+// loadGapFactsInto reads request's markers into into, each reserved and
+// charged against the Slot's budget, and validates into against request.
+func (stream *streamedExecution) loadGapFactsInto(ctx context.Context, request execution.GapLoadRequest, into *execution.GapLoadResult) error {
 	err := stream.coordinator.ports.GapGuard.LoadGapsInto(ctx, request, func(snapshot execution.GapGuardSnapshot) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -67,16 +86,13 @@ func (stream *streamedExecution) loadGapFacts(ctx context.Context, request execu
 		}
 		stream.gapFacts++
 		stream.retainedCharged(retainPhaseGap, retained)
-		stream.gaps.Items = append(stream.gaps.Items, snapshot)
+		into.Items = append(into.Items, snapshot)
 		return nil
 	})
 	if err != nil {
-		return execution.GapLoadResult{}, err
+		return err
 	}
-	if err := execution.ValidateGapLoad(request, stream.gaps); err != nil {
-		return execution.GapLoadResult{}, err
-	}
-	return stream.gaps, nil
+	return execution.ValidateGapLoad(request, *into)
 }
 
 func (stream *streamedExecution) retainGapMutation(ctx context.Context, mutation execution.PlanGapMutation) error {

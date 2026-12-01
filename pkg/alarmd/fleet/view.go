@@ -1967,6 +1967,12 @@ type Snapshot struct {
 	// its own beside it, for the control plane's lookback planning to read
 	// without loading every snapshot (RedisStore.LoadLookbackLate).
 	LookbackLate map[string]int `json:"-"`
+	// SeriesPlans is what this replica observed of each realtime Query Group
+	// it holds, the numbers the Leader splits a group by (016 B9 section 11,
+	// 3b). Like LookbackLate it is not part of the snapshot's body: the store
+	// writes it to a key of its own beside it, with the snapshot's life
+	// (RedisStore.LoadSeriesPlans).
+	SeriesPlans map[string]SeriesPlanReading `json:"-"`
 	// LookbackUncovered is the owned objects the late-data lookback has no
 	// fresh measurement of, the largest first, at most MaxLookbackUncovered,
 	// each with why: what the coverage gauge counts, named. Bounded, it rides
@@ -2268,6 +2274,10 @@ type Snapshot struct {
 	// it are named only here, for the same reason. Absent on a build before
 	// this fact existed.
 	RetainedHolders *RetainedHolderFacts `json:"retained_holders,omitempty"`
+	// RealtimeWorker is this worker's realtime input as it published (016 B8
+	// section 5): its holdings, its readers' lag and the standings they keep.
+	// Absent on a worker reading no realtime input, or a build before it.
+	RealtimeWorker *RealtimeWorkerFacts `json:"realtime_worker,omitempty"`
 }
 
 // OutputProtocolFacts is one process's output protocol choice: the word in
@@ -2431,9 +2441,22 @@ type RebalanceFacts struct {
 	// goes 0 -> n -> 0; after it, empty for good, and a rollback puts the
 	// rolled-back replica back on it.
 	ShardAware *ShardAwareFacts `json:"shard_aware,omitempty"`
+	// RealtimeInput is the same round's realtime input gate (016 B7): open
+	// while every ready worker declares realtime-input.v1, the ready workers
+	// that do not by id. While it is closed every REAL_TIME item is read
+	// polled, detected as ever, and counted
+	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}.
+	RealtimeInput *RealtimeInputFacts `json:"realtime_input,omitempty"`
 	// SegmentSkip is the Leader's segment skip word for the page (014 B3
 	// stage 3), as the round's log line carries it.
 	SegmentSkip *observability.SegmentSkipFacts `json:"segment_skip,omitempty"`
+}
+
+// RealtimeInputFacts is the Leader's realtime input gate for the page.
+type RealtimeInputFacts struct {
+	Admitted bool     `json:"admitted"`
+	Ready    int      `json:"ready"`
+	Unaware  []string `json:"unaware,omitempty"`
 }
 
 // ShardAwareFacts is the Leader's split gate for the page.
@@ -2482,6 +2505,11 @@ type ByteConstraintFacts struct {
 	Held           bool     `json:"held,omitempty"`
 	TermAgeSeconds int64    `json:"term_age_seconds"`
 	OverShare      []string `json:"over_share,omitempty"`
+	// CutUnread is how many pieces of a re-split were counted at the
+	// estimate for want of their sources' readings, CutUnreadSample up to
+	// five of them.
+	CutUnread       int      `json:"cut_unread,omitempty"`
+	CutUnreadSample []string `json:"cut_unread_sample,omitempty"`
 }
 
 // ByteSumSample is one judged Worker's sum of peaks before the round's moves.
@@ -2871,6 +2899,19 @@ const (
 	// no longer says so; the Query Group keeps its place and executes none of
 	// its Plans until the timeline is back. The text names them.
 	DegradationActivationTimelineUnrepaired DegradationKind = "ACTIVATION_TIMELINE_UNREPAIRED"
+	// DegradationRealtimeLagging: a worker's realtime input readers have
+	// been behind past the clock's limit a period closes by
+	// (realtimeperiod.ClockLag) RealtimeStandingReports reports in a row.
+	// While it lasts every period of the groups it holds closes by the clock
+	// and is read PARTIAL; the text says how far behind and which partitions
+	// are furthest (016 B8 section 5).
+	DegradationRealtimeLagging DegradationKind = "REALTIME_LAGGING"
+	// DegradationRealtimeHoldRefused: groups of a worker's realtime input
+	// have been refused RealtimeStandingReports reports in a row or more, so
+	// their Slots are read unavailable by the refusal's detail - the input
+	// not configured, its cluster not configured, the frozen Plan not held.
+	// The text names them and why.
+	DegradationRealtimeHoldRefused DegradationKind = "REALTIME_HOLD_REFUSED"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -2880,7 +2921,8 @@ var DegradationKinds = []DegradationKind{
 	DegradationActiveCopyUnsupported, DegradationPlatformSettingsStale, DegradationSourceBlocked,
 	DegradationOutputNotReady, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
-	DegradationActivationFailing, DegradationActivationTimelineUnrepaired,
+	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
+	DegradationRealtimeHoldRefused,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.
@@ -3091,6 +3133,9 @@ type ReplicaView struct {
 	// and the pool's figure beside theirs. Absent when it published none (an
 	// older build).
 	RetainedHolders *RetainedHolderFacts `json:"retained_holders,omitempty"`
+	// RealtimeWorker is this replica's realtime input, as it published it.
+	// Absent on a worker reading none, or an older build.
+	RealtimeWorker *RealtimeWorkerFacts `json:"realtime_worker,omitempty"`
 }
 
 // copyRoundMemory copies a published round memory summary, the largest
@@ -3638,6 +3683,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		if snapshot.CLIUnavailable {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationCLIAuthUnavailable, Replica: replica})
 		}
+		view.Degradations = append(view.Degradations, realtimeDegradations(replica, snapshot.RealtimeWorker)...)
 		// The horizon every replica resolves from the same layers; the first
 		// counted replica that reports one speaks for the deployment, and
 		// its name travels with it so a disagreement can be traced.
@@ -3728,6 +3774,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		// the snapshot's.
 		perReplica.RoundMemory = copyRoundMemory(snapshot.RoundMemory)
 		perReplica.RetainedHolders = CopyRetainedHolderFacts(snapshot.RetainedHolders)
+		perReplica.RealtimeWorker = CopyRealtimeWorkerFacts(snapshot.RealtimeWorker)
 		view.OutputProtocols = addToOutputProtocolGroup(view.OutputProtocols, snapshot.OutputProtocol, replica)
 		view.Tracings = addToTracingGroup(view.Tracings, snapshot.Tracing, replica)
 		view.Retentions = addToRetentionGroup(view.Retentions, snapshot.Retention, replica)
@@ -4602,4 +4649,14 @@ func (view *View) OwnerOf(queryGroup string) (string, time.Time, bool) {
 		return "", time.Time{}, false
 	}
 	return replica, view.takenAt[replica], true
+}
+
+// SeriesPlanReading is one realtime Query Group's numbers on the replica that
+// holds it (016 B9 section 11, 3b): Observed, the most (series, Plan) records
+// its last periods filed and refused (realtimeperiod.SeriesPlansObserved);
+// Bound, the most one Slot of it holds within its share
+// (worker.SeriesPlanBound).
+type SeriesPlanReading struct {
+	Observed uint64 `json:"observed"`
+	Bound    uint64 `json:"bound"`
 }

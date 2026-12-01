@@ -2484,6 +2484,7 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 			StateGeneration: record.Fact.Selected.StateGeneration, StateApplyEpoch: record.Fact.Selected.StateApplyEpoch,
 			StateCarry:       record.Fact.Selected.Carry,
 			NoDataCarry:      record.Fact.Selected.NoDataCarry,
+			ShardSources:     record.Fact.Selected.ShardSources,
 			ScheduleRevision: plan.ScheduleRevision, ScheduleSpec: plan.ScheduleSpec,
 			CompletionDeadlineUnixMilli: deadline, PartialCapabilities: capabilities, RealtimeItem: realtimeItemOf(plan),
 			LevelContractRefs:          append([]execution.RuntimeLevelContractRef(nil), plan.LevelContractRefs...),
@@ -2529,7 +2530,7 @@ func (runtime *RedisCatalogRuntime) freezeSlotContract(ctx context.Context, requ
 		SnapshotRevision: schedule.Segment.Publication.SnapshotRevision, QueryRevision: schedule.Segment.QueryRevision,
 		ScheduleRevision: request.ScheduleRevision, ScheduleSegmentStart: request.ScheduleSegmentStart,
 		ReadHoldMillis: request.ReadHoldMillis,
-	}, DuePlans: duePlans, Requirements: requirements}, request)
+	}, DuePlans: duePlans, Requirements: requirements, Sourced: sourcedPlansOf(segment.Plans)}, request)
 	if err != nil {
 		return execution.FrozenSlotContractFact{}, freezeSlotContractError(FreezeSlotFailureContractValidation, err)
 	}

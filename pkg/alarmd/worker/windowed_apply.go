@@ -1458,6 +1458,19 @@ func (apply *slotApply) tailStatements(ctx context.Context, due execution.DuePla
 	if len(before)+len(after) == 0 {
 		return false, nil
 	}
+	// Stated, whatever of it an earlier attempt wrote (sourcesFact); a write
+	// below that fails fails the Slot before anything reads this. The one it
+	// writes carries every hole it took up (openTakenUpScopes).
+	apply.noteGapStated(due.Identity)
+	var err error
+	if len(before) > 0 {
+		before, err = apply.openTakenUpScopes(due, before)
+	} else {
+		after, err = apply.openTakenUpScopes(due, after)
+	}
+	if err != nil {
+		return true, err
+	}
 	gapRetention, err := generationRetentionOf(due)
 	if err != nil {
 		return true, err

@@ -95,6 +95,14 @@ const ByteConstraintPercent = byteConstraintPercent
 type ByteReadings struct {
 	Pool map[string]uint64
 	Peak map[execution.QueryGroupIdentity]uint64
+	// Cut names the Query Groups in Peak read at the peaks of the groups
+	// they were cut from rather than their own (CostLedger.Cut): counted at
+	// it, never drawn into the estimate of an unread Query Group.
+	Cut map[execution.QueryGroupIdentity]bool
+	// CutUnread is the pieces CostLedger.Cut names whose sources the ledger
+	// holds no reading of - one left the roster before a round named it -
+	// counted at the estimate as any Query Group not read, in order.
+	CutUnread []execution.QueryGroupIdentity
 	// Occupancy is each judged Worker's concurrent occupancy as the Leader
 	// accounts it (014 C1 section 8.3): its reported high-water and the peaks
 	// its window may not have seen, plus the Query Groups landing on it and
@@ -268,6 +276,11 @@ type BytePlan struct {
 	// PeakSum is each judged Worker's sum of peaks, whatever the judgement:
 	// what Sum was before occupancy, kept for the comparison.
 	PeakSum map[string]uint64
+	// CutUnread is how many pieces of a re-split were counted at the
+	// estimate for want of their sources' readings (ByteReadings.CutUnread),
+	// and CutUnreadSample up to unreadSampleLimit of them, lowest first.
+	CutUnread       int
+	CutUnreadSample []execution.QueryGroupIdentity
 }
 
 // PlanByteMoves computes the byte-constraint moves of one round. Only
@@ -286,7 +299,8 @@ func (router *Router) PlanByteMoves(
 	at time.Time,
 ) BytePlan {
 	plan := BytePlan{Sum: map[string]uint64{}, Judgement: readings.judgement(), Held: readings.held(),
-		Parts: readings.Parts, NotReporting: readings.NotReporting, TermAge: readings.TermAge, PeakSum: map[string]uint64{}}
+		Parts: readings.Parts, NotReporting: readings.NotReporting, TermAge: readings.TermAge, PeakSum: map[string]uint64{},
+		CutUnread: len(readings.CutUnread), CutUnreadSample: readings.CutUnread[:min(len(readings.CutUnread), unreadSampleLimit)]}
 	if router == nil || at.IsZero() {
 		return plan
 	}
@@ -331,7 +345,9 @@ func (router *Router) PlanByteMoves(
 			plan.Sum[owner] += peak
 		}
 		owned[owner] = append(owned[owner], queryGroup)
-		readPeaks = append(readPeaks, peak)
+		if !readings.Cut[queryGroup] {
+			readPeaks = append(readPeaks, peak)
+		}
 	}
 	if readings.Occupancy != nil {
 		// Concurrent occupancy: what the Worker held at once, and the
@@ -566,7 +582,9 @@ func newByteProjection(owners map[execution.QueryGroupIdentity]string, readings 
 			if readings.Occupancy == nil {
 				projection.known[owner] += peak
 			}
-			peaks = append(peaks, peak)
+			if !readings.Cut[queryGroup] {
+				peaks = append(peaks, peak)
+			}
 			continue
 		}
 		if readings.Occupancy == nil {
@@ -616,6 +634,30 @@ func (projection *byteProjection) fits(workerID string, queryGroup execution.Que
 	peak, _ := projection.peakOf(queryGroup)
 	return projectedSum(projection.known[workerID], projection.unread[workerID], projection.estimate)+peak <= byteLimit(pool) &&
 		projection.readings.shareFits(workerID, peak)
+}
+
+// leastOver is, of the ranked Workers a Query Group fits none of, the one
+// it puts least over the line, the higher score between equals: a round
+// placing many that fit nowhere spreads them rather than stacking each where
+// rendezvous sends it. One whose share holds the Query Group goes before one
+// whose share it is past, which refuses it whatever is free (selectFitting).
+func (projection *byteProjection) leastOver(queryGroup execution.QueryGroupIdentity,
+	ranked []ownership.WorkerRegistration) ownership.WorkerRegistration {
+	peak, _ := projection.peakOf(queryGroup)
+	best, bestShare, bestOver := 0, false, uint64(0)
+	for index, worker := range ranked {
+		pool, judged := projection.readings.pool(worker.WorkerID)
+		if !judged {
+			return worker
+		}
+		held := projectedSum(projection.known[worker.WorkerID], projection.unread[worker.WorkerID], projection.estimate) + peak
+		over := held - min(held, byteLimit(pool))
+		share := projection.readings.shareFits(worker.WorkerID, peak)
+		if index == 0 || share && !bestShare || share == bestShare && over < bestOver {
+			best, bestShare, bestOver = index, share, over
+		}
+	}
+	return ranked[best]
 }
 
 // relieves reports whether, with every judged Worker over the line, moving

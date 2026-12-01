@@ -166,6 +166,9 @@ var reasonCatalogV2 = map[string]ReasonDefinitionV2{
 
 	ReasonKafkaUnavailable: {ReasonKafkaUnavailable, ReasonClassRetryable, ReasonDomainSummary | ReasonDomainObservation},
 	ReasonRedisUnavailable: {ReasonRedisUnavailable, ReasonClassRetryable, ReasonDomainObservation},
+	// Retryable: the piece's Slot is retried until its sources settle, or
+	// their deadline passes and it takes them up as they are.
+	ReasonPieceSourceUnsettled: {ReasonPieceSourceUnsettled, ReasonClassRetryable, ReasonDomainObservation},
 	// Retryable: the Slot is retried by the scheduler, and a smaller read or a
 	// quieter link can succeed. Retryable does not make it the dependency's
 	// fault, which is why it has its own word.

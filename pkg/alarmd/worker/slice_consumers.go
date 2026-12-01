@@ -41,6 +41,11 @@ var consumersBeganForTest atomic.Pointer[func()]
 // the dispatch takes back from its consumers, before it judges the read.
 var sliceReadTakenForTest atomic.Pointer[func(slice execution.InputSlice)]
 
+// sliceHeldForTest, set only by cases, is told the slice of each read the
+// dispatch holds for the slices out to land (sliceAwaitLanding), and again
+// as it judges it again.
+var sliceHeldForTest atomic.Pointer[func(slice execution.InputSlice, again bool)]
+
 // sliceConsumerProcsForTest, set only by cases, is the cores a case asks
 // sliceConsumersByCores for (sliceConsumers).
 var sliceConsumerProcsForTest atomic.Int32
@@ -296,6 +301,40 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 		dispatch.ledger.letGo(number)
 	}
 	inFlight := map[int]bool{}
+	// A slice read last with no room for its split is judged again once the
+	// slices other consumers hold have landed (sliceAwaitLanding): room is
+	// made by slices landed alone, and what was handed just before it may be
+	// in flight as it is judged. parked is such slices, in the order they
+	// came, the dispatch's alone: each its read let go, its consumer free to
+	// take the slices out - held on its consumer, two held with a read ahead
+	// out would leave none to take it, and wait to the Slot's deadline - and
+	// in flight still, handed again never. No slice is handed while one
+	// waits but one whose read ahead is out, so every slice out lands, and
+	// none read ahead from here. A slice held is no slice another waits for:
+	// each would wait for the other.
+	var parked []awaitedSlice
+	isParked := func(leaf int) bool {
+		for _, awaited := range parked {
+			if awaited.leaf.ID == leaf {
+				return true
+			}
+		}
+		return false
+	}
+	// What a slice judged waits for is the slices in flight but those held: a
+	// read ahead out is taken by a consumer free before any read is judged
+	// (the hand-out below runs first, every turn), and with none free every
+	// other consumer has a slice in flight that is not held - a held slice
+	// holds no consumer.
+	dispatch.slices.heldElsewhere = func(leaf int) bool {
+		for id := range inFlight {
+			if id != leaf && !isParked(id) {
+				return true
+			}
+		}
+		return false
+	}
+	defer func() { dispatch.slices.heldElsewhere, dispatch.slices.awaiting = nil, nil }()
 	// The slice numbered last of those consumed, what its read came back with
 	// and whether its own series took the Slot past its budget: the Slot
 	// finishes on it, as the one stream does on the slice it read last
@@ -309,8 +348,11 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 				continue
 			}
 			leaf, found := inputslice.Leaf{}, false
+			// Under the limit of the consumer it goes to (015 C2 section
+			// 4.10): k's, which the dispatch's own is not.
+			consumer.stream.presplitListed(1, func(leaf inputslice.Leaf) bool { return inFlight[leaf.ID] || dispatch.readAheadOut(leaf) })
 			for _, pending := range dispatch.slices.pending() {
-				if !inFlight[pending.ID] {
+				if !inFlight[pending.ID] && (len(parked) == 0 || dispatch.readAheadOut(pending)) {
 					leaf, found = pending, true
 					break
 				}
@@ -328,6 +370,25 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 				dispatch.noteReadBegan(busyConsumers(consumers))
 			}
 			consumer.jobs <- sliceJob{leaf: leaf, ahead: ahead}
+		}
+		// Every slice out landed: the first slice held for them is judged
+		// again; the next waits for what that one's split hands out.
+		if len(parked) > 0 && !dispatch.slices.heldElsewhere(parked[0].leaf.ID) {
+			awaited := parked[0]
+			parked = parked[1:]
+			if note := sliceHeldForTest.Load(); note != nil {
+				(*note)(awaited.leaf.Slice, true)
+			}
+			// On the dispatch's stream: the split and the refusal touch what
+			// the Slot's streams share, and the consumer that read it reads
+			// another.
+			verdict, failed, failure := coordinator.judgeLanded(ctx, run, dispatch, awaited)
+			delete(inFlight, awaited.leaf.ID)
+			if verdict == sliceFailed {
+				stop()
+				return failed, failure, true
+			}
+			continue
 		}
 		busy := false
 		for _, consumer := range consumers {
@@ -371,10 +432,25 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 					// consumers end (finishSideBySide).
 					dispatch.spend(slotPhaseInput, dispatch.beganAt)
 				}
-				if verdict == sliceConsume {
+				if verdict == sliceConsume && len(parked) == 0 {
 					dispatch.readAheadSideBySide(ctx, coordinator, run, inFlight, k)
 				}
 				switch verdict {
+				case sliceAwaitLanding:
+					// Held until the slices out land: split and read in its
+					// place, or the Slot refused - completed as it is never,
+					// so no slice above it waits for it. Its read was let go
+					// as it was judged (splitSliceAs): its consumer is free.
+					dispatch.ledger.letGo(consumer.stream.sliceNumber)
+					awaited := *dispatch.slices.awaiting
+					dispatch.slices.awaiting = nil
+					parked = append(parked, awaited)
+					consumer.busy = false
+					consumer.verdicts <- sliceGo{verdict: sliceAgain}
+					if note := sliceHeldForTest.Load(); note != nil {
+						(*note)(awaited.leaf.Slice, false)
+					}
+					continue
 				case sliceAgain:
 					// Let go and split, or its dimensions forgotten: its
 					// number has no slice, and no slice above it waits for it.
@@ -677,6 +753,7 @@ func (stream *streamedExecution) readAheadSideBySide(ctx context.Context, coordi
 	if width <= k || sliceReadAheadOff.Load() {
 		return
 	}
+	stream.presplitListed(width-k, func(leaf inputslice.Leaf) bool { return inFlight[leaf.ID] || stream.readAheadOut(leaf) })
 	// startSliceReadAheads reads ahead after the slice it is given first.
 	next := []inputslice.Leaf{{}}
 	for _, leaf := range stream.slices.pending() {

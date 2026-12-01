@@ -240,6 +240,12 @@ const (
 	ReasonMultiDetectInputMissing = "MULTI_DETECT_INPUT_MISSING"
 	ReasonKafkaUnavailable        = "KAFKA_UNAVAILABLE"
 	ReasonRedisUnavailable        = "REDIS_UNAVAILABLE"
+	// ReasonPieceSourceUnsettled names a piece's Plan put off while a Query
+	// Group its piece was re-cut from has not settled past the cutover - the
+	// Slot it had in flight then not landed yet, within that Slot's
+	// completion deadline - so the piece would take up its sources without
+	// that Slot's round (016 B9 6.1).
+	ReasonPieceSourceUnsettled = "PIECE_SOURCE_UNSETTLED"
 	// ReasonStateReadTimeout names a Runtime State read this process issued
 	// that did not come back inside its own timeout. It is not
 	// REDIS_UNAVAILABLE, and the difference is the whole point: the dependency
@@ -565,9 +571,13 @@ type DatasetContractV2 struct {
 	SchemaDigest        string   `json:"schema_digest"`
 	NormalizationDigest string   `json:"normalization_digest"`
 	IdentityFields      []string `json:"identity_fields"`
-	SourceTimeField     string   `json:"source_time_field"`
-	CollectionTimeField string   `json:"collection_time_field,omitempty"`
-	ReceivedTimeField   string   `json:"received_time_field"`
+	// DynamicDimensionsExclude names the labels a dataset of dynamic dimensions leaves out of a series' dimensions
+	// and identity, which are otherwise all its labels; empty but where the compiler names some, and only beside
+	// dynamic dimensions.
+	DynamicDimensionsExclude []string `json:"dynamic_dimensions_exclude,omitempty"`
+	SourceTimeField          string   `json:"source_time_field"`
+	CollectionTimeField      string   `json:"collection_time_field,omitempty"`
+	ReceivedTimeField        string   `json:"received_time_field"`
 }
 
 type InputProjectionV2 struct {
@@ -1154,6 +1164,12 @@ type TriggerEventV1 struct {
 	// read beside the detection. Nil on the events of a strategy without
 	// named outputs.
 	DetectionSnapshot json.RawMessage `json:"-"`
+	// ObservedByInput says Observed.Values holds each input's own value
+	// under the input's reference, as the event of an item detected over
+	// several inputs does (015 F1 section 7), for the output to write them so
+	// rather than as one observed value. Beside the event like the snapshot,
+	// so neither the event id nor its semantic digest moves with it.
+	ObservedByInput bool `json:"-"`
 	// StrategyFacts is the Plan's (EvaluationPlanV2.StrategyFacts), for the
 	// output to carry (extra_data.strategy_facts): beside the event and not
 	// in it, like the signal type. Nil where the Plan has none.

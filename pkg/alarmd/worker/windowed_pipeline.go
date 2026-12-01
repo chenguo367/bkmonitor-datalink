@@ -101,6 +101,9 @@ type applyPipe struct {
 	peakMu      sync.Mutex
 	peak        uint64
 	peakByPhase [retainPhaseCount]uint64
+	// phasePeak is each phase's own highest an apply-side hold took it to,
+	// folded into the Slot's at the join (streamedExecution.phasePeak).
+	phasePeak [retainPhaseCount]uint64
 }
 
 // pipeLane is one producer's side of the apply pipe: the order of its tasks,
@@ -550,6 +553,11 @@ func (stream *streamedExecution) joinApply(ctx context.Context) {
 	if pipe.peak > stream.peakRetained {
 		stream.peakRetained, stream.peakByPhase = pipe.peak, pipe.peakByPhase
 	}
+	pipe.peakMu.Lock()
+	for phase := range pipe.phasePeak {
+		stream.phasePeak[phase] = max(stream.phasePeak[phase], pipe.phasePeak[phase])
+	}
+	pipe.peakMu.Unlock()
 	stream.peakMu.Unlock()
 	pipe.failMu.Lock()
 	panicked := pipe.panicked
@@ -695,15 +703,22 @@ func (pipe *applyPipe) keepHeld(bytes uint64) {
 	total := pipe.heldTotal()
 	pipe.peakMu.Lock()
 	defer pipe.peakMu.Unlock()
+	stream := pipe.stream
+	var phases [retainPhaseCount]uint64
+	for phase := range stream.retainedNow {
+		phases[phase] = stream.retainedNow[phase].Load()
+	}
+	phases[retainPhaseState] += pipe.stream.applyHeldBytes.Load()
+	// The read ahead's input with the input, as heldTotal counts it.
+	held := phases
+	held[retainPhaseInput] += stream.aheadBytes.Load()
+	for phase := range held {
+		pipe.phasePeak[phase] = max(pipe.phasePeak[phase], held[phase])
+	}
 	if total <= pipe.peak {
 		return
 	}
-	pipe.peak = total
-	stream := pipe.stream
-	for phase := range stream.retainedNow {
-		pipe.peakByPhase[phase] = stream.retainedNow[phase].Load()
-	}
-	pipe.peakByPhase[retainPhaseState] += pipe.stream.applyHeldBytes.Load()
+	pipe.peak, pipe.peakByPhase = total, phases
 }
 
 func (pipe *applyPipe) letGoHeld(bytes uint64) {

@@ -105,6 +105,10 @@ type FrozenSlot struct {
 	Dispatch                       SlotDispatchContext
 	ExpectedNextSlot               execution.EvaluationTime
 	Recovery                       SlotRecoveryFacts
+	// SourcesConsumed is which of the group's Plans consumed their pieces'
+	// sources, as the Progress this Slot was navigated from said them, for
+	// its request (execution.SlotExecutionRequest.SourcesConsumed).
+	SourcesConsumed *execution.PlansConsumed
 	// FollowingSlot is the Slot the frozen schedule has after this one, zero
 	// when the Segment it was frozen from ends first. Observation only: the
 	// lookback reads it to know when the Query Group reads next.
@@ -1124,6 +1128,7 @@ func (runner *Runner) runOneTracked(
 		QueryCooldownHeld: runner.queryCooldownHolds(), QueryCooldownProbe: runner.queryCooldownProbes(),
 		Operation: operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
 		ContentScope: slot.Dispatch.ContentScope, SegmentSkip: slot.Dispatch.SegmentSkip, SegmentSkipNoData: slot.Dispatch.SegmentSkipNoData,
+		SourcesConsumed: slot.SourcesConsumed,
 	}
 	if operation == execution.OperationReplay {
 		// What the worker tells a replay short of time by (ReplayShortOfTime).

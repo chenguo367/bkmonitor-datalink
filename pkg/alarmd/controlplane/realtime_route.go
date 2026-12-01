@@ -108,6 +108,37 @@ func (admission RealtimeInputAdmission) key() string {
 type RealtimeInput struct {
 	Admission RealtimeInputAdmission
 	Channels  map[RealtimeChannelKey]RealtimeChannel
+	// SeriesPlans are the realtime Query Groups' readings as each one's
+	// current owner reported them, by the identity the group has now - a
+	// piece's its own; a group with none is not in it (016 B9 section 11,
+	// 3b). The round splits the groups of the last publication by them
+	// (piecesOf), and its key carries the pieces it decided, not the
+	// readings, which move every period.
+	SeriesPlans map[execution.QueryGroupIdentity]SeriesPlanReading
+	// Pieces is whether a group may be split into more pieces this round.
+	Pieces PieceSplitAdmission
+
+	// pieces is the round's decision, made before its key (decided).
+	pieces realtimePieces
+}
+
+// readsInProcess is whether the input may read an item in process at all:
+// admitted, with a channel record. Otherwise every item is polled, and no
+// group is split.
+func (input RealtimeInput) readsInProcess() bool {
+	return input.Admission.Admitted && len(input.Channels) > 0
+}
+
+// decided is the input with the pieces the round splits the groups of
+// lastGood, the last publication, into: what its key carries, and what
+// BuildCatalog decides again from the same publication.
+func (input RealtimeInput) decided(lastGood *PublishedSnapshot) (RealtimeInput, error) {
+	pieces, err := input.piecesOf(lastGood)
+	if err != nil {
+		return RealtimeInput{}, err
+	}
+	input.pieces = pieces
+	return input, nil
 }
 
 // realtimeCandidate is what a REAL_TIME item's document compiles to beside
@@ -392,9 +423,9 @@ func levelPartialCapabilities(plan FrozenPlan, compiled *strategy.CompiledPlan) 
 	return capabilities
 }
 
-// key is the input as the round key carries it: the admission, and the
-// channel records as read, by table, digested so the key stays short however
-// many items the records list.
+// key is the input as the round key carries it: the admission, the channel
+// records as read, by table, digested so the key stays short however many
+// items the records list, and the pieces decided.
 func (input RealtimeInput) key() string {
 	keys := make([]RealtimeChannelKey, 0, len(input.Channels))
 	for key := range input.Channels {
@@ -414,7 +445,7 @@ func (input RealtimeInput) key() string {
 	if err != nil {
 		digest = "undigestable:" + err.Error()
 	}
-	return input.Admission.key() + ":" + digest
+	return input.Admission.key() + ":" + digest + ":" + input.pieces.key()
 }
 
 // earliestOf is the earlier of two moments, a zero one standing for none.

@@ -528,6 +528,14 @@ type Catalog struct {
 	// turns missing, zero when none is pending: a round that would reuse
 	// this Catalog past it builds instead, so the note moves on time.
 	realtimeMissingAt time.Time
+	// realtimeRoutes is which way each REAL_TIME item in the Catalog is
+	// read: true from its table's topic in process, false polled. The
+	// reconciler compares it with the last one it published
+	// (RealtimeRouteSwitches).
+	realtimeRoutes map[contract.RealtimeItemKey]bool
+	// pieceSplits are the realtime Query Groups this build split into more
+	// pieces than the last publication had (RealtimePieceSplit).
+	pieceSplits []RealtimePieceSplit
 	// RetainedStaleRevisions counts the last-good Plans this build did not
 	// retain because their persisted facts no longer hold under this binary,
 	// under either refusal. Zero on every build within one release.
@@ -649,6 +657,15 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// and the same piece twice is the duplicate.
 	seenPlans := make(map[execution.PlanKey]struct{}, len(request.Strategies))
 	lastGood := indexLastGoodPlans(request.LastGood)
+	// The pieces each realtime Query Group is split into this round, decided
+	// from the last publication as the round's key was (RealtimeInput.decided).
+	pieces, err := request.Realtime.piecesOf(request.LastGood)
+	if err != nil {
+		return Catalog{}, err
+	}
+	// The groups a realtime Plan of this round was read in, by the identity
+	// they have unsplit: whose splits the Catalog reports.
+	realtimeBases := map[execution.QueryGroupIdentity]bool{}
 	addPlan := func(facts execution.QueryPlanFacts, plan FrozenPlan) error {
 		if _, duplicate := seenPlans[plan.Key()]; duplicate {
 			return errors.New("alarmd controlplane: duplicate Plan identity")
@@ -697,25 +714,32 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// strategy whose document cannot currently be compiled. It leaves the
 	// Catalog, named and counted, until its document compiles again, and
 	// the other strategies keep evaluating.
+	//
+	// A split strategy is retained whole, every piece it was published as, or
+	// not at all: one piece alone would leave the others' series unjudged.
 	retainLastGood := func(sourceID string, current *SourceIdentity) (bool, error) {
-		entry, ok := lastGood[sourceID]
+		entries, ok := lastGood[sourceID]
 		if !ok {
 			return false, nil
 		}
-		if reason := lastGoodRefusal(entry.facts); reason != "" {
-			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
-				Disposition: DispositionConfigRejected, Reason: reason})
-			catalog.RetainedStaleRevisions++
-			return false, nil
+		for _, entry := range entries {
+			if reason := lastGoodRefusal(entry.facts); reason != "" {
+				catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
+					Disposition: DispositionConfigRejected, Reason: reason})
+				catalog.RetainedStaleRevisions++
+				return false, nil
+			}
+			if !lastGoodIdentityHolds(current, entry) {
+				catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
+					Disposition: DispositionConfigRejected, Reason: reasonLastGoodIdentityChanged})
+				catalog.LastGoodIdentityChanged++
+				return false, nil
+			}
 		}
-		if !lastGoodIdentityHolds(current, entry) {
-			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN",
-				Disposition: DispositionConfigRejected, Reason: reasonLastGoodIdentityChanged})
-			catalog.LastGoodIdentityChanged++
-			return false, nil
-		}
-		if err := addPlan(entry.facts, entry.plan); err != nil {
-			return false, err
+		for _, entry := range entries {
+			if err := addPlan(entry.facts, entry.plan); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
 	}
@@ -796,7 +820,8 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: source.SourceID, Scope: "PLAN", Disposition: DispositionConfigRejected, Reason: "DUPLICATE_STRATEGY_IDENTITY"})
 			continue
 		}
-		facts, plan, notes := candidate.facts, candidate.plan, []ObjectDisposition(nil)
+		// A Plan read in process may be split into pieces, each a Plan of its own.
+		pieceFacts, piecePlans, notes := []execution.QueryPlanFacts{candidate.facts}, []FrozenPlan{candidate.plan}, []ObjectDisposition(nil)
 		if candidate.realtime != nil {
 			// Which way a REAL_TIME item is read is this round's: in process
 			// when its channel has applied it under an admitted input, polled
@@ -805,8 +830,24 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			if err != nil {
 				return Catalog{}, err
 			}
+			if catalog.realtimeRoutes == nil {
+				catalog.realtimeRoutes = make(map[contract.RealtimeItemKey]bool)
+			}
+			catalog.realtimeRoutes[candidate.realtime.key] = route.realtime
 			if route.realtime {
-				facts, plan = route.facts, route.plan
+				// Split into the pieces the round decided for its group, each
+				// piece a Query Group of its own (016 B9 section 4).
+				base, count, held, err := pieces.of(route.facts)
+				if err != nil {
+					return Catalog{}, err
+				}
+				realtimeBases[base] = true
+				if held != "" {
+					notes = append(notes, pieceSplitHeldNote(source.SourceID, held))
+				}
+				if pieceFacts, piecePlans, err = seriesHashPieces(route.facts, route.plan, count); err != nil {
+					return Catalog{}, err
+				}
 			} else {
 				notes = append(notes, realtimePolledNote(source.SourceID, route))
 				if !route.missingAt.IsZero() && (catalog.realtimeMissingAt.IsZero() || route.missingAt.Before(catalog.realtimeMissingAt)) {
@@ -814,8 +855,10 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 				}
 			}
 		}
-		if err := addPlan(facts, plan); err != nil {
-			return Catalog{}, err
+		for index := range piecePlans {
+			if err := addPlan(pieceFacts[index], piecePlans[index]); err != nil {
+				return Catalog{}, err
+			}
 		}
 		catalog.Dispositions = append(catalog.Dispositions, candidate.dispositions...)
 		catalog.Dispositions = append(catalog.Dispositions, notes...)
@@ -896,6 +939,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	if err != nil {
 		return Catalog{}, err
 	}
+	catalog.pieceSplits = pieces.splitsOf(realtimeBases)
 	request.Cache.endRound()
 	return catalog, nil
 }
@@ -1109,17 +1153,38 @@ type lastGoodPlan struct {
 	plan  FrozenPlan
 }
 
-func indexLastGoodPlans(snapshot *PublishedSnapshot) map[string]lastGoodPlan {
-	result := make(map[string]lastGoodPlan)
+// indexLastGoodPlans is the last publication's Plans by strategy: every
+// piece of a split one, in the order of their index, one for any other
+// (016 B9 section 11, 3d).
+func indexLastGoodPlans(snapshot *PublishedSnapshot) map[string][]lastGoodPlan {
+	result := make(map[string][]lastGoodPlan)
 	if snapshot == nil {
 		return result
 	}
 	for _, group := range snapshot.QueryGroups {
 		for _, plan := range group.Plans {
-			result[plan.Identity.StrategyID] = lastGoodPlan{facts: group.QueryPlan, plan: plan}
+			result[plan.Identity.StrategyID] = append(result[plan.Identity.StrategyID], lastGoodPlan{facts: group.QueryPlan, plan: plan})
 		}
 	}
+	for _, entries := range result {
+		sort.Slice(entries, func(left, right int) bool {
+			return execution.ShardOf(entries[left].plan.Shard).Index < execution.ShardOf(entries[right].plan.Shard).Index
+		})
+	}
 	return result
+}
+
+// lastGoodPiece is the strategy's last-good Plan of the piece key names
+// whose group's facts are split as facts are - the same piece of the same
+// count - so a Plan that stands in for one built this round runs over the
+// series it would have.
+func lastGoodPiece(entries []lastGoodPlan, key execution.PlanKey, facts execution.QueryPlanFacts) (lastGoodPlan, bool) {
+	for _, entry := range entries {
+		if entry.plan.Key() == key && execution.ShardOf(entry.facts.Shard) == execution.ShardOf(facts.Shard) {
+			return entry, true
+		}
+	}
+	return lastGoodPlan{}, false
 }
 
 // lastGoodRefusal says why a last-good Plan's persisted facts cannot be

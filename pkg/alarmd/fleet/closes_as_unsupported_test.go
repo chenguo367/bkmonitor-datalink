@@ -56,6 +56,12 @@ func TestOnlyAnIrreversibleCapabilityRefusalClosesAsUnsupported(t *testing.T) {
 		"NO_DATA_GROUP_BOUND_ABOVE_DEFAULT", "RECOVERY_DISABLED_BY_CONFIG",
 		// The unit notes: the level runs, comparing raw values.
 		"DATA_UNIT_UNKNOWN_COMPARED_RAW", "UNIT_PREFIX_OUTSIDE_STEPS_READ_AS_SMALLEST", "UNIT_PREFIX_IGNORED_NO_UNIT",
+		// Why a REAL_TIME item is read polled: the item detects as ever.
+		"REALTIME_CHANNEL_ABSENT", "REALTIME_CONDITION_UNSUPPORTED", "REALTIME_CONDITION_INVALID", "REALTIME_SHAPE_UNSUPPORTED",
+		"REALTIME_INTERVAL_UNSUPPORTED", "REALTIME_ALGORITHM_UNSUPPORTED", "REALTIME_INPUT_HELD", "REALTIME_RULE_REFUSED",
+		"REALTIME_CHANNEL_PENDING", "REALTIME_CHANNEL_MISSING",
+		// A realtime group kept at its pieces: every strategy in it detects.
+		"PIECE_SPLIT_HELD",
 	}
 	classified := map[string]string{}
 	for group, reasons := range map[string][]string{"closes": closes, "keeps": keeps, "never a refusal": neverRefusals} {

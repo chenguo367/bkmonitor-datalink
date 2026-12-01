@@ -146,15 +146,23 @@ func (frozen frozenPlans) ResolveFrozenPlan(context.Context, execution.FrozenExe
 	return frozen.plan, nil
 }
 
-// topicProgress is the fixture topic's partitions as read.
+// topicProgress is the fixture topic's partitions as read: for a group of byGroup as it reads them, for any other as
+// partitions are. It keeps the groups it was asked for.
 type topicProgress struct {
 	partitions map[int32]realtimeinput.PartitionProgress
 	known      bool
+	byGroup    map[execution.QueryGroupIdentity]map[int32]realtimeinput.PartitionProgress
+	asked      []execution.QueryGroupIdentity
 }
 
-func (progress *topicProgress) Progress(cluster, topic string) (map[int32]realtimeinput.PartitionProgress, bool) {
+func (progress *topicProgress) Progress(queryGroup execution.QueryGroupIdentity, cluster, topic string) (
+	map[int32]realtimeinput.PartitionProgress, bool) {
+	progress.asked = append(progress.asked, queryGroup)
 	if cluster != realtimeInput.Cluster || topic != realtimeInput.Topic {
 		return nil, false
+	}
+	if partitions, own := progress.byGroup[queryGroup]; own {
+		return partitions, progress.known
 	}
 	return progress.partitions, progress.known
 }
@@ -347,6 +355,26 @@ func TestAPeriodThatMayNotCloseYetIsDeferredByItsWatermark(t *testing.T) {
 	}
 	if got := buckets.Add(group, []execution.PlanIdentity{planOf("7")}, at("a", 1, periodStart, 59)); got != realtimeperiod.AddAccepted {
 		t.Fatalf("a point of the deferred period: %q, want accepted", got)
+	}
+}
+
+// The watermark a period closes by is its own group's: the partitions as the group reads them (016 B6). A group taken
+// over while the topic's reader reads ahead of it is behind the others until its catch-up has read up to where it
+// registered, and its period is not closed by their watermark: it would be handed over short.
+func TestAPeriodClosesByItsOwnGroupsWatermark(t *testing.T) {
+	buckets := heldBuckets(t, 0, 1<<20, heldPlan(t, "7", "cpu_usage"))
+	add(t, buckets, planOf("7"), at("a", 95, periodStart, 10))
+	contractRef, frozen := realtimeSlot(t, slotAt, "7")
+	progress := &topicProgress{known: true, partitions: map[int32]realtimeinput.PartitionProgress{0: idle(time.Unix(periodStart+50, 0))},
+		byGroup: map[execution.QueryGroupIdentity]map[int32]realtimeinput.PartitionProgress{group: {0: busy(time.Unix(periodStart+20, 0))}}}
+	_, err := periodSource(t, buckets, frozen, progress, clockAt(periodStart+91)).Execute(context.Background(),
+		normalRead(contractRef), &recordingConsumer{})
+	var deferred interface{ ReadinessReadyAt() time.Time }
+	if !errors.As(err, &deferred) {
+		t.Fatalf("Execute() = %v, want the period not closed: its own group's partitions have not passed its end", err)
+	}
+	if !reflect.DeepEqual(progress.asked, []execution.QueryGroupIdentity{group}) {
+		t.Fatalf("progress asked for %v, want its own group's", progress.asked)
 	}
 }
 
@@ -786,6 +814,43 @@ func TestEachPeriodIsHeardOnceWithItsPlansAndPartialReadings(t *testing.T) {
 	if second.PeriodStart != periodStart+60 || second.ClosedBy != realtimeperiod.ClosedByClock || second.Plans != 2 || second.Series != 0 ||
 		len(second.PartialPlans) != 1 || second.PartialPlans[realtimeperiod.PeriodPartialClosedByClock] != 2 {
 		t.Fatalf("the second period %+v, want both Plans reading it PARTIAL as closed by the clock", second)
+	}
+}
+
+// A period handed over says the latest Kafka timestamp of its points and
+// when it was handed over, the close path's latency (016 B8 section 4): of
+// three points written at 10 s, 70 s and 40 s into it, the one at 70 s,
+// whichever came last; a period none of whose points' timestamps is known
+// says none.
+func TestAPeriodHandedOverSaysTheLatestTimestampOfItsPoints(t *testing.T) {
+	buckets := heldBuckets(t, 0, 1<<20, heldPlan(t, "7", "cpu_usage"))
+	for index, created := range []int64{10, 70, 40} {
+		point := at(string(rune('a'+index)), 10, periodStart, 10)
+		point.CreateTimeMs = (periodStart + created) * 1000
+		add(t, buckets, planOf("7"), point)
+	}
+	add(t, buckets, planOf("7"), at("a", 10, periodStart+60, 10))
+	var heard []realtimeperiod.PeriodFacts
+	progress := &topicProgress{known: true, partitions: map[int32]realtimeinput.PartitionProgress{0: idle(time.Unix(periodStart+150, 0))}}
+	r := newRig(t, buckets, progress, realtimeperiod.SourceConfig{
+		ObservePeriod: func(facts realtimeperiod.PeriodFacts) { heard = append(heard, facts) }}, "7")
+	for _, read := range []struct {
+		evaluation execution.EvaluationTime
+		now        int64
+	}{{slotAt, periodStart + 95}, {slotAt + 60, periodStart + 155}} {
+		if _, _, err := r.read(read.evaluation, read.now); err != nil {
+			t.Fatalf("Slot %d: %v", read.evaluation, err)
+		}
+	}
+	if len(heard) != 2 {
+		t.Fatalf("heard %+v, want the two periods", heard)
+	}
+	if heard[0].LatestCreateTimeMs != (periodStart+70)*1000 || !heard[0].HandedOverAt.Equal(time.Unix(periodStart+95, 0)) {
+		t.Fatalf("the first period says %d, handed over at %v; want its points' latest timestamp, 70 s into it, and the read's clock",
+			heard[0].LatestCreateTimeMs, heard[0].HandedOverAt)
+	}
+	if heard[1].LatestCreateTimeMs != 0 {
+		t.Fatalf("the second period says %d, want none: its point's timestamp is not known", heard[1].LatestCreateTimeMs)
 	}
 }
 
@@ -1267,6 +1332,26 @@ func TestAPointsDimensionsAreThoseItsRecordCarries(t *testing.T) {
 	conflicting.Labels = append(slices.Clone(point.Labels), realtimeinput.Label{Name: "ip", Value: "198.51.100.7"})
 	if _, err := realtimeperiod.PointDimensions(aliased, conflicting); !errors.Is(err, realtimeperiod.ErrDimensionsConflict) {
 		t.Fatalf("two labels of one dimension: %v, want ErrDimensionsConflict", err)
+	}
+}
+
+// Under dynamic dimensions a point's dimensions are all its labels but those
+// the facts' contract excludes, as a queried series' are: the same series
+// read either way is identified by the same labels.
+func TestADynamicPointsDimensionsLeaveOutTheLabelsTheContractExcludes(t *testing.T) {
+	facts := realtimeFacts(t)
+	facts.Normalization.DatasetContract.IdentityFields = []string{}
+	facts.Normalization.DatasetContract.DynamicDimensions = true
+	facts.Normalization.DatasetContract.DynamicDimensionsExclude = []string{"bk_supplier_id"}
+	point := at("a", 95, periodStart, 10)
+	point.Labels = append(point.Labels, realtimeinput.Label{Name: "bk_supplier_id", Value: "0"},
+		realtimeinput.Label{Name: "region", Value: "east"})
+	dimensions, err := realtimeperiod.PointDimensions(facts, point)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, excluded := dimensions["bk_supplier_id"]; excluded || dimensions["region"] == nil || len(dimensions) != len(point.Labels)-1 {
+		t.Fatalf("dimensions %v of labels %v, want every label but bk_supplier_id", dimensions, point.Labels)
 	}
 }
 

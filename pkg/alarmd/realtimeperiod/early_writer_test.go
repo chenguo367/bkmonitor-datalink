@@ -138,6 +138,14 @@ type earlyRig struct {
 	judge   *earlyJudge
 	sink    *earlySink
 	results chan string
+	// latencies is each latency the writer was heard to count, by path.
+	latencies chan earlyLatency
+}
+
+// earlyLatency is one latency the early writer counted.
+type earlyLatency struct {
+	path    string
+	latency time.Duration
 }
 
 func newEarlyRig(t *testing.T, plans ...realtimeperiod.HeldPlan) *earlyRig {
@@ -150,14 +158,15 @@ func newEarlyRig(t *testing.T, plans ...realtimeperiod.HeldPlan) *earlyRig {
 func newEarlyRigFrom(t *testing.T, uncommittedFrom time.Time, plans ...realtimeperiod.HeldPlan) *earlyRig {
 	t.Helper()
 	r := &earlyRig{leases: &earlyLeases{authority: earlyLease{deadline: earlyNow.Add(time.Minute)}, held: true},
-		judge: &earlyJudge{verdict: abnormalVerdict("early-event")}, results: make(chan string, 16)}
+		judge: &earlyJudge{verdict: abnormalVerdict("early-event")}, results: make(chan string, 16), latencies: make(chan earlyLatency, 16)}
 	r.sink = &earlySink{leases: r.leases}
 	r.buckets = realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{EarlyQueue: 16})
 	if err := r.buckets.Hold(group, plans, 1<<20, uncommittedFrom); err != nil {
 		t.Fatal(err)
 	}
 	writer, err := realtimeperiod.NewEarlyWriter(r.buckets, realtimeperiod.EarlyWriterConfig{Leases: r.leases, Judge: r.judge,
-		Sink: r.sink, Now: func() time.Time { return earlyNow }, Observe: func(result string) { r.results <- result }})
+		Sink: r.sink, Now: func() time.Time { return earlyNow }, Observe: func(result string) { r.results <- result },
+		ObserveLatency: func(path string, latency time.Duration) { r.latencies <- earlyLatency{path, latency} }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,6 +217,41 @@ func TestAnEarlyPointIsWrittenUnderItsGroupsLeaseAndNotedOnItsRecord(t *testing.
 	record := take(t, r.buckets, periodStart).Records[planOf("7")][0]
 	if record.Early == nil || *record.Early != (realtimeperiod.EarlyEvent{EventID: "early-event", EventTimeMs: point.EventTimeMs}) {
 		t.Fatalf("the record notes %+v, want the event written early for its point", record.Early)
+	}
+}
+
+// An event written early is counted on the early path by how long after
+// its point's message was written to Kafka it was written (016 B8 section
+// 4): a point of a message 1.5 s before is 1.5 s. A point whose message's
+// timestamp is not known is written all the same and not counted, and a
+// point written nothing for is not counted either.
+func TestAnEventWrittenEarlyIsCountedByHowLongAfterItsMessage(t *testing.T) {
+	r := newEarlyRig(t, heldPlan(t, "7", "cpu_usage"))
+	point := at("a", 95, periodStart, 10)
+	point.CreateTimeMs = earlyNow.Add(-1500 * time.Millisecond).UnixMilli()
+	unknown := at("b", 95, periodStart, 10)
+	add(t, r.buckets, planOf("7"), point, unknown)
+	for range 2 {
+		if result := r.next(t); result != observability.RealtimeEarlyFired {
+			t.Fatalf("a point went %q, want %q", result, observability.RealtimeEarlyFired)
+		}
+	}
+	r.leases.mu.Lock()
+	r.leases.held = false
+	r.leases.mu.Unlock()
+	refused := at("c", 95, periodStart, 10)
+	refused.CreateTimeMs = point.CreateTimeMs
+	add(t, r.buckets, planOf("7"), refused)
+	if result := r.next(t); result != observability.RealtimeEarlyRefusedNoLease {
+		t.Fatalf("the point without a lease went %q, want %q", result, observability.RealtimeEarlyRefusedNoLease)
+	}
+	close(r.latencies)
+	var heard []earlyLatency
+	for latency := range r.latencies {
+		heard = append(heard, latency)
+	}
+	if len(heard) != 1 || heard[0] != (earlyLatency{realtimeperiod.LatencyEarly, 1500 * time.Millisecond}) {
+		t.Fatalf("latencies %+v, want the one event of a known message, 1.5 s on the early path", heard)
 	}
 }
 

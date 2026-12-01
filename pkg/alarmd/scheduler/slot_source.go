@@ -403,6 +403,36 @@ func (source *ProductionSlotSource) peekSlotReadHoldMillis(schedule execution.Fr
 	return source.readHoldMillis(nil, slot), nil
 }
 
+// PeekNextSlot is the Slot the Query Group's Runner runs next as its Progress stands, asked without running it: its
+// Progress' next Slot, or - no Progress yet, a group new to the catalog - the first Slot its schedule holds, from its
+// initial frozen schedule on through any segment holding none, as the Runner's first round takes it. A realtime group
+// is held from it (016 B6). A schedule retired before its first Slot has none. Nothing is written.
+func (source *ProductionSlotSource) PeekNextSlot(ctx context.Context) (execution.EvaluationTime, error) {
+	identity := execution.ProgressIdentity{QueryGroup: source.queryGroup}
+	load, err := source.progress.LoadProgress(ctx, identity)
+	if err != nil {
+		return 0, err
+	}
+	if err := load.Validate(identity); err != nil {
+		return 0, err
+	}
+	if load.Status != execution.ProgressMissing {
+		return load.Progress.NextSlot, nil
+	}
+	schedule, err := source.catalog.ReadInitialFrozenSchedule(ctx, source.queryGroup)
+	if err != nil {
+		return 0, err
+	}
+	_, next, retired, err := source.firstAvailableSchedule(ctx, schedule)
+	if err != nil {
+		return 0, err
+	}
+	if retired {
+		return 0, ErrProgressOffSchedule
+	}
+	return next, nil
+}
+
 // PeekSlotContract is the contract the Slot at at would be frozen with now, asked without freezing it: the Slot's
 // schedule and due Plans as its Runner reads them, its read hold peeked (peekSlotReadHoldMillis), and the contract
 // the catalog seals from them - what a realtime group is held by ahead of its next Slot, and an early point judged by
@@ -573,7 +603,7 @@ func NewProductionSlotSource(
 func (source *ProductionSlotSource) Next(
 	ctx context.Context,
 	queryGroup execution.QueryGroupIdentity,
-) (_ FrozenSlot, _ bool, _ SlotDueFacts, nextErr error) {
+) (frozen FrozenSlot, _ bool, _ SlotDueFacts, nextErr error) {
 	// A timeline whose bytes do not decode blocks the source by that name
 	// whichever read met it first. Navigation already said so; the
 	// retirement check before it, the first Segment's read and the recovery
@@ -621,6 +651,20 @@ func (source *ProductionSlotSource) Next(
 	if err := load.Validate(identity); err != nil {
 		return FrozenSlot{}, false, SlotDueFacts{}, err
 	}
+	// The Slot navigated from this read carries which of the group's Plans
+	// consumed their pieces' sources, as it said them, so the Slot reads no
+	// Progress of its own to know (016 B9 6.1). A skip on the way keeps them
+	// (progress.Store.SkipPrunedRange); a group without Progress consumed
+	// none.
+	consumed := &execution.PlansConsumed{Plans: []execution.PlanSourcesFrom{}}
+	if load.Progress != nil {
+		consumed.Plans = append(consumed.Plans, load.Progress.SourcesConsumed...)
+	}
+	defer func() {
+		if nextErr == nil {
+			frozen.SourcesConsumed = consumed
+		}
+	}()
 	if load.Progress != nil && load.Progress.UnfinishedRange != nil {
 		// A restored range is backlog by construction: its cursor is in the past,
 		// so it is due now and carries no bound. This is the structural reason the

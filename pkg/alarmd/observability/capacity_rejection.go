@@ -232,6 +232,10 @@ type SlotBudgetUsageFacts struct {
 	// (deferred_for_size).
 	InputSliceShapeRoomMadeForSize uint64 `json:"input_slice_shape_room_made_for_size,omitempty"`
 	InputSliceShapeDeferredForSize uint64 `json:"input_slice_shape_deferred_for_size,omitempty"`
+	// InputSliceShapePresplitForSize is the slices of a cold start cut by its
+	// listed values this Slot split before reading them, for what their
+	// values would take as the slices it read said (presplit_for_size).
+	InputSliceShapePresplitForSize uint64 `json:"input_slice_shape_presplit_for_size,omitempty"`
 	// InputSliceCutOn is where the dimension the Slot's starting slices
 	// were cut on came from (InputSliceCutOnSources), empty for a Slot not
 	// started in slices counted: read whole, or in its Query Group's shape.
@@ -288,6 +292,12 @@ type SlotBudgetUsageFacts struct {
 	RetainedGapBytes    uint64 `json:"retained_gap_bytes"`
 	RetainedOutputBytes uint64 `json:"retained_output_bytes"`
 	RetainedStateBytes  uint64 `json:"retained_state_bytes"`
+	// RetainedInputPeakBytes and RetainedStatePeakBytes are the input's and
+	// the State's own highest in the Slot, which the shares above, taken at
+	// the Slot's peak, can be short of; a group's series bound is read from
+	// them (016 B9 3).
+	RetainedInputPeakBytes uint64 `json:"retained_input_peak_bytes"`
+	RetainedStatePeakBytes uint64 `json:"retained_state_peak_bytes"`
 
 	// The limits stay off the row and are carried for readers that hold the
 	// facts rather than the log line.
@@ -521,7 +531,10 @@ var NoDataStageAheadOutcomes = [4]string{"carried", "differs", "discarded", "sto
 // split then and read in that Slot; deferred_for_size one with no room even
 // so, read last in that Slot - every other slice read, those read empty
 // foldable by then - and refused INPUT_SLICE_LEAVES_EXHAUSTED only if still
-// without room (015 C2 section 4.9).
+// without room (015 C2 section 4.9). presplit_for_size is a slice of a cold
+// start cut by its listed values split before it was read, its values taking
+// past half its limit as the slices read before it said (015 C2 section
+// 4.10).
 // merged counts the kept splits the judgement took back, merge_refused a
 // round whose splits to take back would not rebuild without them,
 // refused_single_value a leaf to split for its time no split separates, and
@@ -554,19 +567,20 @@ const (
 	InputSliceShapeKeptAfterRefusal     = "kept_after_refusal"
 	InputSliceShapeRoomMadeForSize      = "room_made_for_size"
 	InputSliceShapeDeferredForSize      = "deferred_for_size"
+	InputSliceShapePresplitForSize      = "presplit_for_size"
 )
 
 // InputSliceShapeOutcomes is every outcome, in the order of the
 // SlotBudgetUsageFacts fields that count them; sized_split's is
 // InputSliceStartDiscarded.
-var InputSliceShapeOutcomes = [26]string{InputSliceShapeStarted, InputSliceShapeKept, InputSliceShapeMerged,
+var InputSliceShapeOutcomes = [27]string{InputSliceShapeStarted, InputSliceShapeKept, InputSliceShapeMerged,
 	InputSliceShapeVoidedRevision, InputSliceShapeVoidedDimensions, InputSliceShapeVoidedMaxLeaves,
 	InputSliceShapeRefusedNotALeaf, InputSliceShapeRefusedNotAPartition, InputSliceShapeRefusedMaxLeaves,
 	InputSliceShapeEvictedIdle, InputSliceShapeRefusedCondition, InputSliceShapeRefusedSingleValue,
 	InputSliceShapeRefusedSplitError, InputSliceShapeMergeRefused, InputSliceShapeSizedSplit, InputSliceShapeSizedKept,
 	InputSliceShapeSplitTime, InputSliceShapeSplitHeldUniform, InputSliceShapeSplitUnhelpful, InputSliceShapeSplitHeldMark,
 	InputSliceShapeFolded, InputSliceShapeLeafCapReached, InputSliceShapeSwitchedToSuffix, InputSliceShapeKeptAfterRefusal,
-	InputSliceShapeRoomMadeForSize, InputSliceShapeDeferredForSize}
+	InputSliceShapeRoomMadeForSize, InputSliceShapeDeferredForSize, InputSliceShapePresplitForSize}
 
 // Where the dimension a Slot's starting slices were cut on came from,
 // closed: root_split, the one its Query Group's last read had its root split

@@ -122,6 +122,7 @@ func (source *productionFrozenExecution) resolveFrozenPlan(
 		DuePlans:     append([]execution.DuePlan(nil), fact.DuePlans...),
 		Requirements: append([]execution.DataRequirement(nil), fact.Requirements...),
 		QueryFacts:   resolvedFacts,
+		Sourced:      fact.Sourced,
 	}, nil
 }
 
@@ -595,6 +596,8 @@ func (runtime *productionPhaseTwoControl) refresh(
 	if !knownSourceRefreshStatus(result.Status) {
 		return phaseTwoControlRefreshResult{}, errors.New("phase-two source refresh returned an invalid status")
 	}
+	runtime.observeRealtimeSwitches(ctx, result.RealtimeSwitches)
+	runtime.observeRealtimePieceSplits(ctx, result.PieceSplits)
 	// A round that returned, under any status, is a success of the source
 	// refresh, and its time is persisted: the age of the last success is
 	// then a difference between that fact and the clock, which survives this
@@ -1313,10 +1316,16 @@ type productionPhaseTwoOwnershipDependencies struct {
 	// (phase_two.control.segment_skip): the Leader sets it on the records
 	// while every ready worker declares the contract (reconcileSegmentSkip).
 	SegmentSkip bool
-	// MultiDetect records each round's ready set for the release of items
-	// detected over several inputs, which the source round reads
-	// (multiDetectGate). Nil records nothing.
-	MultiDetect *multiDetectGate
+	// ReadyWorkers records each round's ready set for the capabilities the
+	// source round builds the Catalog by - items detected over several
+	// inputs, realtime input (readyWorkersGate). Nil records nothing.
+	ReadyWorkers *readyWorkersGate
+	// RealtimePlacement is the router's capability placement, given the Query
+	// Groups RealtimeGroups reads each round before the placements - the
+	// realtime ones and the pieces detecting no-data (realtimePlacement). Nil
+	// reads none.
+	RealtimePlacement *realtimePlacement
+	RealtimeGroups    func(context.Context) (placementGroups, error)
 	// QueryCooldowns keeps each owned Query Group's place in the query
 	// cooldown pool across restarts and owners. Nil keeps it in the Runner
 	// alone, which is what every runtime did before.
@@ -1420,6 +1429,10 @@ type productionPhaseTwoOwnershipDependencies struct {
 
 type productionPhaseTwoOwnership struct {
 	dependencies productionPhaseTwoOwnershipDependencies
+	// pieceSources is the realtime Query Groups of the publication the
+	// Leader read last, which the pieces of the next are cut from
+	// (readRealtimePlacement).
+	pieceSources pieceSources
 	// workerSession is this process's worker session (MaintainWorkerSession).
 	workerSession workerSessionHolder
 	reconciler    *scheduler.Reconciler
@@ -1628,6 +1641,33 @@ func (runtime *productionPhaseTwoOwnership) collectUnreadableTimelines(
 	runtime.dependencies.TimelineRepairs.Replace(list)
 }
 
+// readRealtimePlacement gives the router the realtime Query Groups of the
+// current publication before any placement of the round (realtimePlacement).
+// A round that cannot read them keeps the set it read last and says so: a
+// Redis blip does not let a realtime Query Group onto a worker that refuses
+// it, and the line, counted by stage, says how often the set went unread.
+func (runtime *productionPhaseTwoOwnership) readRealtimePlacement(ctx context.Context, term uint64) {
+	if runtime.dependencies.RealtimePlacement == nil || runtime.dependencies.RealtimeGroups == nil {
+		return
+	}
+	groups, err := runtime.dependencies.RealtimeGroups(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		observeRuntime(ctx, runtime.dependencies.Observer, observability.Observation{
+			Component: observability.ComponentOwnership, Stage: observability.StageRealtimePlacementRead,
+			Result: observability.ResultDegraded, Operation: observability.OperationLoad,
+			ReasonCode: observability.ReasonRealtimePlacementUnread, Err: err,
+		})
+		return
+	}
+	runtime.dependencies.RealtimePlacement.replace(groups)
+	// The pieces of a re-split, read off this publication and the one read
+	// before it, are counted at their sources' peaks until they have run.
+	runtime.dependencies.Costs.Cut(runtime.pieceSources.next(term, groups.Plans))
+}
+
 // contentScopesFor is the round's content policy. Declaring needs the
 // current content in hand; a failed read is reported and the round leaves
 // scopes as they are, because a round that withdrew on a read failure would
@@ -1687,7 +1727,8 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		return err
 	}
 	round.done(fleet.LeaderRoundStageReadyWorkers)
-	runtime.dependencies.MultiDetect.record(workers)
+	runtime.dependencies.ReadyWorkers.record(workers)
+	runtime.readRealtimePlacement(ctx, authority.Fence.OwnerEpoch)
 	runtime.collectUnreadableTimelines(workers, ordered)
 	// The content contract's gate, decided once per round on the same ready
 	// set the placements use: every ready worker declares it, and the round
@@ -1758,6 +1799,8 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	// reading exist so a roll can be watched going 0 -> n -> 0 before one
 	// does.
 	shardGate := ownership.ShardSplitAdmission(workers)
+	// The realtime input gate on the same ready set, for the page (016 B7).
+	realtimeGate := ownership.RealtimeInputAdmission(workers)
 	// The segment skip word, restated on the records the round settled
 	// before any move: a move leaves the word as it is.
 	// A record the round restates after reading it - its segment skip word -
@@ -1785,7 +1828,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		owners[move.QueryGroup] = move.To
 	}
 	if err != nil {
-		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, skip, settlement, at)
+		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
 		return err
 	}
 	round.done(fleet.LeaderRoundStageByteMoves)
@@ -1800,7 +1843,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	for _, move := range outcome.applied {
 		owners[move.QueryGroup] = move.To
 	}
-	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, skip, settlement, at)
+	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
 	if err != nil {
 		return err
 	}
@@ -1808,6 +1851,9 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	// The ledger keeps what the round's final owners agree with; a Query
 	// Group that moved has no reading until its new holder reports it.
 	runtime.dependencies.Costs.Retain(owners)
+	// The source round takes each realtime group's reading from the owner
+	// settled here (016 B9 section 11, 3c).
+	runtime.dependencies.ReadyWorkers.recordOwners(owners)
 	runtime.publishAssignmentIndex(ctx, authority, owners, workers, at)
 	round.done(fleet.LeaderRoundStageAssignmentIndex)
 	runtime.sweepRetiredAssignments(ctx, authority, ordered)
@@ -2167,6 +2213,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	bytePlan scheduler.BytePlan,
 	byteOutcome rebalanceOutcome,
 	shardGate ownership.ShardSplitGate,
+	realtimeGate ownership.CapabilityGate,
 	skip observability.SegmentSkipFacts,
 	settlement scheduler.RoundSettlement,
 	at time.Time,
@@ -2225,6 +2272,8 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	}
 	published.Bytes = fleetByteConstraintFacts(bytePlan, byteOutcome)
 	published.ShardAware = &fleet.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware}
+	published.RealtimeInput = &fleet.RealtimeInputFacts{Admitted: realtimeGate.Admitted, Ready: realtimeGate.Ready,
+		Unaware: append([]string(nil), realtimeGate.Unaware...)}
 	published.SegmentSkip = facts.SegmentSkip
 	runtime.mu.Lock()
 	runtime.lastRebalance = published
@@ -2240,6 +2289,10 @@ func byteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome) *obs
 		PublishedMoves: len(outcome.applied), Conflicts: outcome.conflicts, Paused: outcome.paused,
 		PublishedFromSessionHolders: outcome.fromSessionHolders, MostLoadedShare: plan.MostLoadedShare,
 		Judgement: plan.Judgement, NotReporting: plan.NotReporting, AllOver: plan.AllOver, Held: plan.Held, OverShare: len(plan.OverShare),
+		CutUnread: plan.CutUnread,
+	}
+	for _, queryGroup := range plan.CutUnreadSample {
+		facts.CutUnreadSample = append(facts.CutUnreadSample, string(queryGroup))
 	}
 	for _, move := range plan.Moves {
 		facts.Moves = append(facts.Moves, observability.ByteMoveSample{QueryGroup: string(move.QueryGroup), From: move.From, To: move.To, Bytes: move.Bytes})
@@ -2254,10 +2307,13 @@ func fleetByteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome)
 		Overloaded: plan.Overloaded, Unplaceable: plan.Unplaceable, PlannedMoves: len(plan.Moves),
 		PublishedMoves: len(outcome.applied), Conflicts: outcome.conflicts, Paused: outcome.paused,
 		Judgement: plan.Judgement, NotReporting: plan.NotReporting, AllOver: plan.AllOver, Held: plan.Held,
-		TermAgeSeconds: int64(plan.TermAge / time.Second),
+		TermAgeSeconds: int64(plan.TermAge / time.Second), CutUnread: plan.CutUnread,
 	}
 	for _, queryGroup := range plan.OverShare {
 		facts.OverShare = append(facts.OverShare, string(queryGroup))
+	}
+	for _, queryGroup := range plan.CutUnreadSample {
+		facts.CutUnreadSample = append(facts.CutUnreadSample, string(queryGroup))
 	}
 	workerIDs := make([]string, 0, len(plan.Sum))
 	for workerID := range plan.Sum {
@@ -3810,6 +3866,39 @@ func newPhaseTwoRuntimeObserver(recorder *metric.Recorder, logger *observability
 		observability.Named(observability.ObserverLogging, logging)), nil
 }
 
+// observeRealtimeSwitches counts the REAL_TIME items a successful
+// publication switched between their two reads, and writes a term's first -
+// which has nothing to compare with and counts nothing - as the baseline
+// line (controlplane.RealtimeRouteSwitches). A round that lost the
+// publication or failed carries none.
+func (runtime *productionPhaseTwoControl) observeRealtimeSwitches(ctx context.Context, switches controlplane.RealtimeRouteSwitches) {
+	runtime.dependencies.Recorder.ObserveRealtimeRouteSwitches(switches.ToRealtime, switches.ToPolled)
+	if !switches.Baseline {
+		return
+	}
+	observeRuntime(ctx, runtime.dependencies.Observer, observability.Observation{
+		Component: observability.ComponentControlPlane, Stage: observability.StageRealtimeRouteBaseline,
+		Result: observability.ResultSuccess, Operation: observability.OperationTransition,
+		RealtimeRoutes: &observability.RealtimeRouteFacts{Realtime: switches.Realtime, Polled: switches.Polled},
+	})
+}
+
+// observeRealtimePieceSplits counts each realtime Query Group a successful publication split into more pieces, and
+// writes it as a line of its own naming the group, the pieces it had and has, and why
+// (controlplane.RealtimePieceSplit): a split is not joined back, and the line is what says later why a group has the
+// pieces it has.
+func (runtime *productionPhaseTwoControl) observeRealtimePieceSplits(ctx context.Context, splits []controlplane.RealtimePieceSplit) {
+	for _, split := range splits {
+		runtime.dependencies.Recorder.ObserveRealtimePieceSplit(split.Reason)
+		observeRuntime(ctx, runtime.dependencies.Observer, observability.Observation{
+			Component: observability.ComponentControlPlane, Stage: observability.StageRealtimePieceSplit,
+			Result: observability.ResultSuccess, Operation: observability.OperationTransition,
+			RealtimePieceSplit: &observability.RealtimePieceSplitFacts{QueryGroup: string(split.QueryGroup), From: split.From,
+				To: split.To, Reason: split.Reason},
+		})
+	}
+}
+
 // publishedComposition is what a round hands the catalog gauges.
 //
 // A composed Catalog is told from an absent one by its maps: ComposeCatalog
@@ -3889,6 +3978,7 @@ func slotBudgetUsageFacts(usage execution.SlotBudgetUsage) *observability.SlotBu
 		InputSliceShapeKeptAfterRefusal:     usage.InputSliceShapeKeptAfterRefusal,
 		InputSliceShapeRoomMadeForSize:      usage.InputSliceShapeRoomMadeForSize,
 		InputSliceShapeDeferredForSize:      usage.InputSliceShapeDeferredForSize,
+		InputSliceShapePresplitForSize:      usage.InputSliceShapePresplitForSize,
 		InputSliceCutOn:                     usage.InputSliceCutOn,
 		InputSliceDimension:                 usage.InputSliceDimension,
 		InputSlicesDeferred:                 usage.InputSlicesDeferred,
@@ -3904,8 +3994,9 @@ func slotBudgetUsageFacts(usage execution.SlotBudgetUsage) *observability.SlotBu
 		NoDataStageAheadDiffersPresentAsOf:   usage.NoDataStageAheadDiffersPresentAsOf,
 		NoDataGroupsStagedAhead:              usage.NoDataGroupsStagedAhead,
 		RetainedInputBytes:                   usage.RetainedInputBytes, RetainedGapBytes: usage.RetainedGapBytes,
-		RetainedOutputBytes: usage.RetainedOutputBytes,
-		RetainedStateBytes:  usage.RetainedStateBytes,
+		RetainedOutputBytes:    usage.RetainedOutputBytes,
+		RetainedStateBytes:     usage.RetainedStateBytes,
+		RetainedInputPeakBytes: usage.RetainedInputPeakBytes, RetainedStatePeakBytes: usage.RetainedStatePeakBytes,
 		StateMutationsLimit: usage.StateMutationsLimit, GapMutationsLimit: usage.GapMutationsLimit,
 		EventsLimit: usage.EventsLimit, RetainedBytesLimit: usage.RetainedBytesLimit, SeriesLimit: usage.SeriesLimit,
 		RetainedShareBytes: usage.RetainedShareBytes,

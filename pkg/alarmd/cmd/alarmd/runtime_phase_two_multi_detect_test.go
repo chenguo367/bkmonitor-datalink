@@ -44,26 +44,26 @@ func TestTheMultiDetectGateAdmitsOnlyAReadySetThatAllDeclaresIt(t *testing.T) {
 	old := ownership.WorkerRegistration{WorkerID: "worker-old"}
 	reads := 0
 	failing := true
-	gate := &multiDetectGate{now: time.Now, list: func(context.Context, time.Time) ([]ownership.WorkerRegistration, ownership.ControlReadStats, error) {
+	gate := &readyWorkersGate{now: time.Now, list: func(context.Context, time.Time) ([]ownership.WorkerRegistration, ownership.ControlReadStats, error) {
 		reads++
 		if failing {
 			return nil, ownership.ControlReadStats{}, errors.New("registry unreachable")
 		}
 		return []ownership.WorkerRegistration{declares}, ownership.ControlReadStats{}, nil
 	}}
-	if got := gate.admission(context.Background()); got.Admitted || got.Known || reads != 1 {
+	if got := gate.multiDetect(context.Background()); got.Admitted || got.Known || reads != 1 {
 		t.Fatalf("an unreadable registry: %+v after %d reads, want nothing admitted or known", got, reads)
 	}
 	failing = false
-	if got := gate.admission(context.Background()); !got.Admitted || !got.Known || reads != 2 {
+	if got := gate.multiDetect(context.Background()); !got.Admitted || !got.Known || reads != 2 {
 		t.Fatalf("the registry read before any ownership round: %+v after %d reads, want it admitted", got, reads)
 	}
 	gate.record([]ownership.WorkerRegistration{declares, old})
-	if got := gate.admission(context.Background()); got.Admitted || !got.Known || !slices.Equal(got.Unaware, []string{"worker-old"}) || reads != 2 {
+	if got := gate.multiDetect(context.Background()); got.Admitted || !got.Known || !slices.Equal(got.Unaware, []string{"worker-old"}) || reads != 2 {
 		t.Fatalf("a round with an old worker ready: %+v after %d reads, want it held naming worker-old", got, reads)
 	}
 	gate.record(nil)
-	if got := gate.admission(context.Background()); got.Admitted || !got.Known {
+	if got := gate.multiDetect(context.Background()); got.Admitted || !got.Known {
 		t.Fatalf("a round with no worker ready: %+v, want nothing admitted", got)
 	}
 }
@@ -77,21 +77,21 @@ func TestAGateRecordFromBeforeTheLastTermIsReadAgain(t *testing.T) {
 	old := ownership.WorkerRegistration{WorkerID: "worker-old"}
 	clock := time.Unix(1_700_000_000, 0)
 	ready := []ownership.WorkerRegistration{declares}
-	gate := &multiDetectGate{now: func() time.Time { return clock }, fresh: time.Minute,
+	gate := &readyWorkersGate{now: func() time.Time { return clock }, fresh: time.Minute,
 		list: func(context.Context, time.Time) ([]ownership.WorkerRegistration, ownership.ControlReadStats, error) {
 			return ready, ownership.ControlReadStats{}, nil
 		}}
 	gate.record(ready)
-	if got := gate.admission(context.Background()); !got.Admitted {
+	if got := gate.multiDetect(context.Background()); !got.Admitted {
 		t.Fatalf("this term's ownership round admitted: %+v, want it taken", got)
 	}
 	ready = []ownership.WorkerRegistration{declares, old}
 	clock = clock.Add(30 * time.Second)
-	if got := gate.admission(context.Background()); !got.Admitted {
+	if got := gate.multiDetect(context.Background()); !got.Admitted {
 		t.Fatalf("a record within its freshness: %+v, want it taken as recorded", got)
 	}
 	clock = clock.Add(10 * time.Minute)
-	if got := gate.admission(context.Background()); got.Admitted || !slices.Equal(got.Unaware, []string{"worker-old"}) {
+	if got := gate.multiDetect(context.Background()); got.Admitted || !slices.Equal(got.Unaware, []string{"worker-old"}) {
 		t.Fatalf("back after another Leader's rounds: %+v, want the registry read again and the item held for worker-old", got)
 	}
 }

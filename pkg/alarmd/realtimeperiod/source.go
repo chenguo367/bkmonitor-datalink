@@ -61,6 +61,12 @@ type SourceConfig struct {
 	// its Query Group's buckets still not held here, which it reads
 	// unavailable (RealtimeNotHeldDetail). Optional.
 	ObserveNotHeld func(execution.QueryGroupIdentity)
+	// Holdings is the runtime holding the groups' buckets: shown each realtime Slot's frozen Plan, and asked why a group
+	// not held was refused. Nil shows nothing and reads no group refused.
+	Holdings Holdings
+	// ObserveRefused hears each Slot read at once unavailable for its group's holding refused, by the refusal's detail.
+	// Optional.
+	ObserveRefused func(queryGroup execution.QueryGroupIdentity, detail string)
 	// ObservePeriod hears each period as it is handed over, once a period:
 	// a Slot read again does not hear it twice. It is the period's one line,
 	// in place of one a Plan (016 B3). Optional.
@@ -81,6 +87,16 @@ const (
 	ClosedByClock     = "clock"
 )
 
+// ClosedByValues is the closed set of how a period closes (PeriodFacts.ClosedBy).
+func ClosedByValues() []string { return []string{ClosedByWatermark, ClosedByClock} }
+
+// PeriodPartialReasons is the closed set of the reasons a period is read PARTIAL by (PeriodFacts.PartialPlans): its
+// group's, the buckets' and the crosscheck's for every Plan of it, and a Plan's own.
+func PeriodPartialReasons() []string {
+	return []string{PeriodPartialOverQuota, PeriodPartialPlanChanged, PeriodPartialPlanAdded, PeriodPartialClosedByClock,
+		PeriodPartialCoverageGap, PeriodPartialPhaseNotOKVMPresent, PeriodPartialTopicSilentVMPresent, PeriodPartialCrosscheckFailed}
+}
+
 // PeriodFacts is a period as the period source handed it over: its group
 // and start, how it closed, how many Plans read it and how many series they
 // read in all, and how many of those Plans read it PARTIAL, by the first
@@ -100,13 +116,44 @@ type PeriodFacts struct {
 	// labels are one dimension under its Plan's query (ErrDimensionsConflict):
 	// no record says which series it is, and its Slot leaves it out.
 	DimensionsConflict int
+	// LatestCreateTimeMs is the latest Kafka timestamp of the period's points
+	// (PeriodInput.LatestCreateTimeMs), HandedOverAt when the period was
+	// handed over: the close path's latency is the one less the other.
+	LatestCreateTimeMs int64
+	HandedOverAt       time.Time
 }
+
+// The paths an input-to-event latency is counted on (016 B8 section 4): an
+// early event as it is written, and a period as it is handed over to its
+// Slot.
+const (
+	LatencyEarly = "early"
+	LatencyClose = "close"
+)
+
+// LatencyPaths is the closed set of the paths a latency is counted on.
+func LatencyPaths() []string { return []string{LatencyEarly, LatencyClose} }
 
 // RealtimeNotHeldDetail is the route detail of a realtime Slot read with its
 // group's buckets not held: no transport, status or response kind, so the
 // worker files it under no backend failure and the query cooldown does not
 // count it (016 B3).
 const RealtimeNotHeldDetail = "realtime=not_held"
+
+// The route details of a realtime Slot whose group's holding was refused, beside RealtimeNotHeldDetail: the worker is
+// configured to read no realtime input, the cluster the group's channel names is not one it is configured with, or
+// the group's frozen Plan cannot be held. Such a Slot is read at once, unavailable, rather than deferred until its
+// period would close by the clock: nothing comes of the wait, and the Slot's line says why.
+const (
+	RealtimeInputUnconfiguredDetail   = "realtime=input_unconfigured"
+	RealtimeClusterUnconfiguredDetail = "realtime=cluster_unconfigured"
+	RealtimeHoldRefusedDetail         = "realtime=hold_refused"
+)
+
+// RefusalDetails is the closed set of the details a holding is refused by.
+func RefusalDetails() []string {
+	return []string{RealtimeInputUnconfiguredDetail, RealtimeClusterUnconfiguredDetail, RealtimeHoldRefusedDetail}
+}
 
 // Source is a realtime Query Group's query execution source (016 B3): it
 // judges by the watermark whether the Slot's period may close, hands the
@@ -180,9 +227,15 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		return execution.QueryExecutionCompletion{}, err
 	}
 	now := source.now()
-	partitions, known := source.config.Progress.Progress(period.input.Cluster, period.input.Topic)
-	closing := PeriodClosing(partitions, known, period.start, now)
 	queryGroup := request.Contract.Slot.QueryGroup
+	// Shown as it is read, deferred or not: a group held for other Plans than these is held again for them, and the
+	// Slot after reads its period by them.
+	if source.config.Holdings != nil {
+		source.config.Holdings.SlotFrozen(ctx, queryGroup, request.Contract, frozen)
+	}
+	// The group's own: one taken over is not caught up until its catch-up has read up to where it registered.
+	partitions, known := source.config.Progress.Progress(queryGroup, period.input.Cluster, period.input.Topic)
+	closing := PeriodClosing(partitions, known, period.start, now)
 	if source.buckets.group(queryGroup) == nil {
 		return source.notHeld(ctx, request, consumer, frozen, period, closing, now)
 	}
@@ -209,7 +262,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		input.PlanPartial = source.withCrosscheck(queryGroup, period, input.PlanPartial, reasons)
 	}
 	withheld := source.noDataWithheld(ctx, frozen, period, now)
-	source.observePeriod(queryGroup, period, closing, input, partial, withheld)
+	source.observePeriod(queryGroup, period, closing, input, partial, withheld, now)
 	provider := &periodProvider{queryGroup: queryGroup, input: input, partial: partial, plans: period.plans, withheld: withheld,
 		receivedAt: now.Unix()}
 	return source.deliver(ctx, request, consumer, frozen, provider)
@@ -317,7 +370,7 @@ func (source *Source) withCrosscheck(queryGroup execution.QueryGroupIdentity, pe
 // observePeriod hears the period handed over, the first time it is: how it
 // closed, its Plans, their series and their PARTIAL readings.
 func (source *Source) observePeriod(queryGroup execution.QueryGroupIdentity, period closingPeriod, closing Closing, input PeriodInput,
-	partial string, withheld map[execution.PlanIdentity]string) {
+	partial string, withheld map[execution.PlanIdentity]string, now time.Time) {
 	if source.config.ObservePeriod == nil {
 		return
 	}
@@ -329,7 +382,8 @@ func (source *Source) observePeriod(queryGroup execution.QueryGroupIdentity, per
 	}
 	source.heard[queryGroup] = period.start
 	source.mu.Unlock()
-	facts := PeriodFacts{QueryGroup: queryGroup, PeriodStart: period.start, ClosedBy: ClosedByWatermark, Plans: len(period.plans)}
+	facts := PeriodFacts{QueryGroup: queryGroup, PeriodStart: period.start, ClosedBy: ClosedByWatermark, Plans: len(period.plans),
+		LatestCreateTimeMs: input.LatestCreateTimeMs, HandedOverAt: now}
 	if closing.Partial == PeriodPartialClosedByClock {
 		facts.ClosedBy = ClosedByClock
 	}
@@ -412,9 +466,20 @@ func (source *Source) deliver(ctx context.Context, request execution.QueryExecut
 // notHeld reads a Slot whose group's buckets are not held here: a Slot of a
 // group taken over or restarted arrives before its reader does, so it is
 // asked again a step on until its period would close by the clock; read
-// then, its period is unavailable (RealtimeNotHeldDetail), heard.
+// then, its period is unavailable (RealtimeNotHeldDetail), heard. A Slot of a
+// group whose holding was refused is read at once, unavailable by the
+// refusal's detail.
 func (source *Source) notHeld(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer,
 	frozen access.FrozenPlan, period closingPeriod, closing Closing, now time.Time) (execution.QueryExecutionCompletion, error) {
+	// A group whose holding was refused is read at once by why: no wait holds it.
+	if source.config.Holdings != nil {
+		if detail, refused := source.config.Holdings.Refusal(request.Contract.Slot.QueryGroup); refused {
+			if source.config.ObserveRefused != nil {
+				source.config.ObserveRefused(request.Contract.Slot.QueryGroup, detail)
+			}
+			return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: detail})
+		}
+	}
 	if now.Before(closing.ByClock) {
 		readyAt := now.Add(DeferralStep)
 		if closing.ByClock.Before(readyAt) {
@@ -427,20 +492,21 @@ func (source *Source) notHeld(ctx context.Context, request execution.QueryExecut
 	if source.config.ObserveNotHeld != nil {
 		source.config.ObserveNotHeld(request.Contract.Slot.QueryGroup)
 	}
-	return source.deliver(ctx, request, consumer, frozen, unheldProvider{})
+	return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: RealtimeNotHeldDetail})
 }
 
 // unheldProvider answers every physical query of a period whose group's
-// buckets are not held: unavailable, under RealtimeNotHeldDetail.
-type unheldProvider struct{}
+// buckets are not held: unavailable, under detail - RealtimeNotHeldDetail,
+// or why its holding was refused.
+type unheldProvider struct{ detail string }
 
-func (unheldProvider) Execute(_ context.Context, attempt execution.QueryAttempt, _ execution.ProviderSeriesSink) (execution.ProviderCompletion, error) {
+func (provider unheldProvider) Execute(_ context.Context, attempt execution.QueryAttempt, _ execution.ProviderSeriesSink) (execution.ProviderCompletion, error) {
 	return execution.ProviderCompletion{
 		Ref:           execution.ProviderResultRef(string(attempt.Spec.Digest) + ":" + strconv.FormatUint(uint64(attempt.AttemptNo), 10)),
 		PhysicalQuery: attempt.Spec.Digest, Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown,
 		RouteFacts: execution.ProviderRouteFacts{Attempts: []execution.RouteAttemptFact{{AttemptNo: attempt.AttemptNo,
 			Result: execution.RouteAttemptFailed, ReasonCode: execution.ReasonCode(contract.ReasonQueryUnavailable),
-			Detail: RealtimeNotHeldDetail}}},
+			Detail: provider.detail}}},
 	}, nil
 }
 
@@ -716,7 +782,8 @@ var ErrDimensionsConflict = errors.New("alarmd realtimeperiod: two labels of a p
 
 // PointDimensions is a point's dimensions as facts' normalization names
 // them: its labels under their dimension aliases, the identity fields alone
-// unless its dimensions are dynamic, each value JSON-encoded - the
+// unless its dimensions are dynamic and then all but those the contract
+// excludes, each value JSON-encoded - the
 // dimensions its record carries as its period closes, and as an event is
 // written early for it. Two labels naming one dimension is
 // ErrDimensionsConflict.
@@ -726,13 +793,18 @@ func PointDimensions(facts execution.QueryPlanFacts, point realtimeinput.Point) 
 	for _, name := range normalization.DatasetContract.IdentityFields {
 		identityFields[name] = true
 	}
+	excluded := make(map[string]bool, len(normalization.DatasetContract.DynamicDimensionsExclude))
+	for _, name := range normalization.DatasetContract.DynamicDimensionsExclude {
+		excluded[name] = true
+	}
 	dimensions := make(map[string]json.RawMessage, len(point.Labels))
 	for _, label := range point.Labels {
 		name := label.Name
 		if alias, ok := normalization.DimensionAliases[name]; ok {
 			name = alias
 		}
-		if !normalization.DatasetContract.DynamicDimensions && !identityFields[name] {
+		if normalization.DatasetContract.DynamicDimensions && excluded[name] ||
+			!normalization.DatasetContract.DynamicDimensions && !identityFields[name] {
 			continue
 		}
 		if _, exists := dimensions[name]; exists {

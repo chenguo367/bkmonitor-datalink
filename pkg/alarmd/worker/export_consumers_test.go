@@ -79,6 +79,15 @@ func SetSliceReadTakenForTest(t testing.TB, note func(slice execution.InputSlice
 	t.Cleanup(func() { sliceReadTakenForTest.Store(before) })
 }
 
+// SetSliceHeldForTest tells note, until t ends, the slice of each read a
+// Slot's dispatch holds for the slices out to land, and again as it judges
+// it again.
+func SetSliceHeldForTest(t testing.TB, note func(slice execution.InputSlice, again bool)) {
+	t.Helper()
+	before := sliceHeldForTest.Swap(&note)
+	t.Cleanup(func() { sliceHeldForTest.Store(before) })
+}
+
 // SetConsumersBeganForTest tells note, until t ends, as a Slot's consumers
 // are about to begin.
 func SetConsumersBeganForTest(t testing.TB, note func()) {

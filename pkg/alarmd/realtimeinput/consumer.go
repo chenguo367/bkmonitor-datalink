@@ -87,6 +87,9 @@ type PartitionProgress struct {
 	MaxEventTimeMs int64
 	CaughtUp       bool
 	Gap            *CoverageGap
+	// Carried are the coverage gaps a group read as it was taken over, beside the reader's own: what a catch-up could not
+	// read for it, kept in its progress once it reads the shared reader's (016 B6). The reader itself carries none.
+	Carried []CoverageGap
 	// Ready says the partition is placed and being read; a partition whose placing failed, or that the client closed, is
 	// listed and not ready until a later refresh places it.
 	Ready bool
@@ -114,6 +117,9 @@ type Counts struct {
 	seeks     map[string]uint64
 	badPoints map[string]uint64
 	closed    map[string]uint64
+	// readers are the shared readers counted into these counts, open: their partitions' lag is read as a snapshot is
+	// taken. A catch-up is not one of them: it reads what was written before on purpose.
+	readers map[*Reader]struct{}
 }
 
 // CountsSnapshot is a copy of the counts.
@@ -124,11 +130,30 @@ type CountsSnapshot struct {
 	BadPoints map[string]uint64
 	// Closed counts the partitions the client stopped reading by itself, by reason (PartitionClosedReasons).
 	Closed map[string]uint64
+	// LagMessages and LagSeconds are the most any partition of the shared readers is behind as the snapshot is taken
+	// (016 B8 section 3): the messages from the next it reads to its high watermark, and for one behind, how long
+	// before now the last message it read was written to Kafka - until one is, the time it was placed by. A partition
+	// caught up is 0 either way, however quiet its topic. Lagging are the partitions furthest behind, at most
+	// LaggingListed, the furthest first.
+	LagMessages int64
+	LagSeconds  float64
+	Lagging     []PartitionLag
+}
+
+// LaggingListed is how many of the partitions furthest behind a snapshot lists.
+const LaggingListed = 3
+
+// PartitionLag is how far a partition of a shared reader is behind.
+type PartitionLag struct {
+	Topic     string
+	Partition int32
+	Messages  int64
+	Seconds   float64
 }
 
 // NewCounts makes counts with every name of every closed set at zero.
 func NewCounts() *Counts {
-	counts := &Counts{failed: map[string]uint64{}, seeks: map[string]uint64{}, badPoints: map[string]uint64{}, closed: map[string]uint64{}}
+	counts := &Counts{readers: map[*Reader]struct{}{}, failed: map[string]uint64{}, seeks: map[string]uint64{}, badPoints: map[string]uint64{}, closed: map[string]uint64{}}
 	for _, reason := range DecodeFailureReasons() {
 		counts.failed[reason] = 0
 	}
@@ -182,8 +207,74 @@ func (c *Counts) ObserveProjection(err error) {
 	c.badPoints[bad.Reason]++
 }
 
-// Snapshot copies the counts.
+// track counts reader's partitions' lag into the snapshots, until untrack.
+func (c *Counts) track(reader *Reader) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readers[reader] = struct{}{}
+}
+
+func (c *Counts) untrack(reader *Reader) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.readers, reader)
+}
+
+// Snapshot copies the counts, and reads the shared readers' lag at the time it is taken.
 func (c *Counts) Snapshot() CountsSnapshot {
+	c.mu.Lock()
+	readers := make([]*Reader, 0, len(c.readers))
+	for reader := range c.readers {
+		readers = append(readers, reader)
+	}
+	c.mu.Unlock()
+	// Each reader's lock is taken after the counts' is let go, one at a time: none is held waiting on another.
+	now := time.Now()
+	var lagging []PartitionLag
+	for _, reader := range readers {
+		lagging = append(lagging, reader.lag(now)...)
+	}
+	out := c.copied()
+	sort.Slice(lagging, func(i, j int) bool {
+		if lagging[i].Seconds != lagging[j].Seconds {
+			return lagging[i].Seconds > lagging[j].Seconds
+		}
+		if lagging[i].Messages != lagging[j].Messages {
+			return lagging[i].Messages > lagging[j].Messages
+		}
+		if lagging[i].Topic != lagging[j].Topic {
+			return lagging[i].Topic < lagging[j].Topic
+		}
+		return lagging[i].Partition < lagging[j].Partition
+	})
+	for _, partition := range lagging {
+		out.LagMessages = max(out.LagMessages, partition.Messages)
+		out.LagSeconds = max(out.LagSeconds, partition.Seconds)
+	}
+	out.Lagging = lagging[:min(len(lagging), LaggingListed)]
+	return out
+}
+
+// lag is how far each partition of the reader that is behind is, at now.
+func (r *Reader) lag(now time.Time) []PartitionLag {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []PartitionLag
+	for partition, state := range r.progress {
+		if !state.ready || state.high <= state.next {
+			continue
+		}
+		seconds := 0.0
+		if !state.readAt.IsZero() {
+			seconds = max(0, now.Sub(state.readAt).Seconds())
+		}
+		out = append(out, PartitionLag{Topic: r.topic, Partition: partition, Messages: state.high - state.next, Seconds: seconds})
+	}
+	return out
+}
+
+// copied copies the counts.
+func (c *Counts) copied() CountsSnapshot {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := CountsSnapshot{Decoded: c.decoded, Failed: map[string]uint64{}, Seeks: map[string]uint64{}, BadPoints: map[string]uint64{},
@@ -292,6 +383,9 @@ type Reader struct {
 // partitionState is how far a partition has been read and what was last confirmed of its end.
 type partitionState struct {
 	maxEventTimeMs int64
+	// readAt is the Kafka timestamp of the last message read, or until one is, the time the partition was placed by:
+	// how old what the partition reads is (CountsSnapshot.LagSeconds).
+	readAt time.Time
 	// next is the offset the reader reads next, high the partition's high watermark as last confirmed, at confirmedAt: by a
 	// fetch that returned messages, by the placing, or by a refresh listing the partition's newest offset.
 	next, high  int64
@@ -327,6 +421,9 @@ func newReader(cluster Cluster, clientID, topic string, from func() time.Time, h
 	if err := reader.RefreshPartitions(); err != nil {
 		_ = reader.Close()
 		return nil, err
+	}
+	if stops == nil && counts != nil {
+		counts.track(reader)
 	}
 	return reader, nil
 }
@@ -428,7 +525,7 @@ func (r *Reader) startPartition(partition int32) {
 		state.maxEventTimeMs = previous.maxEventTimeMs
 	}
 	if consumer != nil {
-		state.ready, state.next, state.high, state.confirmedAt = true, offset, newest, time.Now()
+		state.ready, state.next, state.high, state.confirmedAt, state.readAt = true, offset, newest, time.Now(), from
 		if result == SeekPastRetention {
 			state.gap = &CoverageGap{Partition: partition, From: gapFrom}
 		}
@@ -545,6 +642,9 @@ func (r *Reader) read(partition int32, consumer sarama.PartitionConsumer) {
 		}
 		// The fetch that returned the message also says the partition's high watermark.
 		state.next, state.high, state.confirmedAt = message.Offset+1, consumer.HighWaterMarkOffset(), time.Now()
+		if !message.Timestamp.IsZero() {
+			state.readAt = message.Timestamp
+		}
 		r.mu.Unlock()
 		r.dispatch.RUnlock()
 		if catchUp && message.Offset+1 >= stop.Next {
@@ -678,6 +778,9 @@ func (r *Reader) CatchUp() map[int32]CatchUpResult {
 
 // Close stops reading and closes the client. Nothing is committed: there is nothing to commit.
 func (r *Reader) Close() error {
+	if r.counts != nil {
+		r.counts.untrack(r)
+	}
 	r.mu.Lock()
 	r.closed = true
 	open := r.open

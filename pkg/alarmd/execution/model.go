@@ -264,6 +264,11 @@ type SlotExecutionRequest struct {
 	// Supplement is set exactly when Operation is OperationSupplement: the
 	// series this execution may evaluate. See SupplementScope.
 	Supplement *SupplementScope
+	// SourcesConsumed is which of the group's Plans consumed their pieces'
+	// sources, as the Progress the Slot was navigated from said them (016 B9
+	// 6.1); nil where the request was built without it, and then the Slot
+	// reads them itself. Never validated, digested or sent.
+	SourcesConsumed *PlansConsumed `json:"-"`
 }
 
 func (request SlotExecutionRequest) Validate() error {
@@ -579,7 +584,10 @@ type DuePlan struct {
 	StateCarry *StateCarry
 	// NoDataCarry is where the Plan's activation carries its no-data state
 	// from (ActivatedPlan.NoDataCarry), nil when nothing.
-	NoDataCarry                 *NoDataCarry
+	NoDataCarry *NoDataCarry
+	// ShardSources is the pieces the Plan's activation names its piece's
+	// history in (ActivatedPlan.ShardSources), nil when it names none.
+	ShardSources                *ShardSourceLevels
 	CompletionDeadlineUnixMilli int64
 	PartialCapabilities         []LevelPartialCapability
 	// RealtimeItem is the realtime item a realtime Plan judges
@@ -790,6 +798,12 @@ type PlanGapLoadItem struct {
 	// floor is the safe direction: a key that lives too long is a byte of waste,
 	// and one that expires too early restarts a clock that was still running.
 	Retention []StateRetentionRequirement
+	// WithoutRenewal reads the marker without renewing it: a source's marker
+	// read for a piece that inherits its history (016 B9 6.1). The source
+	// stopped writing at its cutover, and its marker lives out the life its
+	// last write gave it; renewed by every read of the piece, it would live
+	// as long as the piece reads it.
+	WithoutRenewal bool `json:",omitempty"`
 }
 
 type PlanNoDataLoadItem struct {
@@ -1302,6 +1316,11 @@ type GapGuardSnapshot struct {
 	LastScheduleRevision    PlanScheduleRevision
 	Scopes                  []GapScopeState
 	ReasonCode              ReasonCode
+	// PieceSources is, for a piece's Plan whose sources this round was to
+	// consult, what it took up from them (016 B9 6.1); nil for every other
+	// Plan, and for one that consumed its sources already. Never stored or
+	// sent: the marker it stands beside is the Plan's own.
+	PieceSources *PieceSourcesTaken `json:"-"`
 }
 
 type GapLoadStatus string
@@ -4245,6 +4264,10 @@ type SlotCompletion struct {
 	// reads it, can say whether the Plan's records were filtered against a
 	// complete target and why absence was or was not judged.
 	TargetResolutions []TargetResolutionSummary
+	// Sources is what a Slot that applied its Plans says of their pieces'
+	// sources, for Progress to keep which consumed them; nil from a Slot
+	// that says nothing of them, which leaves Progress' as they were.
+	Sources *SlotSourcesFact `json:",omitempty"`
 }
 
 // TargetResolutionSummary is one Plan's target plan resolution in one round,
@@ -4323,7 +4346,15 @@ func (request ProgressCommitRequest) Validate() error {
 				return err
 			}
 		}
+		if request.Completion.Sources != nil {
+			return errors.New("alarmd execution: query-free completion applied no Plan to say sources of")
+		}
 		return nil
+	}
+	if sources := request.Completion.Sources; sources != nil {
+		if err := sources.Validate(); err != nil {
+			return err
+		}
 	}
 	if request.Completion.Evidence != nil {
 		// A completion that came from the query path is its own evidence: it
@@ -4465,6 +4496,17 @@ type ScheduleProgress struct {
 	// and the reader that treats it as "never" is taking a lower bound.
 	LastDataSlot      EvaluationTime `json:",omitempty"`
 	EmptyRunSinceSlot EvaluationTime `json:",omitempty"`
+	// SourcesConsumed is the group's Plans that took up what their pieces'
+	// sources gave them, each by the cutover the sources were named at
+	// (ShardSourceLevels.From), by PlanKey: one listed is not read from its
+	// sources again under that cutover, whatever its own records say. Kept
+	// across commits but for a Plan whose activation no longer names those
+	// sources (SlotSourcesFact). Omitted when none, so a record without
+	// pieces is the bytes it was. A build without the field writes it back
+	// without it, and a range record leaves it out (the range decoder before
+	// it rejects it): after either, a Plan reads its sources again where its
+	// own records are gone or older than them, as before it consumed them.
+	SourcesConsumed []PlanSourcesFrom `json:",omitempty"`
 }
 
 // LastCompletionSummary is one committed round, as the commit already knew it.
@@ -4676,6 +4718,9 @@ type ProgressGapSummary struct {
 }
 
 func (progress ScheduleProgress) Validate() error {
+	if err := validatePlansSourcedFrom("consumed", progress.SourcesConsumed); err != nil {
+		return err
+	}
 	if progress.UnfinishedRange != nil {
 		if progress.UnfinishedSlot != nil || progress.UnfinishedRange.First.Contract.Slot.QueryGroup != progress.Identity.QueryGroup ||
 			progress.UnfinishedRange.First.Contract.Slot.EvaluationTime != progress.NextSlot {
@@ -5160,6 +5205,7 @@ type SlotBudgetUsage struct {
 	InputSliceShapeKeptAfterRefusal     uint64
 	InputSliceShapeRoomMadeForSize      uint64
 	InputSliceShapeDeferredForSize      uint64
+	InputSliceShapePresplitForSize      uint64
 	// InputSliceCutOn is where the dimension this Slot's starting slices
 	// were cut on came from (observability.InputSliceCutOnSources), empty
 	// for a Slot not started in slices counted.
@@ -5216,6 +5262,13 @@ type SlotBudgetUsage struct {
 	// and dwarfs what the Slot writes. It was counted under the output bytes,
 	// where it was read as output.
 	RetainedStateBytes uint64
+	// RetainedInputPeakBytes and RetainedStatePeakBytes are the most the
+	// Slot's input and its State each held at once, each at its own highest.
+	// The phases above are their shares at the Slot's peak, which a Slot
+	// applied window by window reaches after its first windows gave input
+	// back: what it needed per series is read from these (016 B9 3).
+	RetainedInputPeakBytes uint64
+	RetainedStatePeakBytes uint64
 
 	// The limits each was measured against, carried with the usage rather than
 	// looked up by the reporter. A usage without its limit is not a reading,

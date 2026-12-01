@@ -39,7 +39,7 @@ func (buckets *bucketsStub) Add(execution.QueryGroupIdentity, []execution.PlanId
 	return realtimeperiod.AddAccepted
 }
 
-func (progressStub) Progress(string, string) (map[int32]realtimeinput.PartitionProgress, bool) {
+func (progressStub) Progress(execution.QueryGroupIdentity, string, string) (map[int32]realtimeinput.PartitionProgress, bool) {
 	return nil, false
 }
 
@@ -78,7 +78,7 @@ func TestTheRealtimeSeamsAreTheOnesEachSideIsWrittenAgainst(t *testing.T) {
 		t.Fatalf("stub took %d points from four goroutines, want 4", added)
 	}
 	var progress realtimeperiod.TopicProgress = progressStub{}
-	if partitions, known := progress.Progress("cluster", "topic"); known || partitions != nil {
+	if partitions, known := progress.Progress("group", "cluster", "topic"); known || partitions != nil {
 		t.Fatalf("stub Progress = %v, %v", partitions, known)
 	}
 	var channels realtimeperiod.ChannelStates = channelsStub{}

@@ -1440,7 +1440,7 @@ func buildFixtureWithBudget(
 		Finalization: ports, Activation: ports,
 		Query: ports, Sequencer: ports, Evaluator: ports, Admission: ports, GapGuard: ports, NoData: worker.SharedNoDataStore, Hosts: worker.SharedHostBusiness,
 		Events: ports, State: ports, Progress: ports,
-		Observer: observer,
+		Observer: observer, Now: ports.clock,
 	}, budget)
 	if err != nil {
 		t.Fatalf("NewSlotExecutionCoordinator() error: %v", err)
@@ -1637,6 +1637,16 @@ type recordingPorts struct {
 	// the header is begun: the observation-only words a requirement carries,
 	// or a requirement added beside the primary.
 	shapeRequirements func([]execution.DataRequirement) []execution.DataRequirement
+	// shapeHeader, when set, shapes the header the stub query begins with.
+	shapeHeader func(*execution.InternalExecutionHeader)
+	// progressLoads counts the Progress reads made outside a commit;
+	// groupProgress is the Progress a read of a group finds, MISSING for one
+	// not listed.
+	progressLoads   int
+	progressLoadsOf map[execution.QueryGroupIdentity]int
+	groupProgress   map[execution.QueryGroupIdentity]execution.ProgressLoadResult
+	// now, when set, is the coordinator's clock.
+	now func() time.Time
 	// witness, with withheld, streams one series for every requirement other
 	// than the primary - an unfiltered witness - each on its own physical
 	// query, before the primary's empty completion.
@@ -1832,6 +1842,9 @@ func (ports *recordingPorts) Execute(ctx context.Context, request execution.Quer
 				Digest: execution.PhysicalQueryDigest("physical-" + string(requirement.RequirementID)), QueryRevision: execution.QueryRevision(requirement.LogicalQueryRef),
 			})
 		}
+	}
+	if ports.shapeHeader != nil {
+		ports.shapeHeader(&header)
 	}
 	if err := consumer.Begin(ctx, header); err != nil {
 		return execution.QueryExecutionCompletion{}, err
@@ -2511,8 +2524,24 @@ func (ports *recordingPorts) BeginSlot(_ context.Context, request execution.Prog
 	return execution.ProgressBeginResult{Status: execution.ProgressCommitted}, nil
 }
 
-func (ports *recordingPorts) LoadProgress(context.Context, execution.ProgressIdentity) (execution.ProgressLoadResult, error) {
+func (ports *recordingPorts) LoadProgress(_ context.Context, identity execution.ProgressIdentity) (execution.ProgressLoadResult, error) {
+	ports.progressLoads++
+	if ports.progressLoadsOf == nil {
+		ports.progressLoadsOf = make(map[execution.QueryGroupIdentity]int)
+	}
+	ports.progressLoadsOf[identity.QueryGroup]++
+	if load, listed := ports.groupProgress[identity.QueryGroup]; listed {
+		return load, nil
+	}
 	return execution.ProgressLoadResult{Status: execution.ProgressMissing}, nil
+}
+
+// clock is the coordinator's clock: now where a case sets it.
+func (ports *recordingPorts) clock() time.Time {
+	if ports.now != nil {
+		return ports.now()
+	}
+	return time.Now()
 }
 
 func (ports *recordingPorts) record(stage string) {

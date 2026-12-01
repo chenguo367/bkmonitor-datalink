@@ -1020,3 +1020,75 @@ func withFetch(handlers map[string]sarama.MockResponse, fetch sarama.MockRespons
 	out["FetchRequest"] = fetch
 	return out
 }
+
+// A shared reader's lag is read as the counts' snapshot is taken (016 B8 section 3): the most messages a partition is
+// behind its high watermark, and how old what a partition behind reads is - now less the Kafka timestamp of the last
+// message it read, or until one is, the time it was placed by - with the partitions furthest behind listed, the
+// furthest first. Partition 0 read up to a message written 40 s ago, 5 behind; partition 2 placed by a time 20 s ago,
+// 3 behind and none read; partition 1 caught up, written to just now, is not behind. Its end confirmed where it read
+// to, partition 0 is not behind either; a reader closed is not counted at all.
+func TestASharedReadersLagIsHowFarItsPartitionsAreBehind(t *testing.T) {
+	broker := sarama.NewMockBroker(t, 1)
+	defer broker.Close()
+	now := time.Now()
+	from := now.Add(-20 * time.Second)
+	created := now.Add(-40 * time.Second).Truncate(time.Millisecond)
+	fetch := &sarama.FetchResponse{Version: 3}
+	fetch.AddMessageWithTimestamp(innerTopic, 0, nil, sarama.ByteEncoder(readMessage(t, "k8s-1.bin")), 0, created.Add(-time.Second), 1)
+	fetch.AddMessageWithTimestamp(innerTopic, 0, nil, sarama.ByteEncoder(readMessage(t, "k8s-2.bin")), 1, created, 1)
+	fetch.AddMessageWithTimestamp(innerTopic, 1, nil, sarama.ByteEncoder(readMessage(t, "k8s-1.bin")), 0, now, 1)
+	fetch.AddError(innerTopic, 2, sarama.ErrNoError)
+	fetch.GetBlock(innerTopic, 0).HighWaterMarkOffset = 7
+	fetch.GetBlock(innerTopic, 1).HighWaterMarkOffset = 1
+	fetch.GetBlock(innerTopic, 2).HighWaterMarkOffset = 3
+	handlers := func(newest0 int64) map[string]sarama.MockResponse {
+		return map[string]sarama.MockResponse{
+			"MetadataRequest": sarama.NewMockMetadataResponse(t).SetBroker(broker.Addr(), broker.BrokerID()).
+				SetLeader(innerTopic, 0, broker.BrokerID()).SetLeader(innerTopic, 1, broker.BrokerID()).SetLeader(innerTopic, 2, broker.BrokerID()),
+			"OffsetRequest": sarama.NewMockOffsetResponse(t).SetVersion(1).
+				SetOffset(innerTopic, 0, from.UnixMilli(), 0).SetOffset(innerTopic, 0, sarama.OffsetNewest, newest0).SetOffset(innerTopic, 0, sarama.OffsetOldest, 0).
+				SetOffset(innerTopic, 1, from.UnixMilli(), 0).SetOffset(innerTopic, 1, sarama.OffsetNewest, 1).SetOffset(innerTopic, 1, sarama.OffsetOldest, 0).
+				SetOffset(innerTopic, 2, from.UnixMilli(), 0).SetOffset(innerTopic, 2, sarama.OffsetNewest, 3).SetOffset(innerTopic, 2, sarama.OffsetOldest, 0),
+			"FetchRequest": sarama.NewMockWrapper(fetch),
+		}
+	}
+	broker.SetHandlerByMap(handlers(7))
+	counts := realtimeinput.NewCounts()
+	got := &collector{}
+	reader, err := realtimeinput.NewReader(plaintext(broker), "alarmd", innerTopic, func() time.Time { return from }, got.handle, counts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = reader.Close()
+		}
+	})
+	got.waitFor(t, 3)
+	snapshot := counts.Snapshot()
+	taken := time.Since(now).Seconds()
+	if snapshot.LagMessages != 5 || snapshot.LagSeconds < 40 || snapshot.LagSeconds > 41+taken {
+		t.Fatalf("lag %d messages, %.1f s; want 5 messages and the 40 s since partition 0's last message", snapshot.LagMessages, snapshot.LagSeconds)
+	}
+	if len(snapshot.Lagging) != 2 || snapshot.Lagging[0].Partition != 0 || snapshot.Lagging[0].Messages != 5 ||
+		snapshot.Lagging[1].Partition != 2 || snapshot.Lagging[1].Messages != 3 || snapshot.Lagging[1].Seconds < 20 ||
+		snapshot.Lagging[1].Seconds > 21+taken || snapshot.Lagging[0].Topic != innerTopic {
+		t.Fatalf("lagging %+v, want partition 0 then partition 2, the 20 s since it was placed; partition 1 caught up not listed", snapshot.Lagging)
+	}
+	broker.SetHandlerByMap(handlers(2))
+	if err := reader.RefreshPartitions(); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := counts.Snapshot(); len(snapshot.Lagging) != 1 || snapshot.Lagging[0].Partition != 2 || snapshot.LagMessages != 3 {
+		t.Fatalf("after partition 0's end was confirmed where it read to: lagging %+v, %d messages; want partition 2 alone",
+			snapshot.Lagging, snapshot.LagMessages)
+	}
+	closed = true
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot := counts.Snapshot(); snapshot.LagMessages != 0 || snapshot.LagSeconds != 0 || len(snapshot.Lagging) != 0 {
+		t.Fatalf("a closed reader: lag %d messages, %.1f s, lagging %+v; want none", snapshot.LagMessages, snapshot.LagSeconds, snapshot.Lagging)
+	}
+}

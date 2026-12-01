@@ -91,6 +91,25 @@ func runSteadyRound(t *testing.T, fixture *cutoverStallFixture, round int, read 
 	return delta, len(fixture.events.snapshot()) == sent
 }
 
+// settledFenceChecks waits until checks - the ownership fence scripts sent -
+// has not moved for two of the effective-time maintenance's ticks. The
+// maintenance steps every second on the real clock and, once a Query Group's
+// lease moved since it last read its Plans, opens a run with a fence check
+// and checks again before it closes; a round's fallback to the store moves
+// the lease. Its checks are its own, not a Runner's: a case counting the
+// rounds' checks starts once it has caught up.
+func settledFenceChecks(t *testing.T, checks func() float64) {
+	t.Helper()
+	last, since := checks(), time.Now()
+	testwait.Until(t, "no ownership fence check for two ticks of the effective-time maintenance", func() bool {
+		if now := checks(); now != last {
+			last, since = now, time.Now()
+			return false
+		}
+		return time.Since(since) >= 2*time.Second
+	})
+}
+
 // localChecksSaid is every cell of the Runner's ownership check counter that
 // is not zero, for a failure to say why the attempts went to the store.
 func localChecksSaid(reading scriptReading) string {
@@ -122,7 +141,11 @@ func localCheckReading(reading scriptReading, outcome, reason string) func() flo
 //
 // The production bundle against Redis, its control leader publishing the
 // view the worker installs; the rounds run one by one on the fixture's
-// clock, so every script the round sends is the round's.
+// clock, so every script the round sends is the round's - once the
+// effective-time maintenance has caught up with the lease the first rounds
+// moved (settledFenceChecks): its own two checks, at a tick of the real
+// clock, land in whichever round runs then, under the race detector most
+// runs a steady one.
 func TestASteadyRoundAsksTheStoreNothingAboutItsOwnership(t *testing.T) {
 	fixture := startLocalLeaseFixture(t)
 	reading := scriptReading{t, fixture.recorder}
@@ -137,6 +160,9 @@ func TestASteadyRoundAsksTheStoreNothingAboutItsOwnership(t *testing.T) {
 		delta, quiet := runSteadyRound(t, fixture, round, read)
 		// The first rounds settle the Query Group's markers; a round that
 		// sent events wrote what the fence check before it guards.
+		if round == 3 {
+			settledFenceChecks(t, read["checks"])
+		}
 		if round <= 3 || !quiet {
 			continue
 		}
@@ -173,6 +199,9 @@ func TestARoundAfterAWritesFenceRefusedTheLeaseAsksTheStore(t *testing.T) {
 	if !admitted {
 		t.Fatalf("fixture: no round was admitted locally, so none can be refused after one; checks:%s", localChecksSaid(reading))
 	}
+	// The maintenance caught up with the lease first: a check of its own in
+	// the round after the refusal is not the Runner's.
+	settledFenceChecks(t, checks)
 	// Another owner's token on the lease: the store's word, not the view's.
 	keys, err := fixture.redisClient.Keys(ctx, "*{"+ownership.ControlHashTag(fixture.queryGroup)+"}:ownership").Result()
 	if err != nil || len(keys) != 1 {

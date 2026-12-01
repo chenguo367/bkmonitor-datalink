@@ -364,6 +364,13 @@ func (compiler *LegacyPrimaryQueryCompiler) compilePrimaryQueryConfigs(source Pr
 	if err != nil {
 		return execution.QueryPlanFacts{}, queryConfigRejected("QUERY_NORMALIZATION_INVALID", err)
 	}
+	if len(configs) == 1 && configs[0].AggMethod == "REAL_TIME" && metricQuerySource(configs[0].DataSourceLabel, configs[0].DataTypeLabel) &&
+		len(identityFields) == 0 && source.IdentityFields == nil {
+		// A REAL_TIME item of no agg_dimension is a series per label set, as the platform's realtime access reads it
+		// and as its realtime input is projected: every label is a dimension, but those it leaves out.
+		normalization.DatasetContract.DynamicDimensions = true
+		normalization.DatasetContract.DynamicDimensionsExclude = append([]string(nil), realTimeDimensionsExcluded...)
+	}
 	delayUnit := stepSeconds
 	sliding := source.DetectStepSeconds > 0
 	if sliding {
@@ -1132,6 +1139,14 @@ func typedFunctionScalar(raw json.RawMessage, kind execution.QueryScalarKind) (e
 		return execution.QueryScalar{}, errors.New("unsupported function parameter kind")
 	}
 }
+
+// realTimeDimensionsExcluded are the labels a REAL_TIME item of no agg_dimension leaves out of a series' dimensions and
+// identity, sorted: __name__, db and result_table_id, which VictoriaMetrics adds to a series and an unaggregated query
+// returns among its group keys, while the item's realtime input is projected to VictoriaMetrics' labels less them; and
+// bk_cmdb_level and bk_supplier_id, which the platform's realtime access leaves out of a REAL_TIME item's dimensions
+// (bkmonitor alarm_backends/service/access/data/processor.py, AccessRealTimeDataProcess). One list, read by every
+// provider of the item from its dataset contract.
+var realTimeDimensionsExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 
 func buildLegacyUQNormalization(identityFields []string) (execution.DatasetNormalizationSpec, error) {
 	schemaFacts := struct {

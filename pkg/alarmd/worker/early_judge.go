@@ -53,6 +53,13 @@ type EarlyJudgeConfig struct {
 	Evaluator   EarlyEvaluator
 	Delivery    EarlyDelivery
 	FrozenPlans EarlyFrozenPlans
+	// ObserveSlotRead hears how the Slot of each point's period was come by
+	// (observability.RealtimeEarlySlotReadResults): read from the store, or
+	// kept. A group's period is read about once a period, more often while
+	// its Plans are frozen with revisions newer than its Slots' came with.
+	// It does not tell a judge shown no contract from one shown them: a
+	// group never shown one takes its first read as confirmed.
+	ObserveSlotRead func(result string)
 	// Now is the decision's clock; zero is time.Now.
 	Now func() time.Time
 }
@@ -70,8 +77,104 @@ type EarlyJudge struct {
 	mu sync.Mutex
 	// frozen is the Slot of each group's period, read once a period: kept
 	// while the period is the group's latest asked of, let go of as a later
-	// one is.
+	// one is, or as a Slot of the group is read with other revisions than it
+	// (SlotContract).
 	frozen map[execution.QueryGroupIdentity]earlyPeriodSlot
+	// shown is the revisions of each group's latest Slot read (SlotContract),
+	// and epoch how many times they changed: a period's Slot read with
+	// others is kept unconfirmed, and one read as they changed not at all.
+	// forgets is how many times a group was forgotten: a period's Slot read
+	// as one was is not kept, whichever it was.
+	shown   map[execution.QueryGroupIdentity]shownSlot
+	epoch   map[execution.QueryGroupIdentity]uint64
+	forgets uint64
+	// consumed is which of each group's Plans consumed their pieces' sources,
+	// read at most once a period, for a piece's points to be judged under
+	// what its sources give it (takeUpPieceGaps). Kept past a Slot's commit
+	// within the period: a Plan the Slot recorded as consumed had written its
+	// own marker first, which a point reads afresh and finds newer than its
+	// sources, or had no hole to carry.
+	consumed map[execution.QueryGroupIdentity]earlyConsumed
+}
+
+// earlyConsumed is which of a group's Plans consumed their pieces' sources,
+// as its Progress said them for the period of the Slot at at.
+type earlyConsumed struct {
+	at    execution.EvaluationTime
+	plans map[execution.PlanKey]execution.EvaluationTime
+}
+
+// shownSlot is the revisions of a group's latest Slot read, and the Slot's
+// evaluation time.
+type shownSlot struct {
+	revisions contractRevisions
+	at        execution.EvaluationTime
+}
+
+// earlyUnconfirmedFor is how long a group's period's Slot read with other
+// revisions than its Slot read last is shared by the group's points before
+// it is read again, no Slot of the group having come with them: a group
+// every series of which crosses as its strategy changes reads its store a
+// few times a period, not once a series crossing.
+const earlyUnconfirmedFor = 5 * time.Second
+
+// contractRevisions is what of a frozen contract a group's Plans are frozen
+// by beside its Slot: its snapshot, query and schedule revisions.
+type contractRevisions struct {
+	snapshot execution.SnapshotRevision
+	query    execution.QueryRevision
+	schedule execution.ScheduleRevision
+}
+
+func revisionsOf(contract execution.FrozenExecutionContractRef) contractRevisions {
+	return contractRevisions{snapshot: contract.SnapshotRevision, query: contract.QueryRevision, schedule: contract.ScheduleRevision}
+}
+
+// SlotContract is shown a Slot of queryGroup's as it is read: its frozen
+// contract (016 B6 section 7b). Read with other snapshot, query or schedule
+// revisions than the Slot of the group's period kept, the group's Plans may
+// be judged otherwise: the Slot kept is let go of, and the group's next
+// point reads its period's Slot again. Until a Slot of the group is read
+// with the revisions a period's Slot is read with, that read is not kept: a
+// read made as the revisions changed may be of the ones before, and one of
+// newer revisions than the group's Slots yet is read again each point until
+// one of them is read with them. A Slot from before the latest one shown -
+// a backlog taken over, an old window run again - is of revisions no newer
+// than it, and of none of the period's: it changes nothing.
+func (judge *EarlyJudge) SlotContract(queryGroup execution.QueryGroupIdentity, contract execution.FrozenExecutionContractRef) {
+	revisions := revisionsOf(contract)
+	judge.mu.Lock()
+	defer judge.mu.Unlock()
+	shown, read := judge.shown[queryGroup]
+	if read && contract.Slot.EvaluationTime < shown.at {
+		return
+	}
+	if !read || shown.revisions != revisions {
+		judge.epoch[queryGroup]++
+	}
+	judge.shown[queryGroup] = shownSlot{revisions: revisions, at: contract.Slot.EvaluationTime}
+	slot, kept := judge.frozen[queryGroup]
+	switch {
+	case !kept:
+	case revisionsOf(slot.contract) != revisions:
+		delete(judge.frozen, queryGroup)
+	case !slot.confirmed:
+		// Read with the revisions a Slot of the group has come with now.
+		slot.confirmed = true
+		judge.frozen[queryGroup] = slot
+	}
+}
+
+// Forget lets go of what the judge keeps of queryGroup, a group let go
+// of: its period's Slot and the revisions its Slots were read with, and a
+// period's Slot read as it is.
+func (judge *EarlyJudge) Forget(queryGroup execution.QueryGroupIdentity) {
+	judge.mu.Lock()
+	defer judge.mu.Unlock()
+	judge.forgets++
+	delete(judge.frozen, queryGroup)
+	delete(judge.shown, queryGroup)
+	delete(judge.epoch, queryGroup)
 }
 
 // earlyPeriodSlot is the Slot that reads one period of a group.
@@ -79,6 +182,10 @@ type earlyPeriodSlot struct {
 	start    int64
 	contract execution.FrozenExecutionContractRef
 	plan     access.FrozenPlan
+	// confirmed says it was read with the revisions the group's Slot read
+	// last was, or before any was; unconfirmed, it is shared until until.
+	confirmed bool
+	until     time.Time
 }
 
 var _ realtimeperiod.EarlyJudge = (*EarlyJudge)(nil)
@@ -92,7 +199,8 @@ func NewEarlyJudge(coordinator *SlotExecutionCoordinator, config EarlyJudgeConfi
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	return &EarlyJudge{coordinator: coordinator, config: config, frozen: make(map[execution.QueryGroupIdentity]earlyPeriodSlot)}, nil
+	return &EarlyJudge{coordinator: coordinator, config: config, frozen: make(map[execution.QueryGroupIdentity]earlyPeriodSlot),
+		shown: make(map[execution.QueryGroupIdentity]shownSlot), epoch: make(map[execution.QueryGroupIdentity]uint64)}, nil
 }
 
 // earlyNotWritten is a verdict writing nothing, for reason.
@@ -233,23 +341,43 @@ func (judge *EarlyJudge) JudgeEarly(ctx context.Context, request realtimeperiod.
 // periodSlot is the Slot that reads the group's period starting at start:
 // read once a period, the group's latest asked of kept.
 func (judge *EarlyJudge) periodSlot(ctx context.Context, queryGroup execution.QueryGroupIdentity, start int64) (earlyPeriodSlot, error) {
+	now := judge.config.Now()
 	judge.mu.Lock()
 	slot, kept := judge.frozen[queryGroup]
+	epoch, forgets := judge.epoch[queryGroup], judge.forgets
 	judge.mu.Unlock()
-	if kept && slot.start == start {
+	if kept && slot.start == start && (slot.confirmed || now.Before(slot.until)) {
+		judge.observeSlotRead(observability.RealtimeEarlySlotKept)
 		return slot, nil
 	}
+	judge.observeSlotRead(observability.RealtimeEarlySlotRead)
 	_, contractRef, frozen, err := judge.config.FrozenPlans(ctx, queryGroup, start)
 	if err != nil {
 		return earlyPeriodSlot{}, err
 	}
 	slot = earlyPeriodSlot{start: start, contract: contractRef, plan: frozen}
 	judge.mu.Lock()
+	defer judge.mu.Unlock()
+	// Read as a Slot of the group came with other revisions: perhaps of the
+	// ones before, and not kept.
+	if judge.epoch[queryGroup] != epoch || judge.forgets != forgets {
+		return slot, nil
+	}
+	shown, read := judge.shown[queryGroup]
+	slot.confirmed = !read || shown.revisions == revisionsOf(contractRef)
+	if !slot.confirmed {
+		slot.until = now.Add(earlyUnconfirmedFor)
+	}
 	if kept := judge.frozen[queryGroup]; kept.start <= start {
 		judge.frozen[queryGroup] = slot
 	}
-	judge.mu.Unlock()
 	return slot, nil
+}
+
+func (judge *EarlyJudge) observeSlotRead(result string) {
+	if judge.config.ObserveSlotRead != nil {
+		judge.config.ObserveSlotRead(result)
+	}
 }
 
 // earlySettlement is whether a Plan's activation lets its Slot write it and
@@ -289,6 +417,21 @@ func (judge *EarlyJudge) activationSettled(ctx context.Context, header execution
 	}
 	if err != nil {
 		return earlySettlement{}, err
+	}
+	// A piece's point stands under what its sources give it, as the Slot's
+	// stream has it (loadGaps); the judgment reads, and records nothing.
+	// Its reads are the Slot's to count, not the judgment's: each point
+	// reads them again.
+	if gaps, err = takeUpPieceGaps(ctx, header.Contract, plans, items, gaps, pieceSourceReads{
+		consumed: judge.consumedOf(header.Contract.Slot), load: judge.coordinator.ports.GapGuard.LoadGaps,
+		progress: judge.sourceProgress, now: judge.config.Now}); err != nil {
+		return earlySettlement{}, err
+	}
+	// A piece waiting for its sources to settle writes no early event: the
+	// point is its Slot's to judge once they do.
+	if marker, found := gaps.Find(due.GapIdentity()); found && marker.Status == execution.GapUnavailable &&
+		marker.ReasonCode == execution.ReasonCode(contract.ReasonPieceSourceUnsettled) {
+		return earlySettlement{}, nil
 	}
 	forced := unsatisfiedForcedWarmingActivations(activations, gaps, changed)
 	if still, _ := firstSeenActivations(forced, gaps, nil); len(still.Facts) != 0 {
@@ -420,3 +563,39 @@ func (read *earlyRead) ConsumeSeries(_ context.Context, batch execution.SeriesEx
 func (read *earlyRead) ResolvedTargets() execution.TargetMemberships { return read.targets }
 
 func (read *earlyRead) ResolvedScopeGroups() execution.ScopeGroupMemberships { return read.scopeGroups }
+
+// consumedOf reads which of slot's group's Plans consumed their pieces'
+// sources, from its Progress, once for slot's period.
+func (judge *EarlyJudge) consumedOf(slot execution.SlotIdentity) consumedReader {
+	return func(ctx context.Context) (map[execution.PlanKey]execution.EvaluationTime, error) {
+		judge.mu.Lock()
+		cached, read := judge.consumed[slot.QueryGroup]
+		judge.mu.Unlock()
+		if read && cached.at == slot.EvaluationTime {
+			return cached.plans, nil
+		}
+		load, err := judge.coordinator.ports.Progress.LoadProgress(ctx, execution.ProgressIdentity{QueryGroup: slot.QueryGroup})
+		if err != nil {
+			return nil, err
+		}
+		plans := make(map[execution.PlanKey]execution.EvaluationTime)
+		if load.Progress != nil {
+			for _, plan := range load.Progress.SourcesConsumed {
+				plans[plan.Plan] = plan.From
+			}
+		}
+		judge.mu.Lock()
+		if judge.consumed == nil {
+			judge.consumed = make(map[execution.QueryGroupIdentity]earlyConsumed)
+		}
+		judge.consumed[slot.QueryGroup] = earlyConsumed{at: slot.EvaluationTime, plans: plans}
+		judge.mu.Unlock()
+		return plans, nil
+	}
+}
+
+// sourceProgress reads a source group's Progress, for a piece's point to know
+// whether its sources settled.
+func (judge *EarlyJudge) sourceProgress(ctx context.Context, group execution.QueryGroupIdentity) (execution.ProgressLoadResult, error) {
+	return judge.coordinator.ports.Progress.LoadProgress(ctx, execution.ProgressIdentity{QueryGroup: group})
+}

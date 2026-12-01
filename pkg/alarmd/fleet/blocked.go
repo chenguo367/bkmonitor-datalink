@@ -200,6 +200,9 @@ var failureFacets = map[string]facets{
 
 	// The stores and infrastructure this deployment depends on.
 	"REDIS_UNAVAILABLE": {StageCommit, ClassUnavailable, DependencyRedis},
+	// A piece's Plan put off for the group it was re-cut from to land the
+	// Slot it had in flight, a wait bounded by that Slot's deadline (016 B9).
+	"PIECE_SOURCE_UNSETTLED": {StageConfig, ClassUnavailable, ""},
 	// Deliberately not a dependency. The store answered every other caller on
 	// the same connection that second; what ran out was the time this process
 	// gave one of its own reads. Attributing it to Redis is what sent an

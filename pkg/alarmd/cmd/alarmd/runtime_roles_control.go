@@ -230,7 +230,7 @@ func openProductionControlRoleBundle(
 	if err != nil {
 		return nil, err
 	}
-	eligibility, err := scheduler.NewStaticWorkerEligibility(compatibility)
+	eligibility, err := phaseTwoWorkerEligibility(compatibility, core.RealtimePlacement, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +240,8 @@ func openProductionControlRoleBundle(
 	}
 	assignments.WithTimelineRevisions(core.Repository)
 	controlOwnership, err := newProductionPhaseTwoOwnership(productionPhaseTwoOwnershipDependencies{
-		Roles: cfg.EffectiveRoles(), Store: core.Ownership, WorkerID: cfg.PhaseTwo.Worker.ID, SegmentSkip: cfg.PhaseTwo.Control.SegmentSkip, MultiDetect: core.MultiDetect,
+		Roles: cfg.EffectiveRoles(), Store: core.Ownership, WorkerID: cfg.PhaseTwo.Worker.ID, SegmentSkip: cfg.PhaseTwo.Control.SegmentSkip, ReadyWorkers: core.ReadyWorkers,
+		RealtimePlacement: core.RealtimePlacement, RealtimeGroups: currentRealtimeGroups(core.Repository),
 		Catalog: core.Catalog, Progress: core.Progress, Now: external.Now, Observer: observer,
 		ControlLeaderTTL: cfg.PhaseTwo.Ownership.ControlLeaderTTL.Duration(), Reconcile: assignments, Activations: core.Repository,
 		LeaseTTL: cfg.PhaseTwo.Ownership.LeaseTTL.Duration(), ReconcileInterval: cfg.PhaseTwo.Control.ReconcileInterval.Duration(),
@@ -262,6 +263,9 @@ func openProductionControlRoleBundle(
 	}
 	fleetStore.Meter(recorder)
 	operatorFleetLoads(fleetStore, observationMemory)
+	// The source round splits realtime groups by their current owners'
+	// readings (016 B9 section 11, 3c).
+	core.RealtimeInput.withSeriesPlans(fleetStore, core.ReadyWorkers.currentOwners, recorder.ObserveRealtimeSeriesPlanRead)
 	// A control process is the preferred candidate: it plans the lookback.
 	controlOwnership.WithLookbackPlanner(fleetStore, true, recorder)
 	service, err := fleet.NewService(controlPlaneExpectation{repository: core.Repository}, registryReplicas{store: core.Ownership},

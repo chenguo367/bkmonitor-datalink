@@ -20,8 +20,9 @@ import (
 // The content of an item detected over several inputs words each input as
 // its shown name, value and unit, in the order the item lists them, joined
 // by 且, then the time and the window (015 F1 section 7); without a version 2
-// snapshot - the item's dropped for size, or one query's event - its values
-// are named by their references as any event's are.
+// snapshot - the item's could not name its inputs or could not be encoded, or
+// one query's event - its values are named by their references as any
+// event's are.
 func TestTheContentOfAnItemDetectedOverSeveralInputsWordsEachInput(t *testing.T) {
 	snapshot := json.RawMessage(`{"version":2,"inputs":{` +
 		`"mem":{"state":"SUCCESS","value":86.000000,"unit":"percent","hit":true,"display_name":"内存 limit 使用率"},` +

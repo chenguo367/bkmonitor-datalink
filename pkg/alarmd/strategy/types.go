@@ -619,6 +619,7 @@ type CompiledPlan struct {
 	datasetDigest    string
 	targetScope      *contract.TargetScopeV2
 	targetPlan       *contract.TargetPlanV1
+	realtime         *contract.RealtimeItemV2
 	noData           *contract.NoDataConfigV1
 	noDataLevel      *CompiledLevel
 	globalBusiness   bool
@@ -745,6 +746,17 @@ func (p *CompiledPlan) TargetScope() *contract.TargetScopeV2 {
 		return nil
 	}
 	return p.targetScope
+}
+
+// Realtime is the Plan's realtime part (contract.EvaluationPlanV2.Realtime):
+// the metric its points are filed under and the condition groups their
+// series are judged by. Nil for a queried Plan. It is a copy: a view cannot
+// mutate the frozen Plan.
+func (p *CompiledPlan) Realtime() *contract.RealtimeItemV2 {
+	if p == nil {
+		return nil
+	}
+	return cloneRealtimeItem(p.realtime)
 }
 
 // TargetPlan is the target's second frozen form, for a Plan compiled from a

@@ -77,23 +77,44 @@ type HeldPlan struct {
 }
 
 // heldRevisionDomain is the digest domain of a held revision (HeldRevision).
-const heldRevisionDomain = "alarmd-realtime-held-revision-v1"
+const heldRevisionDomain = "alarmd-realtime-held-revision-v2"
 
-// HeldRevision is the revision a Plan is held at (HeldPlan.Revision): its levels' detection fingerprints in the Plan's
-// order - what a point's crossings are judged by, and in that order its records keep them - so a Plan held again whose
-// thresholds moved, or whose levels changed, is held at another revision and lets go of the records its old levels
-// chose (016 B6). Its trigger is not in it, nor its state's compatibility, which closes over the trigger too: a point's
-// crossing does not turn on either, and an edit to them alone leaves the records good. The frozen Plan's PlanRevision is
-// not on the object path, and is not this.
+// heldRevisionInput is what a held revision is the digest of.
+type heldRevisionInput struct {
+	Detections []string          `json:"detections"`
+	Realtime   *heldRealtimePart `json:"realtime,omitempty"`
+}
+
+// heldRealtimePart is what of a Plan's realtime part chooses the points filed for it.
+type heldRealtimePart struct {
+	Metric     string                           `json:"metric"`
+	Conditions [][]contract.RealtimeConditionV2 `json:"conditions,omitempty"`
+}
+
+// HeldRevision is the revision a Plan is held at (HeldPlan.Revision): what chooses the records it keeps. Its levels'
+// detection fingerprints in the Plan's order - what a point's crossings are judged by, and in that order its records
+// keep them - and its realtime part's metric and condition groups, which choose the points filed for it and are judged
+// on the point stream only, never again as its period closes (016 B6). A Plan held again whose thresholds
+// moved, whose levels changed, or whose metric or conditions changed is held at another revision and lets go of the
+// records its old revision chose. Its trigger is not in it, nor its state's compatibility, which closes over the trigger
+// too: a point's crossing does not turn on either, and an edit to them alone leaves the records good. Nor is its target:
+// the Slot judges it again as it delivers the period. The frozen Plan's PlanRevision is not on the object path, and is
+// not this.
 func HeldRevision(compiled *strategy.CompiledPlan) (string, error) {
 	if compiled == nil {
 		return "", errors.New("alarmd realtimeperiod: a held revision is a compiled Plan's")
 	}
-	detections := make([]string, 0, compiled.Levels().Len())
+	input := heldRevisionInput{Detections: make([]string, 0, compiled.Levels().Len())}
 	for _, level := range compiled.Levels().All() {
-		detections = append(detections, level.Fingerprints().Detect)
+		input.Detections = append(input.Detections, level.Fingerprints().Detect)
 	}
-	return contract.DeriveCanonicalDigestV2(heldRevisionDomain, detections)
+	if item := compiled.Realtime(); item != nil {
+		input.Realtime = &heldRealtimePart{Metric: item.Metric}
+		if len(item.Conditions) > 0 {
+			input.Realtime.Conditions = item.Conditions
+		}
+	}
+	return contract.DeriveCanonicalDigestV2(heldRevisionDomain, input)
 }
 
 // own says the Plan's compiled Plan and facts are its own: compiled for its
@@ -162,6 +183,9 @@ type PeriodInput struct {
 	// Plans reading it whole: none for a Plan that reads it whole.
 	PlanPartial map[execution.PlanIdentity]string
 	Records     map[execution.PlanIdentity][]PeriodRecord
+	// LatestCreateTimeMs is the latest Kafka timestamp of the points filed in the period, zero when none is known: the
+	// close path's latency is counted from it (016 B8 section 4).
+	LatestCreateTimeMs int64
 }
 
 // EarlyPoint is a point first of its series in its period to cross a level
@@ -218,10 +242,20 @@ type PeriodBuckets struct {
 // periods handed over and not yet committed, and the periods begun before
 // a Plan was held anew or with another revision, which it reads PARTIAL.
 type groupBuckets struct {
-	mu              sync.Mutex
-	plans           map[execution.PlanIdentity]HeldPlan
-	share           uint64
-	held            uint64
+	mu    sync.Mutex
+	plans map[execution.PlanIdentity]HeldPlan
+	share uint64
+	held  uint64
+	// seriesPlanBound bounds the (series, Plan) records each period files
+	// (WithSeriesPlanBound), read as a series enters a period; nil bounds
+	// the group by its share of bytes alone.
+	seriesPlanBound func() uint64
+	// observed are the (series, Plan) records the group's last periods
+	// handed over filed and refused, observedNext the slot the next one
+	// takes, observedCount how many are kept (SeriesPlansObserved).
+	observed        [seriesPlansObservedPeriods]uint64
+	observedNext    int
+	observedCount   int
 	committedBefore int64
 	// committedThrough is past the latest period a Slot said committed
 	// (Commit): what the early writer judges a point's open periods from,
@@ -246,9 +280,17 @@ type planPartialMark struct {
 // PARTIAL, why a Plan reads it PARTIAL of its own, and its series by
 // identity.
 type periodBucket struct {
+	// seriesPlans are the (series, Plan) records the period's series file,
+	// one for each Plan each series entered it judged for
+	// (WithSeriesPlanBound); refused every (series, Plan) it refused, once
+	// each (SeriesPlansObserved), nil while it refused none.
+	seriesPlans uint64
+	refused     *distinctCount
 	partial     string
 	planPartial map[execution.PlanIdentity]string
 	series      map[string]*seriesPeriod
+	// latestCreateMs is the latest Kafka timestamp of the points filed in the period (PeriodInput.LatestCreateTimeMs).
+	latestCreateMs int64
 }
 
 // seriesPeriod is one series in one period: its metric and labels, and
@@ -257,6 +299,8 @@ type seriesPeriod struct {
 	metric string
 	labels []realtimeinput.Label
 	plans  map[execution.PlanIdentity]*planRecord
+	// seriesPlans is the series' part of its period's records.
+	seriesPlans uint64
 }
 
 // planRecord is a Plan's record of a series in a period: its first point
@@ -292,6 +336,33 @@ func NewPeriodBuckets(config BucketsConfig) *PeriodBuckets {
 		observeEarly: config.ObserveEarly}
 }
 
+// HoldOption is a bound a Hold takes beside its share of bytes.
+type HoldOption func(*holdOptions)
+
+type holdOptions struct {
+	seriesPlanBound func() uint64
+}
+
+// WithSeriesPlanBound bounds the (series, Plan) records each period of a
+// held group files: a series entering a period is over_quota, every Plan's
+// record of it together, when the period's records with its own - one for
+// each Plan it is judged for - would pass bound. A Slot reads a period's
+// records, and bound is how many of them its share fits (016 B9 section 3),
+// so the bucket takes no more than the Slot can read, whichever Plans read
+// which metric. bound is read as each series enters a period, since it
+// moves as the worker measures what a Slot holds, and each period counts
+// its own: a series the group already holds enters each period anew, so a
+// bound that shrinks refuses it from the next period, which reads PARTIAL,
+// and a group whose series turn over is not held to the records of two
+// periods at once. Which series a period refuses is which came last. bound
+// must not call back into the buckets; zero takes none. A Hold without it
+// bounds the group by its share of bytes alone.
+func WithSeriesPlanBound(bound func() uint64) HoldOption {
+	return func(options *holdOptions) {
+		options.seriesPlanBound = bound
+	}
+}
+
 // Hold holds queryGroup with plans and a share of shareBytes, as the worker
 // takes it. Each Plan comes with its compiled Plan and facts, its own, and
 // a Plan of another revision with those of that revision; a Plan without
@@ -312,7 +383,7 @@ func NewPeriodBuckets(config BucketsConfig) *PeriodBuckets {
 // its takeover, which the replay from uncommittedFrom covers: it marks
 // nothing.
 func (buckets *PeriodBuckets) Hold(queryGroup execution.QueryGroupIdentity, plans []HeldPlan, shareBytes uint64,
-	uncommittedFrom time.Time) error {
+	uncommittedFrom time.Time, options ...HoldOption) error {
 	if queryGroup == "" {
 		return errors.New("alarmd realtimeperiod: a held group needs its identity")
 	}
@@ -357,6 +428,11 @@ func (buckets *PeriodBuckets) Hold(queryGroup execution.QueryGroupIdentity, plan
 		}
 	}
 	group.plans, group.share = held, shareBytes
+	var bound holdOptions
+	for _, option := range options {
+		option(&bound)
+	}
+	group.seriesPlanBound = bound.seriesPlanBound
 	if !uncommittedFrom.IsZero() {
 		group.committedBefore = max(group.committedBefore, uncommittedFrom.Unix())
 		for start := range group.taken {
@@ -446,15 +522,26 @@ func (buckets *PeriodBuckets) Add(queryGroup execution.QueryGroupIdentity, plans
 		for _, plan := range judged {
 			cost += recordBytes(plan.Levels)
 		}
-		if group.series[identity] == 0 && group.held+cost > group.share {
+		// A series entering the period files one record for each Plan it is
+		// judged for, every one of them or none (WithSeriesPlanBound).
+		overBound := group.seriesPlanBound != nil && period.seriesPlans+uint64(len(judged)) > group.seriesPlanBound()
+		if (group.series[identity] == 0 && group.held+cost > group.share) || overBound {
+			if period.refused == nil {
+				period.refused = &distinctCount{}
+			}
+			for _, plan := range judged {
+				period.refused.add(identity + "\x00" + plan.Identity.TenantID + "\x00" + plan.Identity.BusinessID + "\x00" +
+					plan.Identity.StrategyID)
+			}
 			if period.partial == "" {
 				period.partial = PeriodPartialOverQuota
 			}
 			return AddOverQuota
 		}
 		series = &seriesPeriod{metric: point.Metric, labels: slices.Clone(point.Labels),
-			plans: make(map[execution.PlanIdentity]*planRecord, len(judged))}
+			plans: make(map[execution.PlanIdentity]*planRecord, len(judged)), seriesPlans: uint64(len(judged))}
 		period.series[identity] = series
+		period.seriesPlans += series.seriesPlans
 		if group.series[identity] == 0 {
 			group.held += uint64(len(identity)) + seriesEntryBytes
 		}
@@ -494,6 +581,7 @@ func (buckets *PeriodBuckets) Add(queryGroup execution.QueryGroupIdentity, plans
 	}
 	switch {
 	case filed:
+		period.latestCreateMs = max(period.latestCreateMs, point.CreateTimeMs)
 		return AddAccepted
 	case revised:
 		return AddPlanRevised
@@ -526,13 +614,19 @@ func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, peri
 	group.closedBefore = periodStart + int64(execution.RealtimePeriodSeconds)
 	input := PeriodInput{Start: periodStart, Records: map[execution.PlanIdentity][]PeriodRecord{}}
 	var own map[execution.PlanIdentity]string
+	observed := uint64(0)
 	for start, period := range group.periods {
 		if start > periodStart {
 			continue
 		}
 		if start == periodStart {
+			observed = period.seriesPlans
+			if period.refused != nil {
+				observed += period.refused.estimate()
+			}
 			input.Partial = period.partial
 			input.Records = period.records()
+			input.LatestCreateTimeMs = period.latestCreateMs
 			own = period.planPartial
 		} else {
 			buckets.passedOver.Add(1)
@@ -548,6 +642,11 @@ func (buckets *PeriodBuckets) Take(queryGroup execution.QueryGroupIdentity, peri
 		}
 		delete(group.periods, start)
 	}
+	// What the period handed over filed and refused, nothing for a period
+	// no point came to.
+	group.observed[group.observedNext] = observed
+	group.observedNext = (group.observedNext + 1) % seriesPlansObservedPeriods
+	group.observedCount = min(group.observedCount+1, seriesPlansObservedPeriods)
 	for plan := range group.plans {
 		reason := own[plan]
 		if mark, marked := group.planPartial[plan]; reason == "" && marked && periodStart < mark.before {
@@ -628,6 +727,50 @@ func (buckets *PeriodBuckets) metricOf(queryGroup execution.QueryGroupIdentity, 
 	return group.plans[plan].Metric
 }
 
+// seriesPlansObservedPeriods is how many of a group's last periods
+// SeriesPlansObserved is the most of (016 B9 section 4).
+const seriesPlansObservedPeriods = 10
+
+// SeriesPlansObserved is the most (series, Plan) records the group's last
+// periods handed over filed or refused - Σ, the records a Slot would read
+// had nothing been refused (016 B9 section 11, 3a): taken in a period, its
+// records; refused, every (series, Plan) its points came for, counted once
+// however many came, estimated. False for a group that handed over no period
+// yet.
+func (buckets *PeriodBuckets) SeriesPlansObserved(queryGroup execution.QueryGroupIdentity) (uint64, bool) {
+	buckets.mu.Lock()
+	group := buckets.groups[queryGroup]
+	buckets.mu.Unlock()
+	if group == nil {
+		return 0, false
+	}
+	group.mu.Lock()
+	defer group.mu.Unlock()
+	most := uint64(0)
+	for index := range group.observedCount {
+		most = max(most, group.observed[index])
+	}
+	return most, group.observedCount > 0
+}
+
+// SeriesPlansObservedByGroup is SeriesPlansObserved of every group that
+// handed over a period, the groups that did not left out.
+func (buckets *PeriodBuckets) SeriesPlansObservedByGroup() map[execution.QueryGroupIdentity]uint64 {
+	buckets.mu.Lock()
+	groups := make([]execution.QueryGroupIdentity, 0, len(buckets.groups))
+	for group := range buckets.groups {
+		groups = append(groups, group)
+	}
+	buckets.mu.Unlock()
+	observed := make(map[execution.QueryGroupIdentity]uint64, len(groups))
+	for _, group := range groups {
+		if most, known := buckets.SeriesPlansObserved(group); known {
+			observed[group] = most
+		}
+	}
+	return observed
+}
+
 // HeldBytes is what the group's buckets hold of its share; zero for a
 // group not held.
 func (buckets *PeriodBuckets) HeldBytes(queryGroup execution.QueryGroupIdentity) uint64 {
@@ -691,6 +834,9 @@ func (buckets *PeriodBuckets) openBefore(queryGroup execution.QueryGroupIdentity
 // leave takes identity out of period, giving back its entry when it is
 // filed in no other open period. Caller holds group.mu.
 func (group *groupBuckets) leave(period *periodBucket, identity string) {
+	if series := period.series[identity]; series != nil {
+		period.seriesPlans -= series.seriesPlans
+	}
 	delete(period.series, identity)
 	if group.series[identity]--; group.series[identity] <= 0 {
 		delete(group.series, identity)

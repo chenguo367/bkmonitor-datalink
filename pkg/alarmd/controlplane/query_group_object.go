@@ -78,10 +78,8 @@ func newerContractVersion(version, prefix string, latest int) bool {
 // Plan: v5 for realtime parts, v4 for exclusions, v3 for effective-time
 // snapshots, v2 for target plans, and v1 otherwise.
 func queryGroupObjectVersion(plans []QueryGroupPlanObject) string {
-	for _, plan := range plans {
-		if plan.Realtime != nil {
-			return queryGroupObjectContractVersionV5
-		}
+	if planObjectsCarryRealtime(plans) {
+		return queryGroupObjectContractVersionV5
 	}
 	for _, plan := range plans {
 		if plan.TargetPlan.HasExclusions() {
@@ -328,9 +326,49 @@ func strategyIdentity(ref contract.StrategyRefV2) contract.StrategyRefV2 {
 // Two Query Groups with equal digests execute identically; a publication that
 // leaves a Query Group's digest where it was has not changed that Query Group.
 func DeriveQueryGroupObjectDigest(group QueryGroup) (execution.ObjectDigest, error) {
-	object := BuildQueryGroupObject(group)
+	return queryGroupObjectDigest(BuildQueryGroupObject(group))
+}
+
+// queryGroupObjectDigest is a built object's digest (DeriveQueryGroupObjectDigest).
+func queryGroupObjectDigest(object QueryGroupObject) (execution.ObjectDigest, error) {
 	digest, err := contract.DeriveCanonicalDigestV2(object.ContractVersion, object)
 	return execution.ObjectDigest(digest), err
+}
+
+// planObjectsCarryRealtime is whether a Query Group's Plans carry a realtime
+// part: the one judgement its object's contract version (v5, which a worker
+// that does not read realtime input refuses by name) and the index's
+// realtime mark (ContentEntry.Realtime) are both made by.
+func planObjectsCarryRealtime(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if plan.Realtime != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// planObjectsArePiecesDetectingNoData is whether a Query Group has a Plan
+// that is a piece of a split strategy - any shard, whatever cuts it - and
+// detects no-data (ContentEntry.Split, 016 B9 6.2).
+func planObjectsArePiecesDetectingNoData(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if !execution.ShardOf(plan.Shard).IsZero() && plan.NoData != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// planObjectsArePiecesOfASeriesHashSplit is whether a Query Group's Plans are
+// pieces of one split by series hash (ContentEntry.Piece, 016 B9 section 5).
+func planObjectsArePiecesOfASeriesHashSplit(plans []QueryGroupPlanObject) bool {
+	for _, plan := range plans {
+		if execution.ShardOf(plan.Shard).Dimension == execution.SeriesHashDimension {
+			return true
+		}
+	}
+	return false
 }
 
 // BuildOutputContext projects the rendering context out of a published Plan.

@@ -257,6 +257,7 @@ type PhaseTwoRuntimeConfig struct {
 	PlatformSettings PhaseTwoPlatformSettingsConfig `yaml:"platform_settings"`
 	NoData           PhaseTwoNoDataConfig           `yaml:"no_data"`
 	Tracing          PhaseTwoTracingConfig          `yaml:"tracing"`
+	RealtimeInput    RealtimeInputConfig            `yaml:"realtime_input"`
 }
 
 // PhaseTwoNoDataConfig is the deployment's say over how long one absent group
@@ -437,6 +438,9 @@ func (c PhaseTwoRuntimeConfig) validateRoles(selected roles.Set) error {
 		return err
 	}
 	if err := c.Tracing.validate(); err != nil {
+		return err
+	}
+	if err := c.RealtimeInput.validate(selected.Has(roles.Worker), c.Control.StrategyCachePrefix); err != nil {
 		return err
 	}
 	for name, list := range map[string]*[]string{

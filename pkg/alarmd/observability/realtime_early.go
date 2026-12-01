@@ -101,6 +101,18 @@ const (
 	RealtimeEarlySlotApplied = "slot_applied"
 )
 
+// How an early judge came by the Slot of a point's period (016 B8 section 4a): read it from the store, or kept it
+// from a point of the period before.
+const (
+	RealtimeEarlySlotRead = "read"
+	RealtimeEarlySlotKept = "kept"
+)
+
+// RealtimeEarlySlotReadResults is the closed set above.
+func RealtimeEarlySlotReadResults() []string {
+	return []string{RealtimeEarlySlotRead, RealtimeEarlySlotKept}
+}
+
 // RealtimeEarlyPointResults is the closed set above.
 func RealtimeEarlyPointResults() []string {
 	return []string{RealtimeEarlyFired, RealtimeEarlyDeferredOpenPeriod, RealtimeEarlyNotAbnormal, RealtimeEarlyRefusedNoLease,

@@ -110,14 +110,14 @@ func (ledger *CostLedger) reportedLocked(workerID string, queryGroup execution.Q
 
 // peakLocked is the Query Group's peak as the ledger holds it, under its
 // holder or, while the holder has not had it carried over yet, under the
-// holder it had.
+// holder it had; for a piece no Worker has reported, its sources' (Cut).
 func (ledger *CostLedger) peakLocked(queryGroup execution.QueryGroupIdentity, holders ...string) (uint64, bool) {
 	for _, holder := range holders {
 		if entry, known := ledger.entries[holder][queryGroup]; known {
 			return entry.RetainedBytesPeak, true
 		}
 	}
-	return 0, false
+	return ledger.cutPeakLocked(queryGroup)
 }
 
 // recordMovesLocked records the round's changes of holder - every one,
@@ -229,8 +229,10 @@ func (ledger *CostLedger) occupancyLocked(
 		return
 	}
 	read := make([]uint64, 0, len(readings.Peak))
-	for _, peak := range readings.Peak {
-		read = append(read, peak)
+	for queryGroup, peak := range readings.Peak {
+		if !readings.Cut[queryGroup] {
+			read = append(read, peak)
+		}
 	}
 	estimate := unreadEstimate(read)
 	parts := make(map[string]OccupancyParts, len(high))

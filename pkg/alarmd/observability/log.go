@@ -1142,6 +1142,16 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			)
 		}
 	}
+	if facts := observation.Realtime; facts != nil {
+		attributes = append(attributes, realtimeHoldingAttributes(observation.Stage, facts)...)
+	}
+	if facts := observation.RealtimeRoutes; facts != nil {
+		attributes = append(attributes, slog.Int("realtime_items", facts.Realtime), slog.Int("polled_items", facts.Polled))
+	}
+	if facts := observation.RealtimePieceSplit; facts != nil {
+		attributes = append(attributes, slog.String("split_query_group", facts.QueryGroup), slog.Int("pieces_from", facts.From),
+			slog.Int("pieces_to", facts.To), slog.String("split_reason", facts.Reason))
+	}
 	if facts := observation.AssignmentApplied; facts != nil {
 		attributes = append(attributes,
 			slog.Int("assignment_lost", facts.Lost),
@@ -1827,4 +1837,31 @@ func joinInt64(values []int64) string {
 		parts[i] = strconv.FormatInt(value, 10)
 	}
 	return strings.Join(parts, ",")
+}
+
+// realtimeHoldingAttributes are a realtime holding line's facts, those of its stage.
+func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.Attr {
+	switch stage {
+	case StageRealtimeHoldWaiting:
+		return []slog.Attr{slog.String("realtime_step", facts.Step), slog.Int("realtime_attempts", facts.Attempts),
+			slog.Int64("realtime_since_ms", facts.SinceUnixMilli)}
+	case StageRealtimeHeld:
+		return []slog.Attr{slog.String("realtime_cluster", facts.Cluster), slog.String("realtime_topic", facts.Topic),
+			slog.Int("realtime_plans", facts.Plans), slog.Int64("realtime_uncommitted_from_ms", facts.UncommittedFromUnixMilli),
+			slog.Int64("realtime_register_wait_ms", facts.RegisterWaitMS)}
+	case StageRealtimeHoldRefused:
+		return []slog.Attr{slog.String("realtime_detail", facts.Detail)}
+	case StageRealtimeCoverageGap:
+		return []slog.Attr{slog.Int("realtime_partition", int(facts.Partition)),
+			slog.Int64("realtime_gap_from_ms", facts.GapFromUnixMilli), slog.Int64("realtime_gap_to_ms", facts.GapToUnixMilli)}
+	case StageRealtimePeriodClosed:
+		return []slog.Attr{slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_closed_by", facts.ClosedBy), slog.Int("realtime_series", facts.Series),
+			slog.Any("realtime_partial_plans", facts.PartialPlans), slog.Any("realtime_no_data_withheld", facts.NoDataWithheld),
+			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimePieceSourceUnsettled:
+		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
+			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}
+	}
+	return nil
 }

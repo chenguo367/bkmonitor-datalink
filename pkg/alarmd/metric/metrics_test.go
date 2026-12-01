@@ -43,6 +43,9 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/platformsettings"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimecrosscheck"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisscript"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
@@ -226,8 +229,8 @@ func TestEverySlotCompletedReasonIsACellFromTheStart(t *testing.T) {
 			t.Errorf("scrape lacks %s", line)
 		}
 	}
-	if len(want) != 134 || len(slotReasonCells()) != len(want) {
-		t.Fatalf("slot_completed reason cells = %d (built %d), want 134: three words and the catalogue's 131",
+	if len(want) != 135 || len(slotReasonCells()) != len(want) {
+		t.Fatalf("slot_completed reason cells = %d (built %d), want 135: three words and the catalogue's 132",
 			len(want), len(slotReasonCells()))
 	}
 }
@@ -709,6 +712,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("slot_window_accounting_clamped_slots_total"):   len(observability.WindowAccountingClamps),
 		fqName("worker_input_slice_timeouts_total"):            len(observability.InputSliceTimeoutOutcomes) * len(observability.InputSliceTimeoutCauses),
 		fqName("worker_input_slice_shapes_total"):              len(observability.InputSliceShapeOutcomes),
+		fqName("worker_input_slice_consumers_total"):           len(observability.InputSliceConsumersFromSources),
 		fqName("worker_no_data_stage_ahead_total"):             len(observability.NoDataStageAheadOutcomes),
 		fqName("worker_no_data_groups_staged_ahead_total"):     1,
 		fqName("worker_no_data_stage_ahead_differs_total"):     len(nodata.StagedDiffersReasons),
@@ -996,18 +1000,43 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
 		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
 		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
-		fqName("rebalance_byte_unread_groups"):          1,
-		fqName("placement_unfit_total"):                 1,
-		fqName("state_series_held"):                     1,
-		fqName("rebalance_paused_total"):                1,
-		fqName("control_read_round_trips_total"):        len(ControlReadKinds),
-		fqName("control_read_keys_total"):               len(ControlReadKinds),
-		fqName("control_record_reads_total"):            len(observability.RecordReadReasons),
-		fqName("control_record_cache_mismatch_total"):   len(observability.RecordFields),
-		fqName("control_record_conflicts_total"):        2,
-		fqName("control_read_duration_seconds"):         histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
-		fqName("assignment_index_stale_rounds"):         1,
-		fqName("assignment_index_write_total"):          2,
+		// One series a holding result, and one an outcome of a point, of the realtime input runtime (016 B6).
+		fqName("realtime_holds_total"):         len(realtimeruntime.HoldResults()),
+		fqName("realtime_points_total"):        len(realtimeruntime.PointOutcomes()),
+		fqName("realtime_catchups_total"):      len(realtimeruntime.CatchUpResults()),
+		fqName("realtime_coverage_gaps_total"): 1,
+		// One series a way a realtime period closes, and one a reason a period is read PARTIAL by (016 B8).
+		fqName("realtime_period_closes_total"):   len(realtimeperiod.ClosedByValues()),
+		fqName("realtime_partial_periods_total"): len(realtimeperiod.PeriodPartialReasons()),
+		// One histogram, and one series of clock skews, a path a realtime latency is counted on (016 B8).
+		fqName("realtime_latency_seconds"):           histogramSeries(len(realtimeperiod.LatencyPaths()), len(realtimeLatencyBuckets)),
+		fqName("realtime_latency_clock_skews_total"): len(realtimeperiod.LatencyPaths()),
+		fqName("realtime_early_slot_reads_total"):    len(observability.RealtimeEarlySlotReadResults()),
+		fqName("realtime_channel_reads_total"):       len(controlplane.RealtimeChannelReadResults()),
+		// One series a refresh result of a topic's reader, and one a detail a realtime Slot is read refused by (016 B6).
+		fqName("realtime_partition_refreshes_total"): len(realtimeruntime.RefreshResults()),
+		fqName("realtime_slots_refused_total"):       len(realtimeperiod.RefusalDetails()),
+		fqName("realtime_route_switches_total"):      len(controlplane.RealtimeRouteDirections()),
+		// One series a reason a realtime Query Group is split further by (016 B9 section 11, 3c).
+		fqName("realtime_piece_splits_total"): len(controlplane.RealtimePieceSplitReasons()),
+		// One series a result a Leader's read of the realtime groups' readings went by (016 B9 section 11, 3c).
+		fqName("realtime_series_plan_reads_total"): len(controlplane.SeriesPlanReadResults()),
+		// One series a kind and result a piece took up its sources by, and one a reason a Slot read what its group
+		// consumed itself (016 B9 6.1).
+		fqName("realtime_piece_inherited_total"):      len(observability.PieceInheritedKinds()) * len(observability.PieceInheritedResults()),
+		fqName("realtime_piece_consumed_reads_total"): len(observability.PieceConsumedReadReasons()),
+		fqName("rebalance_byte_unread_groups"):        1,
+		fqName("placement_unfit_total"):               1,
+		fqName("state_series_held"):                   1,
+		fqName("rebalance_paused_total"):              1,
+		fqName("control_read_round_trips_total"):      len(ControlReadKinds),
+		fqName("control_read_keys_total"):             len(ControlReadKinds),
+		fqName("control_record_reads_total"):          len(observability.RecordReadReasons),
+		fqName("control_record_cache_mismatch_total"): len(observability.RecordFields),
+		fqName("control_record_conflicts_total"):      2,
+		fqName("control_read_duration_seconds"):       histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
+		fqName("assignment_index_stale_rounds"):       1,
+		fqName("assignment_index_write_total"):        2,
 		// Closed label sets, every series created at construction; see
 		// control_facts.go.
 		fqName("control_facts_read_total"):                len(controlFactNames),
@@ -1064,6 +1093,14 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("source_liveness_probe_deferred_total")] = 1
 	bounds[fqName("realtime_crosschecks_total")] = len(realtimecrosscheck.Triggers()) * len(realtimecrosscheck.Results())
 	bounds[fqName("realtime_channel_phase_reads_total")] = len(realtimecrosscheck.PhaseReads())
+	// The realtime input readers' counts, one series a word of each closed set (016 section 8).
+	bounds[fqName("realtime_messages_total")] = 2
+	bounds[fqName("realtime_decode_failures_total")] = len(realtimeinput.DecodeFailureReasons())
+	bounds[fqName("realtime_bad_points_total")] = len(realtimeinput.BadPointReasons())
+	bounds[fqName("realtime_seeks_total")] = len(realtimeinput.SeekResults())
+	bounds[fqName("realtime_partitions_closed_total")] = len(realtimeinput.PartitionClosedReasons())
+	bounds[fqName("realtime_consumer_lag_messages")] = 1
+	bounds[fqName("realtime_consumer_lag_seconds")] = 1
 	bounds[fqName("realtime_crosscheck_reasks_total")] = len(realtimecrosscheck.ReaskResults())
 	bounds[fqName("source_liveness_answers_evicted_total")] = 1
 	bounds[fqName("source_liveness_held_evicted_total")] = 1

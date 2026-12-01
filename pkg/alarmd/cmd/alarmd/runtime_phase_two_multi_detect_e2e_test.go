@@ -30,6 +30,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/linkdoutput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
@@ -84,7 +85,8 @@ func multiDetectStrategyDocument(t *testing.T) []byte {
 // input read in its own request, a series both hold over both thresholds
 // sending its ABNORMAL, and the two series only one input holds - one the
 // PRIMARY's, one the other input's alone, a round that input anchors - judged
-// undecided, sending nothing, the Slot completing - degraded for them.
+// undecided, sending nothing, the Slot completing - degraded for them. The
+// link's message for the ABNORMAL carries each input's value by reference.
 func TestAnItemDetectedOverTwoInputsRunsEndToEnd(t *testing.T) {
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
@@ -233,6 +235,43 @@ func TestAnItemDetectedOverTwoInputsRunsEndToEnd(t *testing.T) {
 	if completed == nil || completed.ExecuteOutcome != "completed" || completed.Result != observability.ResultDegraded ||
 		completed.SlotCompletionCause != "LEVEL_OUTCOME_UNKNOWN" || completed.ReasonCode != contract.ReasonMultiDetectInputMissing {
 		t.Fatalf("the Slot completed as %+v, want it completed, degraded for the undecided series", completed)
+	}
+	// What the link receives for host-a's ABNORMAL, converted as the bundle's
+	// sink converts it (015 F1 section 7): each input's own value by its
+	// reference and none under "value", the content wording each input by its
+	// shown name, value and unit, and no extra_data.unit.
+	converter, err := linkdoutput.NewConverter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	message, err := converter.Convert(&written[0])
+	if err != nil {
+		t.Fatalf("convert host-a's ABNORMAL: %v", err)
+	}
+	var wire struct {
+		Values    map[string]json.RawMessage `json:"values"`
+		Content   string                     `json:"content"`
+		ExtraData map[string]json.RawMessage `json:"extra_data"`
+	}
+	if err := json.Unmarshal(message.Payload, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(wire.Content, "CPU=95% 且 Memory=86% at ") {
+		t.Errorf("content %q, want each input by its shown name, value and unit, joined by 且", wire.Content)
+	}
+	if unit, carried := wire.ExtraData["unit"]; carried {
+		t.Errorf("extra_data.unit = %s, want none on an item detected over several inputs", unit)
+	}
+	values := make(map[string]float64, len(wire.Values))
+	for ref, raw := range wire.Values {
+		var number float64
+		if err := json.Unmarshal(raw, &number); err != nil {
+			t.Fatalf("values.%s = %s, want a number", ref, raw)
+		}
+		values[ref] = number
+	}
+	if len(values) != 2 || values["cpu"] != 95 || values["memory"] != 86 {
+		t.Errorf("values %v in %s, want each input's own by reference - cpu 95, memory 86 - and none under value", values, message.Payload)
 	}
 }
 

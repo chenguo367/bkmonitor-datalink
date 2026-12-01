@@ -146,6 +146,7 @@ var reasonSourcesV2 = map[string]ReasonSourceV2{
 	ReasonAuditDrop:                  ReasonSourceMet,
 	ReasonKafkaUnavailable:           ReasonSourceMet,
 	ReasonRedisUnavailable:           ReasonSourceMet,
+	ReasonPieceSourceUnsettled:       ReasonSourceMet,
 	ReasonStateReadTimeout:           ReasonSourceMet,
 	ReasonStateReadDeadline:          ReasonSourceMet,
 	ReasonProgressBeginRejected:      ReasonSourceMet,

@@ -73,3 +73,86 @@ func commonLiteralPrefix(low, high string) string {
 	}
 	return low[:end]
 }
+
+// ValuesIn is the values of values - a provider's listing of dimension
+// (ValuesCut) - that slice id holds, in their order: each that every segment
+// of the slice on dimension holds. Nil for a slice the tree does not have, or
+// one cut on dimension otherwise than by prefix, whose values a listing does
+// not tell.
+func (tree *Tree) ValuesIn(id int, dimension string, values []string) []string {
+	index := slices.Index(tree.dimensions, dimension)
+	if index < 0 || id < 0 || id >= len(tree.nodes) {
+		return nil
+	}
+	var on []segment
+	for _, segment := range tree.nodes[id].segments {
+		if segment.dimension != index || !segment.writesCondition() {
+			continue
+		}
+		if !segment.byPrefix {
+			return nil
+		}
+		on = append(on, segment)
+	}
+	held := make([]string, 0, len(values))
+	for _, value := range values {
+		if !slices.ContainsFunc(on, func(segment segment) bool { return !segment.prefixHolds(value) }) {
+			held = append(held, value)
+		}
+	}
+	return held
+}
+
+// SplitByValues splits slice id, pending and cut by prefix on dimension, by
+// the values of values it holds (ValuesIn) - a provider's listing - as
+// ValuesCut cuts a tree's root: at their longest common literal prefix past
+// the slice's own, each alphabet character that follows it in some value
+// kept apart, whatever the values do not show in the split's rest (015 C2
+// section 4.10). It is split for what it is to hold before it is read, so
+// the split is kept as one for time is, the next Slot starting in it. A
+// slice holding fewer than two listed values, or none apart, is a
+// ValueConcentratedError for its single value, and one the tree has no room
+// for one for its leaves; the slice stays pending as it was.
+func (tree *Tree) SplitByValues(id int, dimension string, values []string) ([]Leaf, error) {
+	target, err := tree.pending(id)
+	if err != nil {
+		return nil, err
+	}
+	index := slices.Index(tree.dimensions, dimension)
+	last := target.segments[len(target.segments)-1]
+	single := &ValueConcentratedError{Reason: ReasonSingleValue, Dimension: dimension, Slice: target.slice}
+	if index < 0 || last.dimension != index || !last.byPrefix || !last.writesCondition() {
+		return nil, single
+	}
+	held := tree.ValuesIn(id, dimension, values)
+	slices.Sort(held)
+	held = slices.Compact(held)
+	if len(held) < 2 {
+		return nil, single
+	}
+	common := commonLiteralPrefix(held[0], held[len(held)-1])
+	if len(common) < len(last.prefix) {
+		return nil, single
+	}
+	at := common[len(last.prefix):]
+	var apart strings.Builder
+	for position := 0; position < len(alphabet); position++ {
+		character := alphabet[position]
+		if slices.ContainsFunc(held, func(value string) bool { return len(value) > len(common) && value[len(common)] == character }) {
+			apart.WriteByte(character)
+		}
+	}
+	if apart.Len() == 0 || !last.canSplitAt(at, apart.String()) {
+		return nil, single
+	}
+	children := splitBy(target.segments[:len(target.segments)-1], last, at, apart.String())
+	created, err := tree.splitInto(target, children, index, splitKept)
+	if err != nil {
+		return nil, err
+	}
+	leaves := make([]Leaf, 0, len(created))
+	for _, child := range created {
+		leaves = append(leaves, Leaf{ID: child.id, Slice: child.slice})
+	}
+	return leaves, nil
+}

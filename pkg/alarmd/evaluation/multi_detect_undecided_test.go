@@ -569,6 +569,10 @@ func TestTheEventsOfAnItemDetectedOverSeveralInputsSayEachInput(t *testing.T) {
 			string(event.Observed.Values["memory"]) != test.values["input:memory"] {
 			t.Fatalf("%s values %v, want each input's own by reference and no value", test.kind, event.Observed.Values)
 		}
+		// Said beside the event, for the output to write them by reference.
+		if !event.ObservedByInput {
+			t.Fatalf("%s does not say its values are input by input", test.kind)
+		}
 		var snapshot struct {
 			Version int              `json:"version"`
 			Inputs  map[string]input `json:"inputs"`

@@ -10,6 +10,7 @@
 package strategy
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -32,5 +33,52 @@ func TestAPlanWhoseRealtimePartDoesNotHoldIsRefusedWhereItIsRead(t *testing.T) {
 	if terminal == nil || terminal.ReasonCode != contract.ReasonPlanInvalid || terminal.FieldPath != "realtime" ||
 		!strings.Contains(terminal.Detail, "regular expression") {
 		t.Fatalf("plan terminal = %#v, want PLAN_INVALID at realtime with the expression refused", terminal)
+	}
+}
+
+// A compiled realtime Plan keeps its realtime part - the metric its points
+// are filed under and the condition groups their series are judged by - as
+// the Plan was frozen with it: the point stream reads both off the Plan it
+// holds, and nothing else carries them (016 B6). The part is the compiled
+// Plan's own: the frozen Plan it was compiled from changing after does not
+// change it, nor does what it hands out changing - a view cannot mutate the
+// frozen Plan. A Plan with no realtime part keeps none.
+func TestACompiledRealtimePlanKeepsItsMetricAndConditionsAsFrozen(t *testing.T) {
+	frozen := func() *contract.RealtimeItemV2 {
+		return &contract.RealtimeItemV2{Item: contract.RealtimeItemKey{StrategyID: 1001, ItemID: 1, QueryMD5: "query-1"}, Metric: "cpu_usage",
+			Conditions: [][]contract.RealtimeConditionV2{
+				{{Key: "ip", Method: contract.RealtimeConditionEq, Values: []string{"127.0.0.1", "127.0.0.2"}}},
+				{{Key: "module", Method: contract.RealtimeConditionReg, Values: []string{"db-.*"}}}}}
+	}
+	plan := validPlan()
+	plan.Realtime = frozen()
+	compiled, ok := mustCompileResult(t, newTestCompiler(t), plan).Plan()
+	if !ok {
+		t.Fatal("a realtime Plan that holds did not compile")
+	}
+	if got := compiled.Realtime(); !reflect.DeepEqual(got, frozen()) {
+		t.Fatalf("compiled realtime part = %#v, want the frozen one %#v", got, frozen())
+	}
+	plan.Realtime.Metric = "mem_usage"
+	plan.Realtime.Conditions[0][0].Values[0] = "changed-after"
+	plan.Realtime.Conditions[1] = nil
+	if got := compiled.Realtime(); !reflect.DeepEqual(got, frozen()) {
+		t.Fatalf("compiled realtime part after the frozen Plan changed = %#v, want it as compiled %#v", got, frozen())
+	}
+	view := compiled.Realtime()
+	view.Metric = "changed-after"
+	view.Conditions[0][0].Values[0] = "changed-after"
+	if got := compiled.Realtime(); !reflect.DeepEqual(got, frozen()) {
+		t.Fatalf("compiled realtime part after what it handed out changed = %#v, want it as compiled %#v", got, frozen())
+	}
+	queried, ok := mustCompileResult(t, newTestCompiler(t), validPlan()).Plan()
+	if !ok {
+		t.Fatal("a queried Plan did not compile")
+	}
+	if got := queried.Realtime(); got != nil {
+		t.Fatalf("a queried Plan's realtime part = %#v, want none", got)
+	}
+	if got := (*CompiledPlan)(nil).Realtime(); got != nil {
+		t.Fatalf("no Plan's realtime part = %#v, want none", got)
 	}
 }

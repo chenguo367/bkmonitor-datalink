@@ -38,6 +38,12 @@ type Ports struct {
 	// was written early for that closed with another, by why
 	// (observability.RealtimeEarlyMismatchReasons); nil hears nothing.
 	ObserveRealtimeEarlyMismatches func(reason string, records uint64)
+	// ObservePieceInherited hears how a piece's Slot that read its sources
+	// took them up (016 B9 6.1), by what it read and how; nil hears nothing.
+	ObservePieceInherited func(kind, result string)
+	// ObservePieceConsumedRead hears a Slot read which of its group's Plans
+	// consumed their sources itself, its request not saying, by why.
+	ObservePieceConsumedRead func(reason string)
 	// ObserveRealtimeEarlyCompared hears every record of a Plan whose output
 	// was written that an event was written early for, by how it was held
 	// against its closing event (observability.RealtimeEarlyComparedResults);
@@ -153,6 +159,8 @@ type TargetResolver interface {
 }
 
 type SlotExecutionCoordinator struct {
+	// seriesPlans are the groups' series bound estimates (SeriesPlanBound).
+	seriesPlans  seriesPlanEstimates
 	ports        Ports
 	budget       ProvisionalBudget
 	reservations processProvisionalReservations
@@ -859,6 +867,9 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		}
 		var leaf inputslice.Leaf
 		if stream.slicing() {
+			// A slice its listed values would take past half its limit is
+			// split before it is read (015 C2 section 4.10).
+			stream.presplitListed(1, stream.readAheadOut)
 			pending := stream.slices.pending()
 			leaf = pending[0]
 			stream.beginSlice(leaf, len(pending) == 1)
@@ -992,6 +1003,11 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 	// it bound and never took up: one that ended before is short of it.
 	result.Usage.SeriesNotEvaluated = stream.seriesNotEvaluated()
 	coordinator.reportSeriesNotEvaluated(ctx, request, stream, result.Usage.SeriesNotEvaluated)
+	// Only a Slot that ran whole says what its series need: one that ended
+	// degraded or short read less than it would have.
+	if result.Completed && result.Result == observability.ResultSuccess {
+		coordinator.seriesPlans.observeCompleted(request.Contract.Slot.QueryGroup, result.Usage)
+	}
 	result.Timing = stream.timing()
 	result.InPlaceWait = completion.InPlaceWait
 	result.PhysicalQueryLoss = physicalLoss
@@ -1141,6 +1157,7 @@ func (stream *streamedExecution) budgetUsage() execution.SlotBudgetUsage {
 		InputSliceShapeKeptAfterRefusal:     shapes[23],
 		InputSliceShapeRoomMadeForSize:      shapes[24],
 		InputSliceShapeDeferredForSize:      shapes[25],
+		InputSliceShapePresplitForSize:      shapes[26],
 		InputSliceCutOn:                     stream.sliceCutFrom(),
 		InputSliceDimension:                 stream.sliceDimension(),
 		InputSlicesDeferred:                 stream.slicesDeferred(),
@@ -1158,6 +1175,8 @@ func (stream *streamedExecution) budgetUsage() execution.SlotBudgetUsage {
 		RetainedGapBytes:                   stream.peakByPhase[retainPhaseGap],
 		RetainedOutputBytes:                stream.peakByPhase[retainPhaseOutput],
 		RetainedStateBytes:                 stream.peakByPhase[retainPhaseState],
+		RetainedInputPeakBytes:             stream.phasePeak[retainPhaseInput],
+		RetainedStatePeakBytes:             stream.phasePeak[retainPhaseState],
 		StateMutationsLimit:                budget.MaxStateMutations, GapMutationsLimit: budget.MaxGapMutations,
 		EventsLimit: budget.MaxEvents, RetainedBytesLimit: budget.MaxRetainedBytes, SeriesLimit: budget.MaxSeries,
 		RetainedShareBytes: stream.coordinator.qgShareBytes(),
@@ -3712,7 +3731,62 @@ const (
 	sliceAgain
 	// sliceFailed: the Slot ends with the result and error given.
 	sliceFailed
+	// sliceAwaitLanding: the slice, read last with no room for its split, is
+	// judged again once the slices other consumers hold have landed - room
+	// is made by slices landed alone (sliceReading.landingAwaited).
+	sliceAwaitLanding
 )
+
+// refuseSlice ends the Slot refused for the leaves its slice's split would
+// take (INPUT_SLICE_LEAVES_EXHAUSTED): final, its shape voided or compacted
+// for the next read, the failure observed.
+func (coordinator *SlotExecutionCoordinator) refuseSlice(ctx context.Context, run *sliceRun, stream *streamedExecution,
+	refused error) (sliceVerdict, execution.SlotExecutionResult, error) {
+	refused = stream.finalSliceRefusal(refused)
+	coordinator.voidRefusedShape(run.request.Contract.Slot.QueryGroup, stream.slices, refused)
+	coordinator.observeQueryFailure(ctx, run.request.Operation, run.started, "execute", refused)
+	return sliceFailed, execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedQueryFailed, fmt.Errorf("alarmd worker: query: %w", refused))
+}
+
+// judgeLanded judges again the slice judgeSliceRead held for the slices
+// other consumers held to land (sliceAwaitLanding), now they have: its split
+// made again, by the sample its read was let go with, on a stream of the
+// Slot's - its own reads another - room made by every slice landed, and what
+// that comes to -
+// split, its children read in its place, the split counted as it is the
+// first time - for its size, room made for it once (room_made_for_size),
+// whether the folds that made it were this split's or the ones before it
+// landed; or refused for the leaves, final. What judgeSliceRead counted of
+// its read before - its time out, the slice timed out - is not counted
+// again.
+func (coordinator *SlotExecutionCoordinator) judgeLanded(ctx context.Context, run *sliceRun, stream *streamedExecution,
+	awaited awaitedSlice) (sliceVerdict, execution.SlotExecutionResult, error) {
+	leaf := awaited.leaf
+	if awaited.forSize {
+		reading := stream.slices
+		reading.treeMu.Lock()
+		made := reading.roomMadeForSize
+		reading.treeMu.Unlock()
+		if refused := stream.splitLeaf(leaf, false, awaited.sample); refused != nil {
+			return coordinator.refuseSlice(ctx, run, stream, refused)
+		}
+		reading.treeMu.Lock()
+		if reading.roomMadeForSize == made {
+			reading.roomMadeForSize++
+		}
+		reading.treeMu.Unlock()
+		return sliceAgain, execution.SlotExecutionResult{}, nil
+	}
+	if refused := stream.splitLeaf(leaf, true, awaited.sample); refused != nil {
+		return coordinator.refuseSlice(ctx, run, stream, refused)
+	}
+	stream.slices.timeoutSplit = true
+	stream.slices.noteTimedOutSplit(leaf, awaited.took)
+	if discarder, ok := coordinator.ports.Query.(sliceReadDiscarder); ok {
+		discarder.DiscardSliceRead(run.request.Contract, leaf.Slice)
+	}
+	return sliceAgain, execution.SlotExecutionResult{}, nil
+}
 
 // judgeSliceRead is what the Slot makes of the read of leaf by stream, which
 // came back with sliceCompletion and err between sliceStarted and ended: a
@@ -3749,15 +3823,18 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 			// foldable by then, in this Slot - its time is not spent - and
 			// split there (deferForSize); read last and still without room,
 			// it is refused for it by name, INPUT_SLICE_LEAVES_EXHAUSTED (015
-			// C2 section 4.9).
-			if word, _ := InputSliceRefusal(refused); word == contract.ReasonInputSliceLeavesExhausted && stream.slices.byPrefix() &&
-				stream.slices.deferForSize(leaf) {
-				return sliceAgain, execution.SlotExecutionResult{}, nil
+			// C2 section 4.9) - once the slices other consumers hold have
+			// landed (landingAwaited).
+			if word, _ := InputSliceRefusal(refused); word == contract.ReasonInputSliceLeavesExhausted && stream.slices.byPrefix() {
+				if stream.slices.landingAwaited(leaf) {
+					stream.slices.awaiting = &awaitedSlice{leaf: leaf, forSize: true, sample: stream.splitSample}
+					return sliceAwaitLanding, execution.SlotExecutionResult{}, nil
+				}
+				if stream.slices.deferForSize(leaf) {
+					return sliceAgain, execution.SlotExecutionResult{}, nil
+				}
 			}
-			refused = stream.finalSliceRefusal(refused)
-			coordinator.voidRefusedShape(run.request.Contract.Slot.QueryGroup, stream.slices, refused)
-			coordinator.observeQueryFailure(ctx, run.request.Operation, run.started, "execute", refused)
-			return sliceFailed, execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedQueryFailed, fmt.Errorf("alarmd worker: query: %w", refused))
+			return coordinator.refuseSlice(ctx, run, stream, refused)
 		}
 		return sliceAgain, execution.SlotExecutionResult{}, nil
 	}
@@ -3791,13 +3868,16 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 			// now; read last and still without room, it holds more slices
 			// with series than a tree may have, and the Slot is refused for
 			// it by name, INPUT_SLICE_LEAVES_EXHAUSTED, not failed out of
-			// time round after round (015 C2 section 4.8).
-			if word, _ := InputSliceRefusal(refused); word == contract.ReasonInputSliceLeavesExhausted && stream.slices.byPrefix() &&
-				!stream.slices.deferLeaf(leaf) {
-				refused = stream.finalSliceRefusal(refused)
-				coordinator.voidRefusedShape(run.request.Contract.Slot.QueryGroup, stream.slices, refused)
-				coordinator.observeQueryFailure(ctx, run.request.Operation, run.started, "execute", refused)
-				return sliceFailed, execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedQueryFailed, fmt.Errorf("alarmd worker: query: %w", refused))
+			// time round after round (015 C2 section 4.8) - once the slices
+			// other consumers hold have landed (landingAwaited).
+			if word, _ := InputSliceRefusal(refused); word == contract.ReasonInputSliceLeavesExhausted && stream.slices.byPrefix() {
+				if stream.slices.landingAwaited(leaf) {
+					stream.slices.awaiting = &awaitedSlice{leaf: leaf, took: took, sample: stream.splitSample}
+					return sliceAwaitLanding, execution.SlotExecutionResult{}, nil
+				}
+				if !stream.slices.deferLeaf(leaf) {
+					return coordinator.refuseSlice(ctx, run, stream, refused)
+				}
 			}
 		}
 		outcome := observability.InputSliceTimeoutNotSplit
@@ -3897,6 +3977,7 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 	// to the consumer that takes its slice is to come (015 C1 step 3.2).
 	if width := coordinator.sliceReadWidth(judgedRequests(stream.header)); stream.slicing() && width > 1 && !sliceReadAheadOff.Load() &&
 		stream.consumerCount() == 1 {
+		stream.presplitListed(width, stream.readAheadOut)
 		if pending := stream.slices.pending(); len(pending) > 1 {
 			stream.startSliceReadAheads(ctx, run.queryRequest, pending, width)
 		}
