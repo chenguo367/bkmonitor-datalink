@@ -174,16 +174,23 @@ func TestAValidMultiDetectItemComesBackAsItsInputs(t *testing.T) {
 	}
 }
 
-// The algorithms of a multi-input item are checked against its inputs: one
-// level, thresholds only, each bound to an input and every input bound, and
-// no no-data detection. An algorithm bound to an input on an item of
+// The algorithms of a multi-input item are checked against its inputs, level
+// by level: thresholds only, each bound to an input and every input bound at
+// every level, once, and no no-data detection. An algorithm bound to an input on an item of
 // another contract is refused too.
 func TestTheAlgorithmsOfAMultiDetectItemAreCheckedAgainstItsInputs(t *testing.T) {
 	cases := []struct {
 		name, reason string
 		edit         func(*legacyItem)
 	}{
-		{"two levels", "MULTI_DETECT_LEVELS_UNSUPPORTED", func(item *legacyItem) { item.Algorithms[1].Level = 2 }},
+		{"a level without one of the inputs", "MULTI_DETECT_ALGORITHM_UNBOUND", func(item *legacyItem) {
+			item.Algorithms = append(item.Algorithms, legacyAlgorithm{Level: 2, Type: "Threshold", Config: item.Algorithms[0].Config, InputRef: "cpu_limit_usage"})
+		}},
+		{"a level judging one input twice", "MULTI_DETECT_ALGORITHM_UNSUPPORTED", func(item *legacyItem) {
+			item.Algorithms = append(item.Algorithms,
+				legacyAlgorithm{Level: 2, Type: "Threshold", Config: item.Algorithms[0].Config, InputRef: "mem_limit_usage"},
+				legacyAlgorithm{Level: 2, Type: "Threshold", Config: item.Algorithms[0].Config, InputRef: "mem_limit_usage"})
+		}},
 		{"another algorithm", "MULTI_DETECT_ALGORITHM_UNSUPPORTED", func(item *legacyItem) { item.Algorithms[0].Type = "SimpleRingRatio" }},
 		{"an algorithm bound to nothing", "MULTI_DETECT_ALGORITHM_UNBOUND", func(item *legacyItem) { item.Algorithms[0].InputRef = "" }},
 		{"an algorithm bound to no input", "MULTI_DETECT_ALGORITHM_UNBOUND", func(item *legacyItem) { item.Algorithms[0].InputRef = "disk_usage" }},
@@ -212,6 +219,28 @@ func TestTheAlgorithmsOfAMultiDetectItemAreCheckedAgainstItsInputs(t *testing.T)
 	other.Algorithms[0].InputRef, other.Algorithms[1].InputRef = "", ""
 	if refusal := algorithmInputRefRefusal("107", other); refusal != nil {
 		t.Fatalf("an item without input_ref refused: %+v", refusal)
+	}
+}
+
+// A multi-input item is detected level by level, each level a threshold for
+// every input: two levels, each binding both inputs once - the second in
+// another order - are read whole, and the refusal of a level that leaves an
+// input out names the level.
+func TestAMultiDetectItemOfSeveralLevelsBindsEveryInputAtEach(t *testing.T) {
+	compiler := namedOutputsTestCompiler(t)
+	item := multiDetectItem()
+	warn := json.RawMessage(`[[{"method":"gt","threshold":80}]]`)
+	item.Algorithms = append(item.Algorithms,
+		legacyAlgorithm{Level: 2, Type: "Threshold", Config: warn, InputRef: "mem_limit_usage"},
+		legacyAlgorithm{Level: 2, Type: "Threshold", Config: warn, InputRef: "cpu_limit_usage"})
+	if _, refusal, err := compileMultiDetectItem(context.Background(), compiler, "106", item, multiDetectSource(multiDetectContainerConfig)); err != nil || refusal != nil {
+		t.Fatalf("refusal %+v err %v, want two levels binding both inputs read whole", refusal, err)
+	}
+	item.Algorithms = item.Algorithms[:3]
+	_, refusal, err := compileMultiDetectItem(context.Background(), compiler, "106", item, multiDetectSource(multiDetectContainerConfig))
+	if err == nil || refusal == nil || refusal.Reason != "MULTI_DETECT_ALGORITHM_UNBOUND" ||
+		!strings.Contains(refusal.Detail, "cpu_limit_usage") || !strings.Contains(refusal.Detail, "level 2") {
+		t.Fatalf("refusal %+v err %v, want MULTI_DETECT_ALGORITHM_UNBOUND naming the input and its level", refusal, err)
 	}
 }
 

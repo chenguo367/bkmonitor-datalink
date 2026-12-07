@@ -48,6 +48,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisscript"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
@@ -229,8 +230,8 @@ func TestEverySlotCompletedReasonIsACellFromTheStart(t *testing.T) {
 			t.Errorf("scrape lacks %s", line)
 		}
 	}
-	if len(want) != 135 || len(slotReasonCells()) != len(want) {
-		t.Fatalf("slot_completed reason cells = %d (built %d), want 135: three words and the catalogue's 132",
+	if len(want) != 136 || len(slotReasonCells()) != len(want) {
+		t.Fatalf("slot_completed reason cells = %d (built %d), want 136: three words and the catalogue's 133",
 			len(want), len(slotReasonCells()))
 	}
 }
@@ -1030,6 +1031,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_piece_no_data_cross_total"):       len(nodata.CrossPieceJudgeResults()),
 		fqName("realtime_piece_cross_confirmations_total"): len(nodata.CrossPieceConfirmationResults()),
 		fqName("realtime_piece_cross_behind_total"):        1,
+		fqName("salt_switchover_reads_total"):              len(saltswitch.ReadResults()),
+		fqName("salt_switchover_rounds_total"):             len(saltswitch.RoundResults()),
 		fqName("rebalance_byte_unread_groups"):             1,
 		fqName("placement_unfit_total"):                    1,
 		fqName("state_series_held"):                        1,
@@ -1176,6 +1179,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("state_cache_budget_bytes")] = 1
 	bounds[fqName("state_cache_query_groups")] = 1
 	bounds[fqName("state_cache_entries")] = len(state.StateCacheEntryKinds)
+	bounds[fqName("state_cache_compact_slot_digests")] = 1
 	bounds[fqName("state_cache_readback_inserted_total")] = len(state.StateCacheReadbackResults)
 	bounds[fqName("state_cache_member_renewed_total")] = len(state.StateCacheMemberRenewalResults)
 	bounds[fqName("state_cache_fallback_mget_total")] = len(state.StateCacheFallbackReasons)

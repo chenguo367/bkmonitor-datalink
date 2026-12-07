@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -43,6 +45,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
@@ -676,6 +679,13 @@ func openProductionPhaseTwoBundleAssembly(
 		ObserveSeriesPulled:       seriesPullTally.Add,
 		Lookback:                  lookbackEngine,
 		LiveReserve:               liveReserve,
+		PlanSkips: &saltswitch.Skips{
+			Reader: saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
+				cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, external.Now,
+				saltSwitchoverReadObserver(recorder, logger, external.Now)),
+			Observe: recorder.ObserveSaltSwitchoverRound,
+			Skipped: saltSwitchoverSkipLogger(logger, external.Now),
+		},
 	}
 	querySource, err := access.NewSource(frozen, queryClient, productionQueryPermitAcquirer{flights: flights}, accessConfig)
 	if err != nil {
@@ -2075,5 +2085,70 @@ func phaseTwoProvisionalBudget(cfg config.Config) worker.ProvisionalBudget {
 		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
 		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
 		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits, PieceSeriesPlansCap: cfg.PhaseTwo.RealtimeInput.PieceSeriesPlansCap,
+	}
+}
+
+// saltSwitchoverReadInterval is how often a worker reads the tables' salt switchovers again: well inside the publishing
+// round a switchover's from is written ahead of its table's salt change by (016 section 5.7).
+const saltSwitchoverReadInterval = 10 * time.Second
+
+// saltSwitchoverLogStage is the stage the worker's warning line of a salt switchover record it refused is written under.
+const saltSwitchoverLogStage = "salt_switchover_read"
+
+// saltSwitchoverWarnInterval is how often a table whose record is refused read after read is named again: the counter
+// counts every read, and the line need only say which table, not once a read interval for as long as it stays so.
+const saltSwitchoverWarnInterval = 10 * time.Minute
+
+// saltSwitchoverSkipStage is the stage the worker's line of a round skipped for a salt switchover is written under.
+const saltSwitchoverSkipStage = "salt_switchover_skip"
+
+// saltSwitchoverSkipInterval is how often a switchover of a table that skips round after round is named again: the
+// counter counts every round, and the line need only say which table and switchover skip them and what read crossed it.
+const saltSwitchoverSkipInterval = 10 * time.Minute
+
+// saltSwitchoverSkipLogger names on an info line each round skipped for a salt switchover - the table, the switchover,
+// the seconds the read spans, the Plan and the round - once a skip interval for each switchover of a table.
+func saltSwitchoverSkipLogger(logger *observability.Logger, now func() time.Time) func(saltswitch.Skip) {
+	var mu sync.Mutex
+	named := map[string]time.Time{}
+	return func(skip saltswitch.Skip) {
+		if logger == nil {
+			return
+		}
+		key := skip.Table + "|" + strconv.FormatInt(skip.Switchover.From, 10)
+		at := now()
+		mu.Lock()
+		last, seen := named[key]
+		if seen && at.Sub(last) < saltSwitchoverSkipInterval {
+			mu.Unlock()
+			return
+		}
+		named[key] = at
+		mu.Unlock()
+		logger.InfoEvent(saltSwitchoverSkipStage, skip.Result, 0, slog.String("table", skip.Table),
+			slog.String("kind", skip.Switchover.Kind), slog.Int64("from", skip.Switchover.From),
+			slog.Int64("to", skip.Switchover.To), slog.Bool("applied", skip.Switchover.Applied),
+			slog.Int64("read_start", skip.ReadStart), slog.Int64("read_end", skip.ReadEnd),
+			slog.Int64("evaluation_time", int64(skip.EvaluationTime)), slog.String("tenant", skip.Plan.TenantID),
+			slog.String("bk_biz_id", skip.Plan.BusinessID), slog.String("strategy_id", skip.Plan.StrategyID))
+	}
+}
+
+// saltSwitchoverReadObserver counts what each read of the salt switchovers came to, and names on a warning line each
+// table whose record, or an entry of it, it refused, once a warning interval. The reader calls it under its lock.
+func saltSwitchoverReadObserver(recorder *metric.Recorder, logger *observability.Logger, now func() time.Time,
+) func(result, table string) {
+	warned := map[string]time.Time{}
+	return func(result, table string) {
+		recorder.ObserveSaltSwitchoverRead(result)
+		if result != saltswitch.RecordMalformed || logger == nil {
+			return
+		}
+		at := now()
+		if last, named := warned[table]; named && at.Sub(last) < saltSwitchoverWarnInterval {
+			return
+		}
+		warned[table] = at
+		logger.WarnEvent(saltSwitchoverLogStage, result, 0, slog.String("table", table))
 	}
 }

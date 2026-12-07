@@ -2289,7 +2289,7 @@ func (r *scanResolver) returns(scope *scanScope, call *ast.CallExpr, result, dep
 // that enumerates what its producer can return, or shown to be outside any
 // closed set. By kind:
 //
-//	B1 (19): a range variable or a slice or map element whose producers are other closed lists;
+//	B1 (20): a range variable or a slice or map element whose producers are other closed lists;
 //	B2 (10): a map key or composite key of an output aggregation;
 //	B3 (8): a call through an interface or a func value;
 //	B4 (5): a value decoded from the store;
@@ -2320,6 +2320,7 @@ var closedLabelSetUnresolved = map[string]string{
 	"output_event_kind|worker/coordinator.go|writeEvents|dropped.EventKind":                                                                                          "PENDING B2",
 	"query_failure_code|access/uq/rejection.go|rejectionClass|strconv.Itoa(status)":                                                                                  "PENDING B5",
 	"query_failure_code|worker/stream_session.go|physicalFailureReason|execution.AttributeUnavailable(facts, execution.ReasonCode(contract.ReasonQueryUnavailable))": "PENDING B6",
+	"reason|access/source.go|readinessInvalidBindings|reason":                                                                                                        "PENDING B1",
 	"reason|cmd/alarmd/runtime_phase_two_production.go|Execute|result.CompletionCause.Reason":                                                                        "PENDING B6",
 	"reason|cmd/alarmd/runtime_phase_two_production.go|Execute|result.ReasonCode":                                                                                    "PENDING B6",
 	"reason|cmd/alarmd/slot_failure_reason.go|slotFailureReason|admission.QueryFailure()":                                                                            "PENDING B3",

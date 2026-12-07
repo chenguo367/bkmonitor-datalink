@@ -35,6 +35,13 @@ func thresholdOver(limit string) map[string]any {
 // connector. With kinds the first algorithm is of the kind given instead.
 func compileMultiDetectLevel(t *testing.T, connector string, kinds ...string) (*strategy.CompiledPlan, *strategy.Terminal) {
 	t.Helper()
+	return compileMultiDetectLevelOver(t, connector, thresholdOver("90"), kinds...)
+}
+
+// compileMultiDetectLevelOver is compileMultiDetectLevel with CPU's threshold
+// the one given.
+func compileMultiDetectLevelOver(t *testing.T, connector string, cpuThreshold map[string]any, kinds ...string) (*strategy.CompiledPlan, *strategy.Terminal) {
+	t.Helper()
 	if len(kinds) == 0 {
 		kinds = []string{strategy.DetectorKindMultiDetectThreshold, strategy.DetectorKindMultiDetectThreshold}
 	}
@@ -45,7 +52,7 @@ func compileMultiDetectLevel(t *testing.T, connector string, kinds ...string) (*
 	for index, kind := range kinds {
 		var config any = thresholdOver("90")
 		if kind == strategy.DetectorKindMultiDetectThreshold {
-			cpu, _ := json.Marshal(thresholdOver("90"))
+			cpu, _ := json.Marshal(cpuThreshold)
 			config = map[string]any{"dataset_name": "primary", "input": map[string]any{"ref": "cpu", "display_name": "CPU"}, "threshold": json.RawMessage(cpu),
 				"input_projection": projection, "requirements": []strategy.AlgorithmInputRequirement{primary}}
 			if index > 0 {
@@ -184,5 +191,50 @@ func TestOnlyAMultiDetectLevelIsJoinedStrictly(t *testing.T) {
 	if _, terminal := compileMultiDetectLevel(t, contract.LevelConnectorStrictAND, strategy.DetectorKindThreshold,
 		strategy.DetectorKindMultiDetectThreshold); terminal == nil || terminal.ReasonCode != contract.ReasonLevelInvalid {
 		t.Fatalf("a strict level of a Threshold and a MultiDetectThreshold compiled (%+v), want LEVEL_INVALID", terminal)
+	}
+}
+
+// The threshold of an input of an item detected over several says which of
+// its OR groups it met, as a Threshold of one query does: an event's facts
+// name the group, its operator and its limit (015 F1 section 7). CPU's is
+// over 1000 or over 90; at 95 it meets the second.
+func TestAMultiDetectThresholdSaysTheGroupItMet(t *testing.T) {
+	cpu := thresholdOver("1000")
+	cpu["groups"] = []map[string]any{
+		{"conditions": []map[string]any{{"operator": "GT", "threshold_decimal": "1000"}}},
+		{"conditions": []map[string]any{{"operator": "GT", "threshold_decimal": "90"}}},
+	}
+	plan, terminal := compileMultiDetectLevelOver(t, contract.LevelConnectorStrictAND, cpu)
+	if terminal != nil {
+		t.Fatalf("the level was refused: %+v", *terminal)
+	}
+	evaluator, err := NewEvaluator(NewDefaultRegistry())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := evaluator.PreparePlan(plan)
+	if err != nil {
+		t.Fatalf("PreparePlan() error = %v", err)
+	}
+	requirements := plan.Levels().At(0).Algorithms().At(1).InputRequirements()
+	bindings, primary := namedBindings(t, requirements, map[string][]contract.CanonicalRecordV2{
+		"primary": {namedRecord(t, 600, "95", nil)}, "input:memory": {namedRecord(t, 600, "86", nil)}})
+	input := execution.SeriesEvaluationInputRequest{
+		Consumer:       execution.ConsumerRef{Plan: execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "7"}, LevelID: 5, HasLevel: true},
+		SeriesIdentity: execution.SeriesIdentityDigest(primary.DimensionIdentity().Digest), Inputs: bindings,
+	}
+	for _, requirement := range requirements {
+		input.RequirementIDs = append(input.RequirementIDs, execution.RequirementID(requirement.RequirementID))
+	}
+	facts, _, _, err := evaluator.EvaluatePreparedSeriesRecord(context.Background(), prepared, []execution.SeriesEvaluationInputRequest{input}, primary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(facts) != 1 || facts[0].Result != FactResultAnomalous {
+		t.Fatalf("facts = %+v, want the level anomalous", facts)
+	}
+	evidence := facts[0].Evidence
+	if !evidence.HasMatchedAlgorithm || evidence.MatchedAlgorithmOrdinal != 0 || !evidence.HasMatchedGroup || evidence.MatchedGroupOrdinal != 1 {
+		t.Fatalf("evidence %+v, want CPU's threshold, its second group", evidence)
 	}
 }

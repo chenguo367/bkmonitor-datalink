@@ -189,6 +189,10 @@ var failureFacets = map[string]facets{
 	// what decided it was the active set - which Plans this deployment was
 	// told to run.
 	"PLAN_NOT_ACTIVE": {StageSchedule, ClassConfig, DependencyNone},
+	// A round not read because an input of it reads across a table's salt
+	// switchover (016 section 5.7): CONFIG, the switchover being the rollout
+	// of the table's configuration, at the query it would have read.
+	"SALT_SWITCHOVER": {StageQuery, ClassConfig, DependencyNone},
 	// The scheduler's span again, lost because the timeline stopped decoding
 	// and was rewritten: CONTRACT, as the unreadable timeline itself is -
 	// this deployment could not read what it had written - and not retention.

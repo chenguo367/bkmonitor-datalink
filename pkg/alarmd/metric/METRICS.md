@@ -1457,7 +1457,7 @@ Recovery windows of Levels detected over several inputs that the recovery walk d
 
 Labels: `reason`
 
-Rounds of items detected over several inputs that could not be decided, one per series and Level, by why: input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a key does not name alone, and stay at zero while every input reads at one period by exactly the common dimensions. Such a round neither fires nor recovers its alert, and is written as a point the Level could not use. Levels of one query never count. Every reason exists from the start.
+Rounds of items detected over several inputs that could not be decided, one per series whatever its Levels - the Levels share their inputs, and an input with nothing to judge at the round - not read, or read without the series - leaves every Level undecided alike - by why: input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a key does not name alone, and stay at zero while every input reads at one period by exactly the common dimensions. Such a round neither fires nor recovers its alert, and is written as a point the Level could not use. Levels of one query never count. Every reason exists from the start.
 
 ## alarmd_new_opens_total
 
@@ -2241,6 +2241,18 @@ Labels: `outcome`
 
 RunOne exits including panic, classified once by actual control flow.
 
+## alarmd_salt_switchover_reads_total
+
+Labels: `result`
+
+Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.salt_switchovers) a worker holds to skip a polled round that reads across one (016 section 5.7), by what each came to: result=ok, absent (no hash: every deployment without salt, as normal as ok), schema_unsupported (a hash of another schema: the copy held kept), failed (the read failed: the copy held kept), or record_malformed (a table's record, or an entry of it, refused by name: the good entries of one kept, the copy held of one refused whole; the table is named on the worker's warning line).
+
+## alarmd_salt_switchover_rounds_total
+
+Labels: `result`
+
+Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
+
 ## alarmd_schedule_cursor_advance_total
 
 Labels: `result`, `refusal`, `reason`, `in_flight`
@@ -2594,6 +2606,10 @@ The State cache's charge: each entry's value and key rounded to their size class
 Labels: `reason`
 
 Values a preflight read back of a stable member that the State cache kept as their bytes rather than compact, by why: legacy_frame (a record carrying stored record ids), series_guard (a record carrying a series guard), digest_shape (a digest not 64 lowercase hexadecimal characters), rebuilt_bytes (the member rebuilt to other bytes than were read back: a header written another way, by another build), rebuilt_view (it decoded to another view than the bytes did), unreadable (the bytes did not parse). Each kept as its bytes costs some four times a compact one in state_cache_bytes. written_diverged is no value kept as its bytes but a defect of the compact form, never expected: a compact member found to part from the bytes it was taken in from - a value this process wrote, taken in unchecked, that the check found otherwise (the first of each template and one in 1024 of the rest are checked as they are taken in), or one the Plan's sampled round of the day found not to rebuild to the stored bytes its digest names. From the first, the process checks every value it keeps compact and lets every compact member go, and a state_cache_diverged line names the strategy and the field. Every cell exists from the start.
+
+## alarmd_state_cache_compact_slot_digests
+
+Slot digests the State cache's compact tables hold, every Plan's summed: each Plan's table holds the digest of each Slot one of its compact members was last written at, once, and lets it go when no member names it, so this is about the Plans with a compact member, more where some members are left unwritten for a few rounds. It is not charged to state_cache_bytes. Growing with the process's age, round by round, while state_cache_entries{kind="compact"} holds steady is a table keeping digests no member names.
 
 ## alarmd_state_cache_departures_total
 

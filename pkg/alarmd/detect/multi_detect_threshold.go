@@ -70,6 +70,7 @@ func (multiDetectThresholdDetector) Evaluate(
 		predicateDigest: evaluation.PredicateDigest()}
 	if evaluation.Matched() {
 		result.result = FactResultAnomalous
+		result.matchedGroup, result.hasMatchedGroup = evaluation.MatchedGroup(), evaluation.MatchedGroup() >= 0
 	}
 	return result
 }

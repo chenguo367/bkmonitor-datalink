@@ -730,6 +730,9 @@ var codeChecks = map[string]verdict{
 	// word rather than the pruned one, because a reader asking where the
 	// rounds went is owed the active set and not retention.
 	"PLAN_NOT_ACTIVE": isNormal,
+	// Under no line either: a round not read because it reads across a table's salt switchover, which the rollout of
+	// salt asks for by design and which ends by itself once the reads are past it (016 section 5.7).
+	"SALT_SWITCHOVER": isNormal,
 
 	// This deployment's own stores and infrastructure did not answer. Retrying
 	// may help, and nobody outside can help.

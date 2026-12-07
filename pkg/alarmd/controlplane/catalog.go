@@ -2650,6 +2650,21 @@ func compilePlan(
 	for _, raw := range item.Algorithms {
 		rawAlgorithms[raw.Level] = append(rawAlgorithms[raw.Level], raw)
 	}
+	if multiDetect {
+		// Each level of an item detected over several inputs judges every
+		// input once (multiDetectAlgorithmRefusal), in the order of the
+		// inputs whatever order the level was written in: its events say the
+		// inputs in that order, and its levels alike.
+		order := make(map[string]int, len(inputs.multiDetectAll))
+		for index, input := range inputs.multiDetectAll {
+			order[input.Ref] = index
+		}
+		for level := range rawAlgorithms {
+			sort.SliceStable(rawAlgorithms[level], func(left, right int) bool {
+				return order[rawAlgorithms[level][left].InputRef] < order[rawAlgorithms[level][right].InputRef]
+			})
+		}
+	}
 	levelIDs := make([]int, 0, len(rawAlgorithms))
 	for level := range rawAlgorithms {
 		levelIDs = append(levelIDs, int(level))

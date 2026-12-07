@@ -77,6 +77,7 @@ var reasonSourcesV2 = map[string]ReasonSourceV2{
 	ReasonLevelBudgetExceeded:                ReasonSourceJudged,
 	ReasonDetectIntervalStorageNotSliding:    ReasonSourceJudged,
 	ReasonReadinessBudgetInvalid:             ReasonSourceJudged,
+	ReasonSaltSwitchover:                     ReasonSourceJudged,
 	ReasonSnapshotRetentionInsufficient:      ReasonSourceJudged,
 	ReasonCompletionOffsetBelowReserve:       ReasonSourceJudged,
 	// The records a query returned.
