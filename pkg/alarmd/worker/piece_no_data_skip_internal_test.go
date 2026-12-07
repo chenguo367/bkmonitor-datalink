@@ -54,29 +54,4 @@ func TestAPieceOfASplitStrategySkipsItsNoDataByName(t *testing.T) {
 				name, decided.outcome, len(decided.series), decided.mutation != nil)
 		}
 	}
-	// On a worker keeping the pieces' records, a piece of a split by series hash remembers and lists its groups and
-	// says nothing (016 B9 section 6.2, item 2): the group absent here is listed; a piece cut by a host key still skips.
-	for name, shard := range map[string]execution.ShardRef{"cut by its series' digest": execution.SeriesHashShard(1, 2), "cut by a host key": host} {
-		due := plan
-		due.Shard = shard
-		stream := noDataWiredStream(t, due, &horizonNoDataStore{groups: []execution.NoDataGroupMemory{open}, present: open.LastSeen})
-		stream.coordinator.ports.CrossPieces = &orderedCrossPieces{order: &[]string{}}
-		if err := stream.loadNoDataMemory(context.Background()); err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		decided, err := stream.noDataRoundFor(due, nil, execution.CompletenessFull)
-		if err != nil {
-			t.Fatalf("%s: %v", name, err)
-		}
-		if shard.Dimension != execution.SeriesHashDimension {
-			if decided.outcome != nodata.OutcomeSkippedPieceUnsupported || decided.cross != nil {
-				t.Errorf("%s on a worker keeping the records: %q, cross %v, want SKIPPED_PIECE_UNSUPPORTED", name, decided.outcome, decided.cross)
-			}
-			continue
-		}
-		if decided.outcome != nodata.OutcomeEvaluated || len(decided.series) != 0 || decided.cross == nil || decided.cross.Listed != 1 {
-			t.Errorf("%s on a worker keeping the records: %q with %d series and cross %+v, want EVALUATED, nothing said, "+
-				"the absent group listed", name, decided.outcome, len(decided.series), decided.cross)
-		}
-	}
 }

@@ -226,8 +226,6 @@ func (c *Config) credentialGroups() []credentialGroup {
 	}
 	// The realtime input clusters' credentials: the Worker reads realtime input.
 	realtime := c.PhaseTwo.RealtimeInput.credentialReferences()
-	// The feed cluster's credentials: the channel runs the feed operations.
-	feed := c.SRE.Feed.credentialReferences()
 	return []credentialGroup{
 		{references: everyRole, used: true},
 		{references: output, used: business},
@@ -235,7 +233,6 @@ func (c *Config) credentialGroups() []credentialGroup {
 		{references: cli, used: selected.Has(roles.Channel)},
 		{references: tracing, used: selected.Has(roles.Worker)},
 		{references: realtime, used: selected.Has(roles.Worker)},
-		{references: feed, used: selected.Has(roles.Channel)},
 	}
 }
 

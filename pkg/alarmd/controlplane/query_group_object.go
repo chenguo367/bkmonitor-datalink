@@ -49,12 +49,6 @@ const (
 	// object by name instead of decoding it without its metric and
 	// conditions and running the realtime item as a queried one.
 	queryGroupObjectContractVersionV5 = "alarmd-query-group-object-v5"
-	// queryGroupObjectContractVersionV6 is written on an object whose Plans
-	// are a piece of a realtime group split by series hash (016 B9 section
-	// 11, item 4): a reader that does not take a piece's series alone
-	// refuses it by name instead of judging every series of the group's
-	// input in the piece, each series once a piece.
-	queryGroupObjectContractVersionV6 = "alarmd-query-group-object-v6"
 	outputContextContractVersion      = "alarmd-output-context-v1"
 
 	// The two contracts' version strings are a prefix and a number, and the
@@ -63,7 +57,7 @@ const (
 	// corruption. The latest numbers are the ones the known-version checks
 	// above accept; a version bump moves both.
 	queryGroupObjectContractPrefix = "alarmd-query-group-object-v"
-	queryGroupObjectContractLatest = 6
+	queryGroupObjectContractLatest = 5
 	outputContextContractPrefix    = "alarmd-output-context-v"
 	outputContextContractLatest    = 1
 )
@@ -81,13 +75,9 @@ func newerContractVersion(version, prefix string, latest int) bool {
 }
 
 // queryGroupObjectVersion selects the oldest contract that preserves every
-// Plan: v6 for pieces of a split by series hash, v5 for realtime parts, v4 for
-// exclusions, v3 for effective-time snapshots, v2 for target plans, and v1
-// otherwise.
+// Plan: v5 for realtime parts, v4 for exclusions, v3 for effective-time
+// snapshots, v2 for target plans, and v1 otherwise.
 func queryGroupObjectVersion(plans []QueryGroupPlanObject) string {
-	if planObjectsArePiecesOfASeriesHashSplit(plans) {
-		return queryGroupObjectContractVersionV6
-	}
 	if planObjectsCarryRealtime(plans) {
 		return queryGroupObjectContractVersionV5
 	}
@@ -113,7 +103,7 @@ func queryGroupObjectVersion(plans []QueryGroupPlanObject) string {
 // that contract version.
 func knownQueryGroupObjectVersion(version string) bool {
 	return version == queryGroupObjectContractVersion || version == queryGroupObjectContractVersionV2 || version == queryGroupObjectContractVersionV3 || version == queryGroupObjectContractVersionV4 ||
-		version == queryGroupObjectContractVersionV5 || version == queryGroupObjectContractVersionV6
+		version == queryGroupObjectContractVersionV5
 }
 
 // queryGroupObjectDomain reads the contract version a stored object declares

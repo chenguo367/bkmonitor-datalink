@@ -25,25 +25,16 @@ import (
 
 // heldWatch is what a Slot's dispatch did with the slices it held for the
 // slices out to land: each held and judged again, in order, the most held at
-// once, and the reads handed out between a slice held and judged again
-// (handedHeld). A read is counted as it is handed, on the dispatch's
-// goroutine, in its order with the holding: as it begins, on its own
-// goroutine, a read handed before a slice was held can begin after, and
-// read so would be one begun while it was held (began, said only).
+// once, and the reads that began between a slice held and judged again.
 type heldWatch struct {
-	mu     sync.Mutex
-	begun  int
-	handed int
-	// handedAhead is the reads ahead handed in all.
-	handedAhead int
-	at          map[string]int
-	handedAt    map[string]int
-	held        []string
-	again       int
-	most        int
-	began       []string
-	handedHeld  []string
-	holding     int
+	mu      sync.Mutex
+	begun   int
+	at      map[string]int
+	held    []string
+	again   int
+	most    int
+	began   []string
+	holding int
 	// firstHeld, when set, is closed as the first slice is held.
 	firstHeld chan struct{}
 }
@@ -52,15 +43,7 @@ type heldWatch struct {
 // every slice held and judged again (worker.SetSliceHeldForTest).
 func watchHeld(t *testing.T, fixture *slicedFixture) *heldWatch {
 	t.Helper()
-	watch := &heldWatch{at: map[string]int{}, handedAt: map[string]int{}}
-	worker.SetSliceReadHandedForTest(t, func(readAhead bool) {
-		watch.mu.Lock()
-		watch.handed++
-		if readAhead {
-			watch.handedAhead++
-		}
-		watch.mu.Unlock()
-	})
+	watch := &heldWatch{at: map[string]int{}}
 	before := fixture.source.beforeReadAs
 	fixture.source.beforeReadAs = func(ctx context.Context, readAhead bool) {
 		watch.mu.Lock()
@@ -76,7 +59,6 @@ func watchHeld(t *testing.T, fixture *slicedFixture) *heldWatch {
 		defer watch.mu.Unlock()
 		if !again {
 			watch.at[prefix] = watch.begun
-			watch.handedAt[prefix] = watch.handed
 			watch.held = append(watch.held, prefix)
 			watch.holding++
 			watch.most = max(watch.most, watch.holding)
@@ -90,9 +72,6 @@ func watchHeld(t *testing.T, fixture *slicedFixture) *heldWatch {
 		watch.again++
 		if n := watch.begun - watch.at[prefix]; n != 0 {
 			watch.began = append(watch.began, fmt.Sprintf("%s: %d", prefix, n))
-		}
-		if n := watch.handed - watch.handedAt[prefix]; n != 0 {
-			watch.handedHeld = append(watch.handedHeld, fmt.Sprintf("%s: %d", prefix, n))
 		}
 	})
 	return watch
@@ -202,13 +181,6 @@ func TestASliceHeldReadsNoneAheadUntilItIsJudgedAgain(t *testing.T) {
 		fixture, request, watch := heldFixture(t, []string{"zzv", "zzw", "zzx", "zzy", "zzz"}, 16)
 		holdLastChildUntilHeld(t, fixture, watch, "zzv", "[^0-7]")
 		assertHeldBeganNoRead(t, fixture, request, watch)
-		// A case about reads ahead that saw none handed says nothing of them.
-		watch.mu.Lock()
-		ahead := watch.handedAhead
-		watch.mu.Unlock()
-		if ahead == 0 {
-			t.Fatalf("round %d: no read ahead handed out; the case reads four slices at once and has to", round)
-		}
 	}
 }
 
@@ -240,16 +212,13 @@ func assertHeldBeganNoRead(t *testing.T, fixture *slicedFixture, request executi
 	first := len(fixture.source.calls)
 	result, err := fixture.coordinator.Execute(ctx, request)
 	watch.mu.Lock()
-	held, began, handed := slices.Clone(watch.held), slices.Clone(watch.began), slices.Clone(watch.handedHeld)
+	held, began := slices.Clone(watch.held), slices.Clone(watch.began)
 	watch.mu.Unlock()
 	if len(held) == 0 {
 		t.Fatalf("fixture: no slice held (result=%+v err=%v)", result, err)
 	}
-	if len(handed) > 0 {
-		t.Fatalf("reads handed out while a slice was held, by the slice held: %v (held %v; begun meanwhile %v)", handed, held, began)
-	}
 	if len(began) > 0 {
-		t.Logf("reads handed before a slice was held began while it was held, by the slice held: %v (held %v)", began, held)
+		t.Fatalf("reads began while a slice was held, by the slice held: %v (held %v)", began, held)
 	}
 	if err != nil || !result.Completed {
 		t.Fatalf("Execute() result=%+v err=%v, want the Slot completed", result, err)

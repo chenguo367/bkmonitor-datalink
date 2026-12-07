@@ -80,8 +80,4 @@ type RealtimeHoldingFacts struct {
 	SourceQueryGroup string `json:"source_query_group,omitempty"`
 	SourceNextSlot   int64  `json:"source_next_slot,omitempty"`
 	Boundary         int64  `json:"boundary,omitempty"`
-	// MergedKept and MergedDropped are a piece's merge of several sources truncated past its Plan's bound
-	// (StageRealtimePieceSourcesTruncated): the groups it kept and those it dropped.
-	MergedKept    int `json:"merged_kept,omitempty"`
-	MergedDropped int `json:"merged_dropped,omitempty"`
 }

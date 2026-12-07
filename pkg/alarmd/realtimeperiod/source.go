@@ -453,8 +453,6 @@ func (source *Source) deliver(ctx context.Context, request execution.QueryExecut
 	frozen access.FrozenPlan, provider execution.QueryProvider) (execution.QueryExecutionCompletion, error) {
 	config := source.config.Access
 	config.MinReadyDelay, config.Lookback, config.LiveReserve, config.Now = minReadyDelay, nil, nil, source.now
-	// A realtime Slot reads its period's points, not VM: no salt switchover biases them.
-	config.PlanSkips = nil
 	// The watermark said the period may be read: no settling wait, nor a
 	// read hold the group took from the polled group it took its Plans from.
 	config.ReadinessJudged = true
@@ -785,8 +783,7 @@ var ErrDimensionsConflict = errors.New("alarmd realtimeperiod: two labels of a p
 // PointDimensions is a point's dimensions as facts' normalization names
 // them: its labels under their dimension aliases, the identity fields alone
 // unless its dimensions are dynamic and then all but those the contract
-// excludes and the salt label (execution.SaltLabel), each value JSON-encoded -
-// the
+// excludes, each value JSON-encoded - the
 // dimensions its record carries as its period closes, and as an event is
 // written early for it. Two labels naming one dimension is
 // ErrDimensionsConflict.
@@ -800,7 +797,6 @@ func PointDimensions(facts execution.QueryPlanFacts, point realtimeinput.Point) 
 	for _, name := range normalization.DatasetContract.DynamicDimensionsExclude {
 		excluded[name] = true
 	}
-	excluded[execution.SaltLabel] = true
 	dimensions := make(map[string]json.RawMessage, len(point.Labels))
 	for _, label := range point.Labels {
 		name := label.Name
@@ -856,20 +852,6 @@ func periodRecord(facts execution.QueryPlanFacts, start, receivedAt int64, point
 		DimensionIdentity: contract.DimensionIdentityV2{Fields: identity.Fields, Digest: identity.Encoding.Digest},
 		Values:            map[string]json.RawMessage{facts.Normalization.CanonicalValueField: json.RawMessage(value)},
 		Dimensions:        dimensions, ReceivedTime: receivedAt}, identity, true, nil
-}
-
-// PointSeriesDigest is the digest of point's series as its group's facts derive it - the series identity digest its
-// record carries, and its State key (016 B9 section 4).
-func PointSeriesDigest(facts execution.QueryPlanFacts, point realtimeinput.Point) (string, error) {
-	dimensions, err := PointDimensions(facts, point)
-	if err != nil {
-		return "", err
-	}
-	identity, err := execution.DeriveSeriesIdentity(facts, dimensions)
-	if err != nil {
-		return "", err
-	}
-	return identity.Encoding.Digest, nil
 }
 
 // periodSeries is a record's series as its physical query delivers it:

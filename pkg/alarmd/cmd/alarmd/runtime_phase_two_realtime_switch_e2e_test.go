@@ -12,7 +12,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -38,7 +37,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 )
 
 const (
@@ -126,8 +124,6 @@ type realtimeSwitchFull struct {
 	// VictoriaMetrics adds to a series as an unaggregated query returns it, beside the series' own.
 	hosts    []string
 	vmLabels bool
-	// salted has the query service answer each series of vmLabels with the salt label too, as a salted table's.
-	salted atomic.Bool
 	// lines are the Worker's observations that are not a success, for the diagnosis.
 	linesMu sync.Mutex
 	lines   []observability.Observation
@@ -191,18 +187,13 @@ func openRealtimeSwitchFullOf(t *testing.T, applying bool, hosts []string, vmLab
 		at := strconv.FormatInt((askedWindowEnd(end, payload.NotTimeAlign)-1)*1000, 10)
 		value := strconv.FormatFloat(full.polled.Load().(float64), 'f', -1, 64)
 		series := make([]string, 0, len(full.hosts))
-		for index, host := range full.hosts {
+		for _, host := range full.hosts {
 			keys, values := `"host"`, `"`+host+`"`
 			if full.vmLabels {
 				// An unaggregated query's series as the service returns it: every label of the series, those
 				// VictoriaMetrics adds among them, and the two the platform leaves out of a REAL_TIME item's dimensions.
 				keys = `"__name__","bk_cmdb_level","bk_supplier_id","db","host","result_table_id"`
 				values = `"usage_value","[]","0","system","` + host + `","system.cpu"`
-				if full.salted.Load() {
-					// A salted table's series: the salt label among the others, each host in a bucket of its own.
-					keys = `"__name__","bk_cmdb_level","bk_salt","bk_supplier_id","db","host","result_table_id"`
-					values = `"usage_value","[]","` + strconv.Itoa(index) + `","0","system","` + host + `","system.cpu"`
-				}
 			}
 			series = append(series, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],`+
 				`"group_keys":[`+keys+`],"group_values":[`+values+`],"values":[[`+at+`,`+value+`]]}`)
@@ -349,10 +340,7 @@ func (full *realtimeSwitchFull) warmPolled(polled execution.QueryGroupIdentity) 
 }
 
 // toRealtime has the channel apply the item, runs the rounds that compile it in process, and returns its Query
-// Group and first Slot. The Worker's executable view is sent by the control stream on its own: on a loaded host the
-// rounds can end before the view holds the new group, or before the Worker holds its runner. Either is asked again
-// after the view is given a moment to settle and another round, until the test's deadline; any other refusal fails
-// at once.
+// Group and first Slot.
 func (full *realtimeSwitchFull) toRealtime() (execution.QueryGroupIdentity, int64) {
 	full.t.Helper()
 	full.channel(true)
@@ -360,22 +348,11 @@ func (full *realtimeSwitchFull) toRealtime() (execution.QueryGroupIdentity, int6
 		full.rounds()
 	}
 	group := full.realtimeGroup()
-	var first execution.EvaluationTime
-	testwait.Until(full.t, "the realtime Query Group's first Slot in the Worker's view", func() bool {
-		var err error
-		first, err = full.worker.realtimeNextSlot(context.Background(), group)
-		if err == nil {
-			return true
-		}
-		var view *scheduler.ViewNotExecutableError
-		if !(errors.As(err, &view) && view.Reason == string(viewGateNotInView)) && !errors.Is(err, errFrozenPlanNotHeld) {
-			full.diagnose()
-			full.t.Fatalf("the realtime Query Group's first Slot: %v", err)
-		}
-		settleExecutableViewBestEffort(context.Background(), full.worker, 300*time.Millisecond)
-		full.rounds()
-		return false
-	})
+	first, err := full.worker.realtimeNextSlot(context.Background(), group)
+	if err != nil {
+		full.diagnose()
+		full.t.Fatalf("the realtime Query Group's first Slot: %v", err)
+	}
 	return group, int64(first)
 }
 
@@ -869,22 +846,4 @@ func TestARealtimeItemOfOneSeriesSwitchedToItsInProcessReadAlertsWithItsDimensio
 	}
 	full.realtimeSlot(group, boundary, 90)
 	full.alertsPerHost(boundary, hosts)
-}
-
-// A REAL_TIME item read polled runs on across its table's salting: a series the query service answers with the salt
-// label is the series it answered before without it - the label is a system one, no dimension - so a crossing before
-// the table was salted and one after alert as two of five, once per host, each under its host alone.
-func TestARealtimeItemReadPolledRunsOnAcrossItsTablesSalting(t *testing.T) {
-	hosts := []string{"192.0.2.11", "192.0.2.12"}
-	full := openRealtimeSwitchFullOf(t, false, hosts, true)
-	polled := full.onlyGroup()
-	end := full.warmPolled(polled)
-	full.polled.Store(float64(90))
-	full.runPolled(polled, end)
-	if events := full.eventsAt(end); len(events) != 0 {
-		t.Fatalf("the polled Slot at %d wrote %d events, want none on one crossing of two", end, len(events))
-	}
-	full.salted.Store(true)
-	full.runPolled(polled, end+60)
-	full.alertsPerHost(end+60, hosts)
 }

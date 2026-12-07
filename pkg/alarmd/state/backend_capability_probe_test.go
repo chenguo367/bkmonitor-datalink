@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -35,10 +34,6 @@ type withoutCompareAndSet struct{ *casMemoryBackend }
 
 func (withoutCompareAndSet) CompareAndSet() {}
 
-type withoutNoDataMerge struct{ *casMemoryBackend }
-
-func (withoutNoDataMerge) RankAdd() {}
-
 func probeOptions(router StorageRouter) ExecutionStoreOptions {
 	return ExecutionStoreOptions{
 		Prefix: "alarmd", Router: router, MaxValueBytes: 4096, MaxItemsPerCall: 4,
@@ -57,13 +52,10 @@ func TestAnExecutionStoreRefusesToOpenOnATargetLackingACapability(t *testing.T) 
 		name    string
 		backend Backend
 		lacks   BackendCapability
-		// implies is what lacking it lacks besides: merging is done on the no-data hash (NoDataMergeBackend).
-		implies []BackendCapability
 	}{
-		{"no compare-and-set", withoutCompareAndSet{full}, CapabilityCompareAndSet, nil},
-		{"no lifetime renewal", withoutLifetime{full}, CapabilityLifetime, nil},
-		{"no no-data hash", withoutNoDataHash{full}, CapabilityNoDataHash, []BackendCapability{CapabilityNoDataMerge}},
-		{"no no-data merge", withoutNoDataMerge{full}, CapabilityNoDataMerge, nil},
+		{"no compare-and-set", withoutCompareAndSet{full}, CapabilityCompareAndSet},
+		{"no lifetime renewal", withoutLifetime{full}, CapabilityLifetime},
+		{"no no-data hash", withoutNoDataHash{full}, CapabilityNoDataHash},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			router, err := NewFixedRouter("primary", tc.backend)
@@ -79,7 +71,7 @@ func TestAnExecutionStoreRefusesToOpenOnATargetLackingACapability(t *testing.T) 
 				t.Fatalf("refusal %q does not name the target and the missing capability %s", text, tc.lacks)
 			}
 			for _, other := range executionStoreCapabilities {
-				if other != tc.lacks && !slices.Contains(tc.implies, other) && strings.Contains(text, string(other)) {
+				if other != tc.lacks && strings.Contains(text, string(other)) {
 					t.Fatalf("refusal %q blames %s, which the backend has", text, other)
 				}
 			}
@@ -163,7 +155,6 @@ func TestEveryPointOfUseAssertionIsProbedAtOpen(t *testing.T) {
 		// are counted failed and renewed again next round, and the second
 		// stage writes State whole.
 		"SegmentRenewBackend": true,
-		"NoDataMergeBackend":  true,
 	}
 	// The names above are the ones backendHas maps to capabilities; a name
 	// added here without a backendHas branch would pass the scan and probe
@@ -171,7 +162,7 @@ func TestEveryPointOfUseAssertionIsProbedAtOpen(t *testing.T) {
 	for name, capability := range map[string]BackendCapability{
 		"CompareAndSetBackend": CapabilityCompareAndSet, "LifetimeBackend": CapabilityLifetime,
 		"NoDataHashBackend": CapabilityNoDataHash, "SlotAppliedBackend": CapabilitySlotApplied,
-		"NoDataEndBackend": CapabilityNoDataEnd, "NoDataMergeBackend": CapabilityNoDataMerge,
+		"NoDataEndBackend": CapabilityNoDataEnd,
 	} {
 		if backendHas(&readOnlyBackend{}, capability) {
 			t.Fatalf("backendHas says a read-only backend has %s (%s)", capability, name)
@@ -200,8 +191,7 @@ func TestEveryPointOfUseAssertionIsProbedAtOpen(t *testing.T) {
 			}
 		}
 	}
-	for _, required := range []string{"CompareAndSetBackend", "LifetimeBackend", "NoDataHashBackend", "SlotAppliedBackend", "NoDataEndBackend",
-		"NoDataMergeBackend"} {
+	for _, required := range []string{"CompareAndSetBackend", "LifetimeBackend", "NoDataHashBackend", "SlotAppliedBackend", "NoDataEndBackend"} {
 		if !seen[required] {
 			t.Errorf("no point of use asserts %s any more; drop it from the probe or the scan is stale", required)
 		}

@@ -43,15 +43,6 @@ const (
 	// StateReadPlanSegments is the Plans' marks read for an object page,
 	// outside any Slot.
 	StateReadPlanSegments = "plan_segments"
-	// StateReadCrossPieceRecords is piece 0's read of each piece's record of
-	// a period, one key a piece (016 B9 section 6.2).
-	StateReadCrossPieceRecords = "cross_piece_records"
-	// StateReadCrossPieceConfirmations is each piece's read of its split's
-	// confirmed watermark, one key a split piece of the Slot.
-	StateReadCrossPieceConfirmations = "cross_piece_confirmations"
-	// StateReadCrossPieceRosters is piece 0's read of each piece's roster
-	// account of a period, one key a piece.
-	StateReadCrossPieceRosters = "cross_piece_rosters"
 	// StateReadOther is a read of a purpose this build does not name, which
 	// should never be: non-zero is a defect.
 	StateReadOther = "other"
@@ -59,8 +50,7 @@ const (
 
 // StateReadPurposes lists them.
 var StateReadPurposes = []string{StateReadRuntime, StateReadRuntimeVerify, StateReadCarry, StateReadGapLoad, StateReadGapApply,
-	StateReadSequential, StateReadSegmentMark, StateReadSegmentPage, StateReadPlanSegments, StateReadCrossPieceRecords,
-	StateReadCrossPieceConfirmations, StateReadCrossPieceRosters, StateReadOther}
+	StateReadSequential, StateReadSegmentMark, StateReadSegmentPage, StateReadPlanSegments, StateReadOther}
 
 // StateReadStats is the store's MGETs by purpose: the calls that reached
 // the backend, answered or not, and the keys they asked for.

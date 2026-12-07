@@ -14,8 +14,6 @@ import (
 	"net"
 	"net/http"
 	"reflect"
-	"strconv"
-	"sync"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -45,7 +43,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
@@ -261,7 +258,7 @@ func openProductionPhaseTwoBundleWithDependencies(
 		if closeResources != nil {
 			err = closeResources(shutdownCtx)
 		}
-		return errors.Join(err, shutdownStep("close role runtime", runtime.Close()))
+		return errors.Join(err, runtime.Close())
 	}
 	return bundle, nil
 }
@@ -679,13 +676,6 @@ func openProductionPhaseTwoBundleAssembly(
 		ObserveSeriesPulled:       seriesPullTally.Add,
 		Lookback:                  lookbackEngine,
 		LiveReserve:               liveReserve,
-		PlanSkips: &saltswitch.Skips{
-			Reader: saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
-				cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, external.Now,
-				saltSwitchoverReadObserver(recorder, logger, external.Now)),
-			Observe: recorder.ObserveSaltSwitchoverRound,
-			Skipped: saltSwitchoverSkipLogger(logger, external.Now),
-		},
 	}
 	querySource, err := access.NewSource(frozen, queryClient, productionQueryPermitAcquirer{flights: flights}, accessConfig)
 	if err != nil {
@@ -761,8 +751,8 @@ func openProductionPhaseTwoBundleAssembly(
 	stopDiagnosticWriter := func() {}
 	closeLegacyClients := func() error {
 		var errs []error
-		for index, client := range legacyClients {
-			errs = append(errs, shutdownStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
+		for _, client := range legacyClients {
+			errs = append(errs, client.Close())
 		}
 		return errors.Join(errs...)
 	}
@@ -904,7 +894,7 @@ func openProductionPhaseTwoBundleAssembly(
 		EffectiveTime: legacyTime.Provider(),
 		Finalization:  frozen, Activation: repository, Query: realtime.router, Sequencer: sequencer,
 		Evaluator: evaluator, Admission: admitter, GapGuard: executionStore, Events: events,
-		NoData: executionStore, CrossPieces: executionStore, NoDataMerges: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
+		NoData: executionStore, NoDataEnds: executionStore, NoDataManualCloses: executionStore, Hosts: hostBusiness, State: executionStore, Progress: progressStore, Observer: observer,
 		SourceLiveness:    sourceLiveness,
 		ExecutionEvidence: slotAppliedMarks,
 		// How each BeginSlot went, and why a begun Slot was not written down.
@@ -926,15 +916,18 @@ func openProductionPhaseTwoBundleAssembly(
 		// group consumed (016 B9 6.1).
 		ObservePieceInherited:    recorder.ObservePieceInherited,
 		ObservePieceConsumedRead: recorder.ObservePieceConsumedRead,
-		ObserveCrossPieceJudged:  recorder.ObserveCrossPieceJudged, ObserveCrossPieceConfirmation: recorder.ObserveCrossPieceConfirmation,
-		ObserveCrossPieceBehind: recorder.ObserveCrossPieceBehind,
-		Targets:                 targetResolver,
-		ScopeGroups:             scopeGroups,
+		Targets:                  targetResolver,
+		ScopeGroups:              scopeGroups,
 		// The State cache borrows what no Slot has reserved of the retained
 		// pool and gives it back when a Slot needs it.
 		RetainedBorrower: executionStore.StateCacheBorrower(),
 	}
-	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, phaseTwoProvisionalBudget(cfg))
+	coordinator, err := worker.NewSlotExecutionCoordinator(workerPorts, worker.ProvisionalBudget{
+		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
+		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
+		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
+		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -1448,19 +1441,18 @@ func openProductionPhaseTwoBundleAssembly(
 			stopLiveness()
 			viewServer.Close()
 			eventsClosed = true
-			closers := []error{shutdownStep("stop realtime", realtimeErr), shutdownStep("shut down events", events.Shutdown(shutdownCtx)),
-				shutdownStep("close cli", closeCLI()), shutdownStep("shut down traces", shutdownTraces(shutdownCtx, traces))}
+			closers := []error{realtimeErr, events.Shutdown(shutdownCtx), closeCLI(), shutdownTraces(shutdownCtx, traces)}
 			if !runtimeClientIsSource {
-				closers = append(closers, shutdownStep("close runtime client", runtimeClient.Close()))
+				closers = append(closers, runtimeClient.Close())
 			}
 			if cmdbClientOwned {
-				closers = append(closers, shutdownStep("close cmdb client", cmdbClient.Close()))
+				closers = append(closers, cmdbClient.Close())
 			}
 			if dynamicConfigClientOwned {
-				closers = append(closers, shutdownStep("close dynamic config client", dynamicConfigClient.Close()))
+				closers = append(closers, dynamicConfigClient.Close())
 			}
 			if targetGroupClientOwned {
-				closers = append(closers, shutdownStep("close target group client", targetGroupClient.Close()))
+				closers = append(closers, targetGroupClient.Close())
 			}
 			return errors.Join(append(closers, closeLegacyClients())...)
 		},
@@ -2076,79 +2068,4 @@ func listenStoreCalls(recorder *metric.Recorder, tracker *fleet.Tracker) {
 	recorder.OnRedisCallerFailure(func(caller, reason string, at time.Time) {
 		tracker.ObserveStoreCall(fleet.StoreCallFailure{Caller: caller, Reason: reason, At: at})
 	})
-}
-
-// phaseTwoProvisionalBudget is the Slot coordinator's budget under cfg.
-func phaseTwoProvisionalBudget(cfg config.Config) worker.ProvisionalBudget {
-	return worker.ProvisionalBudget{
-		MaxSeries: cfg.PhaseTwo.Coordinator.MaxSeries, MaxRetainedBytes: cfg.PhaseTwo.Coordinator.MaxRetainedBytes,
-		MaxStateMutations: cfg.PhaseTwo.Coordinator.MaxStateMutations, MaxEvents: cfg.PhaseTwo.Coordinator.MaxEvents,
-		MaxGapMutations: cfg.PhaseTwo.Coordinator.MaxGapMutations, StoreMaxItems: uint64(cfg.Limits.Store.MaxKeysPerBatch),
-		QueryPermits: cfg.PhaseTwo.Scheduler.ProcessQueryPermits, PieceSeriesPlansCap: cfg.PhaseTwo.RealtimeInput.PieceSeriesPlansCap,
-	}
-}
-
-// saltSwitchoverReadInterval is how often a worker reads the tables' salt switchovers again: well inside the publishing
-// round a switchover's from is written ahead of its table's salt change by (016 section 5.7).
-const saltSwitchoverReadInterval = 10 * time.Second
-
-// saltSwitchoverLogStage is the stage the worker's warning line of a salt switchover record it refused is written under.
-const saltSwitchoverLogStage = "salt_switchover_read"
-
-// saltSwitchoverWarnInterval is how often a table whose record is refused read after read is named again: the counter
-// counts every read, and the line need only say which table, not once a read interval for as long as it stays so.
-const saltSwitchoverWarnInterval = 10 * time.Minute
-
-// saltSwitchoverSkipStage is the stage the worker's line of a round skipped for a salt switchover is written under.
-const saltSwitchoverSkipStage = "salt_switchover_skip"
-
-// saltSwitchoverSkipInterval is how often a switchover of a table that skips round after round is named again: the
-// counter counts every round, and the line need only say which table and switchover skip them and what read crossed it.
-const saltSwitchoverSkipInterval = 10 * time.Minute
-
-// saltSwitchoverSkipLogger names on an info line each round skipped for a salt switchover - the table, the switchover,
-// the seconds the read spans, the Plan and the round - once a skip interval for each switchover of a table.
-func saltSwitchoverSkipLogger(logger *observability.Logger, now func() time.Time) func(saltswitch.Skip) {
-	var mu sync.Mutex
-	named := map[string]time.Time{}
-	return func(skip saltswitch.Skip) {
-		if logger == nil {
-			return
-		}
-		key := skip.Table + "|" + strconv.FormatInt(skip.Switchover.From, 10)
-		at := now()
-		mu.Lock()
-		last, seen := named[key]
-		if seen && at.Sub(last) < saltSwitchoverSkipInterval {
-			mu.Unlock()
-			return
-		}
-		named[key] = at
-		mu.Unlock()
-		logger.InfoEvent(saltSwitchoverSkipStage, skip.Result, 0, slog.String("table", skip.Table),
-			slog.String("kind", skip.Switchover.Kind), slog.Int64("from", skip.Switchover.From),
-			slog.Int64("to", skip.Switchover.To), slog.Bool("applied", skip.Switchover.Applied),
-			slog.Int64("read_start", skip.ReadStart), slog.Int64("read_end", skip.ReadEnd),
-			slog.Int64("evaluation_time", int64(skip.EvaluationTime)), slog.String("tenant", skip.Plan.TenantID),
-			slog.String("bk_biz_id", skip.Plan.BusinessID), slog.String("strategy_id", skip.Plan.StrategyID))
-	}
-}
-
-// saltSwitchoverReadObserver counts what each read of the salt switchovers came to, and names on a warning line each
-// table whose record, or an entry of it, it refused, once a warning interval. The reader calls it under its lock.
-func saltSwitchoverReadObserver(recorder *metric.Recorder, logger *observability.Logger, now func() time.Time,
-) func(result, table string) {
-	warned := map[string]time.Time{}
-	return func(result, table string) {
-		recorder.ObserveSaltSwitchoverRead(result)
-		if result != saltswitch.RecordMalformed || logger == nil {
-			return
-		}
-		at := now()
-		if last, named := warned[table]; named && at.Sub(last) < saltSwitchoverWarnInterval {
-			return
-		}
-		warned[table] = at
-		logger.WarnEvent(saltSwitchoverLogStage, result, 0, slog.String("table", table))
-	}
 }

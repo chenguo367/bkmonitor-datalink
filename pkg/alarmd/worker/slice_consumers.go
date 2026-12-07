@@ -46,15 +46,6 @@ var sliceReadTakenForTest atomic.Pointer[func(slice execution.InputSlice)]
 // as it judges it again.
 var sliceHeldForTest atomic.Pointer[func(slice execution.InputSlice, again bool)]
 
-// sliceReadHandedForTest, set only by cases, is told each read as it is
-// handed out (handRead): a slice to read (readAhead false), or a read ahead
-// begun (true). Told on the goroutine that hands it, before the read can
-// begin: with k consumers the dispatch's, in its order with the slices it
-// holds and judges again (sliceHeldForTest). A read begins on its own
-// goroutine some time after, so what the reads begin at says nothing of when
-// they were handed.
-var sliceReadHandedForTest atomic.Pointer[func(readAhead bool)]
-
 // sliceConsumerProcsForTest, set only by cases, is the cores a case asks
 // sliceConsumersByCores for (sliceConsumers).
 var sliceConsumerProcsForTest atomic.Int32
@@ -376,7 +367,7 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 			if ahead == nil {
 				// Counted by the reads in flight with it: the consumers'
 				// and the reads ahead.
-				dispatch.handRead(busyConsumers(consumers), false)
+				dispatch.noteReadBegan(busyConsumers(consumers))
 			}
 			consumer.jobs <- sliceJob{leaf: leaf, ahead: ahead}
 		}

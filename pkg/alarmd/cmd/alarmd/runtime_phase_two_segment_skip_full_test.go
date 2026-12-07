@@ -17,7 +17,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -465,66 +464,5 @@ func TestAMemberLeftStillCountsTheRecoveryItDecidedWithoutAMessage(t *testing.T)
 	}
 	if sum(writing) == 0 {
 		t.Fatal("no RECOVERY was decided: the case is not the one it is about")
-	}
-}
-
-// A view the Leader's round has not reached is not settled, though it is at its record's timeline revision: a round
-// taking the segment skip word back leaves the timeline as it was, and the Slot reads the word from the view entry
-// the Worker holds - the one before the round, with the word, until the control stream brings the round's view. The
-// settle says so by the word, so a case's next Slot does not run on it.
-func TestAViewBehindTheLeadersSegmentSkipWordIsNotSettled(t *testing.T) {
-	ctx := context.Background()
-	full := openSegmentSkipFull(t, nil)
-	for round := 0; round < 8 && full.skipped() == 0; round++ {
-		full.round()
-	}
-	if full.skipped() == 0 || len(full.worker.queryGroups) != 1 {
-		t.Fatalf("by default: %v writes left out, Query Groups %v; want the quiet series' write left out",
-			full.skipped(), full.worker.queryGroups)
-	}
-	group := full.worker.queryGroups[0]
-	// One round more: the round that set the word sent the view without the record's fields, and the next one sends
-	// them, the word among them.
-	full.round()
-	if entry, inView := full.worker.dependencies.ViewClient.Entry(group); !inView || !entry.Assignment.Complete() ||
-		entry.Assignment.SegmentSkip == 0 {
-		t.Fatalf("the Worker's view entry %+v (in view %t), want the record's fields and the word", entry.Assignment, inView)
-	}
-	control := ownershipOf(t, full.control)
-	reader, ok := control.dependencies.Store.(interface {
-		ReadWorker(context.Context, string) (ownership.WorkerRegistration, bool, error)
-	})
-	if !ok {
-		t.Fatalf("the Control's store %T reads no registration", control.dependencies.Store)
-	}
-	registration, found, err := reader.ReadWorker(ctx, full.cfg.PhaseTwo.Worker.ID)
-	if err != nil || !found {
-		t.Fatalf("the Worker's registration = (%v, %v)", found, err)
-	}
-	older := registration
-	older.WorkerID = "alarmd-worker-without-the-skip"
-	older.Capabilities = nil
-	for _, capability := range registration.Capabilities {
-		if capability != ownership.CapabilitySegmentSkip {
-			older.Capabilities = append(older.Capabilities, capability)
-		}
-	}
-	if err := control.dependencies.Store.RegisterWorker(ctx, older); err != nil {
-		t.Fatal(err)
-	}
-	// The round takes the word back; its view does not reach the Worker.
-	withholdControlStreamForTest(full.control)
-	t.Cleanup(func() { restoreControlStreamForTest(full.control) })
-	full.clock.Store(full.slot + 1)
-	if err := full.control.refreshAndReconcile(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	record, err := control.dependencies.Store.ReadAssignment(ctx, group)
-	if err != nil || record.SegmentSkip != 0 {
-		t.Fatalf("the record after the round: word %d (%v), want it taken back", record.SegmentSkip, err)
-	}
-	err = settleExecutableView(settleBy(t, time.Now().Add(settleMargin+2*time.Second)), ctx, full.worker, time.Second)
-	if err == nil || !strings.Contains(err.Error(), "local check passes on segment skip words") {
-		t.Fatalf("settling a view behind the round's word: %v, want it not settled, saying the word", err)
 	}
 }

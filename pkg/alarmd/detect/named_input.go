@@ -28,11 +28,6 @@ type namedAlgorithmResult struct {
 	reasonCode       string
 	canonicalDecimal string
 	predicateDigest  string
-	// matchedGroup is the OR group of a threshold an anomalous result met,
-	// where the algorithm judges by one (hasMatchedGroup): its event's facts
-	// name the group, its operator and its limit, as a standard Threshold's do.
-	matchedGroup    int
-	hasMatchedGroup bool
 }
 
 type simpleRingRatioDetector struct{}
@@ -279,9 +274,6 @@ func (evaluator *Evaluator) evaluateNamedInputLevel(
 			}
 		} else {
 			result = algorithm.named.Evaluate(ctx, algorithm.compiled, input, record)
-			if result.result == FactResultAnomalous && result.hasMatchedGroup {
-				matchedGroup = result.matchedGroup
-			}
 			*projections = append(*projections, ProjectedValue{ValueRef: namedValueField(algorithm.compiled),
 				NormalizerRef: algorithm.compiled.NormalizedConfigDigest(), CanonicalDecimal: result.canonicalDecimal,
 				Available: result.result == FactResultNormal || result.result == FactResultAnomalous, ReasonCode: result.reasonCode})

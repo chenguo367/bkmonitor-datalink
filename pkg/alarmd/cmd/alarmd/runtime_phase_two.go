@@ -447,9 +447,6 @@ type phaseTwoControlRefreshResult struct {
 	// composition it last had rather than reporting an empty one, because
 	// empty and "the Catalog has nothing in it" are not the same answer.
 	Composition *controlplane.CatalogComposition
-	// PieceSplits are the realtime Query Groups the round's publication split
-	// into more pieces (controlplane.SourceRefreshResult.PieceSplits).
-	PieceSplits []controlplane.RealtimePieceSplit
 	// ChangeSignalPresent and ChangeSignalAgeSeconds are the source's change
 	// marker as the round read it, delivered with the composition so the
 	// fleet can say how old the writer's content is beside what it withheld.
@@ -2954,15 +2951,6 @@ func (bundle *phaseTwoWorkerBundle) schedulerNow() time.Time {
 	return time.Now()
 }
 
-// shutdownStep is err said with the step of a shutdown it came from, nil for none: a joined shutdown error names
-// where each of its parts was raised.
-func shutdownStep(step string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return fmt.Errorf("%s: %w", step, err)
-}
-
 func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	if bundle == nil {
 		return nil
@@ -2972,7 +2960,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	}
 	bundle.shutdownOnce.Do(func() {
 		var result []error
-		result = append(result, shutdownStep("begin draining", bundle.beginDraining(ctx)))
+		result = append(result, bundle.beginDraining(ctx))
 		bundle.mu.RLock()
 		cancelMaintain := bundle.cancelMaintain
 		bundle.mu.RUnlock()
@@ -2984,7 +2972,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		// spend the whole of this context on them and leave no time for the
 		// releases below, and every lease would expire by TTL instead.
 		if drain := bundle.shutdownDrain(); drain == nil || drain.Unreturned == 0 {
-			result = append(result, shutdownStep("wait in-flight", waitPhaseTwoGroup(ctx, &bundle.inflightWG)))
+			result = append(result, waitPhaseTwoGroup(ctx, &bundle.inflightWG))
 		}
 		bundle.mu.Lock()
 		runners := make([]*phaseTwoQueryGroupLifecycle, 0, len(bundle.runners))
@@ -2998,7 +2986,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		bundle.setOwnedQueryGroupsLocked()
 		bundle.mu.Unlock()
 		maintenanceErr := waitPhaseTwoGroup(ctx, &bundle.maintenanceWG)
-		result = append(result, shutdownStep("wait maintenance", maintenanceErr))
+		result = append(result, maintenanceErr)
 		// What is counted on a lifecycle besides the dispatcher's Slots - a
 		// supplement, a close send - is waited for before its lease goes, as
 		// a handover waits for it; skipped, as the scheduler's group is, when
@@ -3016,7 +3004,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		for index, lifecycle := range runners {
 			bundle.writeHandoverLedger(ctx, queryGroups[index])
 			releaseErr := lifecycle.runner.Release(ctx)
-			result = append(result, shutdownStep("release query group "+string(queryGroups[index]), releaseErr))
+			result = append(result, releaseErr)
 			transitionResult := observability.Result(observability.ResultSuccess)
 			if releaseErr != nil {
 				transitionResult = observability.ResultFailed
@@ -3026,7 +3014,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		// The worker session goes after the Query Group leases, so the Control
 		// Leader reads this worker as gone once its Query Groups are let go.
 		if maintainer, ok := bundle.dependencies.Ownership.(phaseTwoWorkerSessionMaintainer); ok {
-			result = append(result, shutdownStep("release worker session", maintainer.ReleaseWorkerSession(ctx)))
+			result = append(result, maintainer.ReleaseWorkerSession(ctx))
 		}
 		// The Control Leader lease goes last among the leases, and only when
 		// every leader task has stopped: a wait that timed out may leave one
@@ -3038,15 +3026,14 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 			if released {
 				bundle.dependencies.Recorder.RecordControlLeaderTransition("none", "release")
 			}
-			result = append(result, shutdownStep("release held control leader", releaseErr))
+			result = append(result, releaseErr)
 		} else if releaser, ok := bundle.dependencies.Ownership.(phaseTwoControlLeaderReleaser); ok && maintenanceErr == nil {
-			result = append(result, shutdownStep("release control leader", releaser.ReleaseControlLeader(ctx)))
+			result = append(result, releaser.ReleaseControlLeader(ctx))
 		}
 		if bundle.dependencies.CloseResources != nil {
-			result = append(result, shutdownStep("close resources", bundle.dependencies.CloseResources(ctx)))
+			result = append(result, bundle.dependencies.CloseResources(ctx))
 		}
-		result = append(result, shutdownStep("close control", bundle.dependencies.Control.Close()),
-			shutdownStep("close ownership", bundle.dependencies.Ownership.Close()))
+		result = append(result, bundle.dependencies.Control.Close(), bundle.dependencies.Ownership.Close())
 		bundle.mu.Lock()
 		bundle.closed = true
 		bundle.mu.Unlock()
@@ -3301,17 +3288,12 @@ func phaseTwoWorkerRegistration(
 // builds the realtime runtime by, and a bundle that cannot build it does not
 // open. A worker that does not read it refuses a realtime Query Group by name,
 // so the Leader compiles none while any ready worker is not configured
-// (016 B7 section 6). Reading it, it takes a piece's series alone
-// (series-hash-pieces.v1, 016 B9 section 11, item 4) and judges absence
-// across the pieces of a split (cross-piece-no-data.v1, section 6.2): the
-// groups split by series hash are realtime groups, and its pieces' records
-// are kept in the execution store every worker has.
+// (016 B7 section 6).
 func phaseTwoWorkerCapabilities(cfg config.Config) []string {
 	capabilities := []string{ownership.CapabilityContentScope, ownership.CapabilityShardAware, ownership.CapabilitySegmentSkip,
 		ownership.CapabilitySegmentSkipNoData, ownership.CapabilityMultiDetect, ownership.CapabilityViewAssignment}
 	if cfg.PhaseTwo.RealtimeInput.Configured() {
-		capabilities = append(capabilities, ownership.CapabilityRealtimeInput, ownership.CapabilitySeriesHashPieces,
-			ownership.CapabilityCrossPieceNoData)
+		capabilities = append(capabilities, ownership.CapabilityRealtimeInput)
 	}
 	return capabilities
 }

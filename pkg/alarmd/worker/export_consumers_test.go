@@ -88,14 +88,6 @@ func SetSliceHeldForTest(t testing.TB, note func(slice execution.InputSlice, aga
 	t.Cleanup(func() { sliceHeldForTest.Store(before) })
 }
 
-// SetSliceReadHandedForTest tells note, until t ends, each read a Slot hands
-// out as it hands it: to a consumer (readAhead false) or read ahead (true).
-func SetSliceReadHandedForTest(t testing.TB, note func(readAhead bool)) {
-	t.Helper()
-	before := sliceReadHandedForTest.Swap(&note)
-	t.Cleanup(func() { sliceReadHandedForTest.Store(before) })
-}
-
 // SetConsumersBeganForTest tells note, until t ends, as a Slot's consumers
 // are about to begin.
 func SetConsumersBeganForTest(t testing.TB, note func()) {

@@ -168,9 +168,6 @@ var redisCommandNames = map[string]struct{}{
 	"zremrangebyscore": {}, "zcount": {}, "zrevrange": {},
 	"setnx": {}, "hsetnx": {},
 	"type": {}, "hexists": {}, "hstrlen": {}, "hkeys": {},
-	// The feed's run records: each message written appended to its run's
-	// list, and the list's length read with a page of it.
-	"rpush": {}, "llen": {},
 }
 
 type redisCallMetrics struct {

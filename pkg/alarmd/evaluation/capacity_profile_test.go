@@ -60,30 +60,6 @@ func (*capacityBackend) ScanHashPage(context.Context, string, uint64, int64) ([]
 	return nil, 0, nil
 }
 
-func (*capacityBackend) RemoveStagedFields(context.Context, string, string, []byte, []string) (state.HashDeltaOutcome, error) {
-	return state.HashDeltaOutcome{Status: state.HashDeltaApplied}, nil
-}
-
-func (*capacityBackend) SealStagedInPlace(context.Context, state.HashStageSeal) (state.HashDeltaOutcome, error) {
-	return state.HashDeltaOutcome{Status: state.HashDeltaApplied}, nil
-}
-
-func (*capacityBackend) RemoveHashFields(context.Context, string, []string) error { return nil }
-
-func (*capacityBackend) HashLength(context.Context, string) (int64, error) { return 0, nil }
-
-func (*capacityBackend) RankAdd(context.Context, string, []state.RankedMember, time.Duration) error {
-	return nil
-}
-
-func (*capacityBackend) RankRange(context.Context, string, int64, int64) ([]string, error) {
-	return nil, nil
-}
-
-func (*capacityBackend) RankTrim(context.Context, string, int64) (int64, error) { return 0, nil }
-
-func (*capacityBackend) RemoveKeys(context.Context, []string) error { return nil }
-
 func (*capacityBackend) ReadHashFields(_ context.Context, _ string, fields []string) ([][]byte, error) {
 	return make([][]byte, len(fields)), nil
 }

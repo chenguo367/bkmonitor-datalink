@@ -119,10 +119,8 @@ func (e *Evaluator) WithMultiDetectRecoveryHeld(observe func(end, inside uint32)
 }
 
 // WithMultiDetectUndecided has each round of an item detected over several
-// inputs that could not be decided heard by observe, once per series
-// whatever its Levels - the Levels share their inputs, and an input with
-// nothing to judge at the round - not read, or read without the series -
-// leaves every Level undecided alike - by why: an input not read whole - PARTIAL, or not read at all - or,
+// inputs that could not be decided heard by observe, once per series and
+// Level, by why: an input not read whole - PARTIAL, or not read at all - or,
 // with every input whole, one holding nothing of the series. Nil hears
 // nothing.
 func (e *Evaluator) WithMultiDetectUndecided(observe func(reason observability.MultiDetectUndecidedReason)) *Evaluator {
@@ -764,11 +762,6 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 	// The guard is written with the reason the round's outcome carries: the
 	// fold of its incomplete inputs, the standing guard's, or the missing
 	// point's.
-	// The round is undecided for the series once, whatever its levels: the
-	// levels share their inputs, and an input with nothing to judge at the
-	// round - not read, or read without the series - leaves every level
-	// undecided alike.
-	undecidedObserved := false
 	for i, outcome := range tr.LevelOutcomes {
 		if outcome.UnavailableReason == "" || outcomes[i].Outcome != execution.LevelOutcomeUnknown ||
 			!strictLevel(due.CompiledPlan, outcome.LevelID) {
@@ -777,9 +770,8 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 		for _, fact := range facts {
 			if fact.Definition.LevelID == outcome.LevelID && fact.Result == detect.FactResultUnavailable && fact.ReasonCode == outcome.UnavailableReason {
 				missingInputGuards[outcome.LevelID] = outcomes[i].ReasonCode
-				if e.observeUndecided != nil && !undecidedObserved {
+				if e.observeUndecided != nil {
 					e.observeUndecided(undecidedReason(inputs(), due.Identity, outcome.LevelID))
-					undecidedObserved = true
 				}
 				break
 			}
@@ -1456,18 +1448,16 @@ type historyView struct {
 	completeness string
 	// undecided are the source times, rising, at which the stored history or
 	// this record holds a point the Level could not use: the undecided rounds
-	// of a Level joined strictly, the Levels that read them (CountUnusable).
-	// Empty for every other Level.
+	// of a Level joined strictly, the one Level that reads them
+	// (CountUnusable). Empty for every other Level.
 	undecided []int64
 }
 
 // CountUnusable counts the positions in the range holding a point the Level
 // could not use and no point it could. Read off the stored history and the
 // record, not the window: the window keeps only points some Level could use,
-// and at an undecided round of an item detected over several inputs no Level
-// can - the Levels share their inputs, and an input with nothing to judge
-// at the round leaves every Level undecided alike - so the window holds a
-// hole there.
+// and a Plan of one Level - every item detected over several inputs is one -
+// has none at an undecided round, so the window holds a hole there.
 func (h historyView) CountUnusable(fromTime, untilTime int64) uint32 {
 	var count uint32
 	for index := sort.Search(len(h.undecided), func(i int) bool { return h.undecided[i] >= fromTime }); index < len(h.undecided) && h.undecided[index] <= untilTime; index++ {

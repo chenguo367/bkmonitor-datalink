@@ -1369,10 +1369,10 @@ func (coordinator *SlotExecutionCoordinator) finishWindowedSlot(ctx context.Cont
 		return execution.SlotExecutionResult{}, err
 	}
 	// Read on the Slot's goroutine, which keeps them.
-	starts, ends, unseen, crossPieces := stream.noDataAbsenceStarts, stream.noDataEndRound(), stream.unseenPlans(), stream.crossPieceRounds()
+	starts, ends, unseen := stream.noDataAbsenceStarts, stream.noDataEndRound(), stream.unseenPlans()
 	var result execution.SlotExecutionResult
 	tail := func(applyCtx context.Context) error {
-		applyCtx = withCrossPieces(withUnseenPlans(withNoDataEnds(withNoDataAbsenceStarts(applyCtx, starts), ends), unseen), crossPieces)
+		applyCtx = withUnseenPlans(withNoDataEnds(withNoDataAbsenceStarts(applyCtx, starts), ends), unseen)
 		return coordinator.ports.Sequencer.Sequence(applyCtx, sequencingScope(stream.header, nil, stream.gapItems), func(sequenceCtx context.Context) error {
 			// From open, as each window: the last one left the commit.
 			if err := execution.EnterCommit(sequenceCtx, execution.SlotStageState); err != nil {

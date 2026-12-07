@@ -165,19 +165,6 @@ type FrozenPlan struct {
 	// Sourced is the frozen activation's Plans that name sources
 	// (execution.FrozenSlotContractFact.Sourced), nil where it was not said.
 	Sourced *execution.PlansSourced
-	// Skips is the due Plans not read this round, each with why (PlanSkips), as
-	// Execute decides them before planning; nil reads every Plan.
-	Skips map[execution.PlanIdentity]execution.ReasonCode
-}
-
-// PlanSkips names the due Plans of a Slot not read this round, each with why
-// (alarmd 016 section 5.7: an input of it reads across a table's salt
-// switchover). Their consumers are bound unavailable under that reason,
-// Plan-local, as a readiness-invalid consumer is, and no query is sent for
-// them alone.
-type PlanSkips interface {
-	PlanSkips(ctx context.Context, evaluationTime execution.EvaluationTime, frozen FrozenPlan,
-	) map[execution.PlanIdentity]execution.ReasonCode
 }
 
 type FrozenPlanSource interface {
@@ -223,10 +210,6 @@ type Config struct {
 	// downstream is overloaded or unreachable (DistressClasses), with whether
 	// the query had queued for its permit. Optional.
 	ObserveDownstreamDistress func(class string, contended bool)
-	// PlanSkips decides the due Plans a polled Slot does not read this round
-	// (alarmd 016 section 5.7). Nil reads every Plan; a realtime Slot's source
-	// reads every Plan.
-	PlanSkips PlanSkips
 	// ObserveQuery hears every physical query this Source runs -- each
 	// attempt, retries included -- with the time its provider took and how
 	// it failed (QueryFailures), "" when it answered. Diagnostic reads do
@@ -315,9 +298,6 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	frozen, err := source.plans.ResolveFrozenPlan(ctx, request.Contract)
 	if err != nil {
 		return execution.QueryExecutionCompletion{}, fmt.Errorf("alarmd access: resolve frozen plan: %w", err)
-	}
-	if source.config.PlanSkips != nil {
-		frozen.Skips = source.config.PlanSkips.PlanSkips(ctx, request.Contract.Slot.EvaluationTime, frozen)
 	}
 	prepared, err := prepare(request.Contract, frozen, source.config.MinReadyDelay, request.Operation != execution.OperationNormal, source.config.LiveReserve)
 	if err != nil {
@@ -814,17 +794,13 @@ func readinessInvalidBindings(
 	bindings := make([]execution.NamedInputBinding, 0)
 	for _, requirement := range query.ReadinessInvalidRequirements {
 		for _, consumer := range requirement.Consumers {
-			reason, skipped := query.SkipReasons[consumer.Consumer.Plan]
-			if !skipped {
-				reason = execution.ReasonCode(contract.ReasonReadinessBudgetInvalid)
-			}
 			bindings = append(bindings, execution.NamedInputBinding{
 				Consumer: consumer.Consumer, RequirementID: requirement.RequirementID,
 				DatasetName: requirement.DatasetName, Role: requirement.Role,
 				ProviderResult: ref, QueryWindow: query.Spec.LogicalWindow,
 				Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown,
 				Disposition: execution.AccessUnavailable,
-				ReasonCode:  reason,
+				ReasonCode:  execution.ReasonCode(contract.ReasonReadinessBudgetInvalid),
 				ImpactScope: execution.ImpactPlan,
 				Provenance: execution.InputProvenance{
 					PhysicalQuery: query.Spec.Digest, AttemptNo: attemptNo,
@@ -976,10 +952,6 @@ type PlannedQuery struct {
 	// CompletionDeadlineUnixMilli is the earliest completion deadline of the
 	// consumers the query serves: a Slot returning after it overran.
 	CompletionDeadlineUnixMilli int64
-	// SkipReasons is why a skipped Plan's consumers are among the
-	// readiness-invalid ones (FrozenPlan.Skips); a consumer not named here is
-	// readiness-invalid for its budget.
-	SkipReasons map[execution.PlanIdentity]execution.ReasonCode
 }
 
 func Prepare(contractRef execution.FrozenExecutionContractRef, frozen FrozenPlan, minReadyDelay time.Duration) (PreparedExecution, error) {
@@ -1061,16 +1033,6 @@ func prepare(
 			invalidRequirement := requirement
 			invalidRequirement.Consumers = nil
 			for _, consumer := range requirement.Consumers {
-				// A Plan not read this round: bound unavailable under why, as a
-				// readiness-invalid consumer is, and no query sent for it alone.
-				if reason, skipped := frozen.Skips[consumer.Consumer.Plan]; skipped {
-					invalidRequirement.Consumers = append(invalidRequirement.Consumers, consumer)
-					if planned.SkipReasons == nil {
-						planned.SkipReasons = map[execution.PlanIdentity]execution.ReasonCode{}
-					}
-					planned.SkipReasons[consumer.Consumer.Plan] = reason
-					continue
-				}
 				schedule, found := schedules[consumer.Consumer.Plan]
 				if !found {
 					return PreparedExecution{}, errors.New("alarmd access: frozen consumer schedule unavailable")

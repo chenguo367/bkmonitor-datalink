@@ -50,11 +50,6 @@ type noDataRound struct {
 	absenceStarts map[string]int64
 	// said is how many series the round handed on.
 	said int
-	// cross is a piece's round's changes to its hashes and its record's facts (nodata.CrossPieceDelta); nil for a
-	// Plan not split, or a round that read no group.
-	cross *nodata.CrossPieceDelta
-	// judging is what piece 0 judged of its split's period (crossPieceJudging); nil on any other piece.
-	judging *crossPieceJudging
 }
 
 // seriesDimensionsFor is the dimensions of every series this Slot saw for one
@@ -347,10 +342,6 @@ func (stream *streamedExecution) evaluateNoData(
 		if round.mutation != nil {
 			stream.noDataMutations = append(stream.noDataMutations, *round.mutation)
 		}
-		if round.cross != nil || round.judging != nil {
-			stream.crossPieces = append(stream.crossPieces,
-				crossPieceWriteOf(stream.header, due, round, stream.crossConfirmed[due.Identity].returnedDrop))
-		}
 	}
 	return flush()
 }
@@ -454,30 +445,20 @@ func (coordinator *SlotExecutionCoordinator) applyNoDataMemory(
 	ctx context.Context, request execution.SlotExecutionRequest, duePlans []execution.DuePlan,
 	mutations []execution.PlanNoDataMutation,
 ) error {
-	_, err := coordinator.storeNoDataMemory(ctx, request, duePlans, mutations)
-	return err
-}
-
-// storeNoDataMemory is applyNoDataMemory, saying which of the memories the store kept: applied, or already applied.
-// A piece of a split Plan whose memory was not kept records its period incomplete (crossPieceWrite).
-func (coordinator *SlotExecutionCoordinator) storeNoDataMemory(
-	ctx context.Context, request execution.SlotExecutionRequest, duePlans []execution.DuePlan,
-	mutations []execution.PlanNoDataMutation,
-) (map[execution.PlanNoDataIdentity]bool, error) {
 	if len(mutations) == 0 {
-		return nil, nil
+		return nil
 	}
 	defer enterOwnerPhase(ctx, slotPhaseNoDataWrite)()
 	held, mutations, refused, err := coordinator.holdNoDataFirstWrites(ctx, request, mutations)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer coordinator.letGoRetained(retainedOwnerFrom(ctx), held)
 	for _, item := range refused {
 		coordinator.observeNoDataMemoryRefusal(ctx, request, item)
 	}
 	if len(mutations) == 0 {
-		return nil, nil
+		return nil
 	}
 	// What each memory lives for: its own Plan's retention, the one the load
 	// renews it to.
@@ -485,13 +466,13 @@ func (coordinator *SlotExecutionCoordinator) storeNoDataMemory(
 	for _, mutation := range mutations {
 		due, ok := duePlan(duePlans, mutation.Identity.Plan)
 		if !ok {
-			return nil, fmt.Errorf("alarmd worker: no-data memory for a Plan that is not due")
+			return fmt.Errorf("alarmd worker: no-data memory for a Plan that is not due")
 		}
 		written = append(written, due)
 	}
 	retention, err := generationRetentionOf(written...)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	// The memory's scripts take it by its header, not by owner fence: a step
 	// of its own, the fence checked just before it (014 ⑩ F1), and the Slot
@@ -499,22 +480,20 @@ func (coordinator *SlotExecutionCoordinator) storeNoDataMemory(
 	fenceStep(ctx)
 	cleared, notCleared := coordinator.beforeWrite(ctx, true)
 	if notCleared != nil {
-		return nil, notCleared
+		return notCleared
 	}
 	ctx = cleared
 	if err := execution.EnterCommit(ctx, execution.SlotStageState); err != nil {
-		return nil, err
+		return err
 	}
 	result, err := coordinator.ports.NoData.ApplyNoData(ctx, execution.NoDataApplyRequest{
 		Contract: request.Contract, Items: mutations, Retention: retention,
 		Attempt: execution.NoDataWriteAttempt{OwnerEpoch: request.OwnerFence.OwnerEpoch, AttemptNo: request.AttemptNo},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("alarmd worker: store no-data memory: %w", err)
+		return fmt.Errorf("alarmd worker: store no-data memory: %w", err)
 	}
-	stored := make(map[execution.PlanNoDataIdentity]bool, len(result.Items))
 	for _, item := range result.Items {
-		stored[item.Identity] = execution.NoDataWriteStored(item.Status)
 		switch item.Status {
 		case execution.NoDataApplied, execution.NoDataAlreadyApplied, execution.NoDataStale,
 			execution.NoDataConflict, execution.NoDataRetryable:
@@ -541,7 +520,7 @@ func (coordinator *SlotExecutionCoordinator) storeNoDataMemory(
 			coordinator.observeNoDataMemoryRefusal(ctx, request, item)
 		}
 	}
-	return stored, nil
+	return nil
 }
 
 // observeNoDataMemoryWrite reports what became of one Plan's memory write.
@@ -696,15 +675,6 @@ func (stream *streamedExecution) closeNoDataBeyondSlotBudget(ctx context.Context
 		}
 	}
 	stream.noDataMutations = kept
-	// The pieces' rounds go with their memory: a piece whose round is cut writes no change to its hashes, and its
-	// record says it kept no memory of the period (crossPieceWrites).
-	var landedPieces []crossPieceWrite
-	for _, write := range stream.crossPieces {
-		if _, whole := landed[write.piece.Plan]; whole {
-			landedPieces = append(landedPieces, write)
-		}
-	}
-	stream.crossPieces = landedPieces
 	seen := 0
 	for _, due := range stream.header.DuePlans {
 		if due.CompiledPlan.NoData() == nil {
@@ -755,8 +725,7 @@ func (stream *streamedExecution) observeNoDataAbsence(
 			Outcome: string(round.outcome), HorizonSeconds: round.horizon, HorizonSource: round.horizonSource,
 			RosterSource: string(facts.RosterSource),
 			Expected:     facts.Expected, Present: facts.Present, Absent: facts.Absent, Unavailable: facts.Unavailable,
-			Dropped: facts.Dropped, Expired: facts.Expired, Suppressed: facts.Suppressed,
-			ManualClosed: facts.ManualClosed + crossPieceManualClosed(round.judging),
+			Dropped: facts.Dropped, Expired: facts.Expired, Suppressed: facts.Suppressed, ManualClosed: facts.ManualClosed,
 			AbsentAges: observability.NoDataAbsentAges{
 				ThisRound: facts.AbsentAges.ThisRound, UnderHour: facts.AbsentAges.UnderHour,
 				UnderDay: facts.AbsentAges.UnderDay, DayOrMore: facts.AbsentAges.DayOrMore,

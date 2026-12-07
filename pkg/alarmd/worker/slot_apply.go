@@ -819,31 +819,13 @@ func (apply *slotApply) complete(
 	// only for the Plans whose output landed. The memory decides which groups
 	// the next round expects and what it says about them, so it follows the
 	// writes that carry this round's decisions rather than racing them.
-	//
-	// A piece of a split Plan writes its hashes' changes before its memory and
-	// its record of the period after it, before Progress (016 B9 6.2, item 2):
-	// a retry after the hashes landed reads the memory before them and writes
-	// the same changes again, and a committed period always has its record.
-	crossPieces := apply.crossPieceWrites(crossPiecesFrom(ctx))
-	if err := coordinator.applyCrossPieceGroups(ctx, crossPieces); err != nil {
+	if err := coordinator.applyNoDataMemory(ctx, request, header.DuePlans,
+		withoutWithheldNoData(noDataMemory, apply.withheldNoData)); err != nil {
 		return execution.SlotExecutionResult{}, err
 	}
-	landedMemory := withoutWithheldNoData(noDataMemory, apply.withheldNoData)
-	stored, err := coordinator.storeNoDataMemory(ctx, request, header.DuePlans, landedMemory)
-	if err != nil {
-		return execution.SlotExecutionResult{}, err
-	}
-	notKeptCrossPieces(crossPieces, landedMemory, stored)
 	if err := coordinator.applyNoDataEnds(ctx, request, header, summary, apply.withheldNoData); err != nil {
 		return execution.SlotExecutionResult{}, err
 	}
-	if err := coordinator.writeCrossPieceRecords(ctx, crossPieces, request.OwnerFence); err != nil {
-		return execution.SlotExecutionResult{}, err
-	}
-	if err := coordinator.writeCrossPieceJudgings(ctx, crossPieces, request.OwnerFence); err != nil {
-		return execution.SlotExecutionResult{}, err
-	}
-	coordinator.observeCrossPieceWatermarks(ctx, request, crossPieces)
 	coordinator.observeSourceHeldUnindexed(ctx, request, header)
 	if apply.retryPendingReason != "" {
 		return execution.SlotExecutionResult{
@@ -886,7 +868,7 @@ func (apply *slotApply) complete(
 	// What the Slot says of its Plans' sources goes with whichever completion
 	// commits: the Plans that consumed theirs did whatever became of the
 	// others (016 B9 6.1).
-	sources := apply.sourcesFact(ctx, crossPiecesFrom(ctx), stored)
+	sources := apply.sourcesFact()
 	completion.Sources = sources
 	if apply.deterministicTerminalReason != "" {
 		completion.Kind = execution.CompletionTerminal

@@ -371,7 +371,7 @@ func (mutation PlanNoDataMutation) validateStatement() error {
 			mutation.SchemaVersion)
 	}
 	switch mutation.DerivedFrom {
-	case NoDataRepresentationNone, NoDataRepresentationPerGroup, NoDataRepresentationSources:
+	case NoDataRepresentationNone, NoDataRepresentationPerGroup:
 	default:
 		// Not defaulted to the per-group value. That default would make an
 		// unset field mean "this is a delta against the stored record", which

@@ -27,7 +27,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/targetplan"
 )
@@ -220,11 +219,6 @@ type phaseTwoMetrics struct {
 	realtimePieceSplits             *prometheus.CounterVec
 	realtimeSeriesPlanReads         *prometheus.CounterVec
 	realtimePieceInherited          *prometheus.CounterVec
-	realtimePieceNoDataCross        *prometheus.CounterVec
-	realtimePieceCrossBehind        prometheus.Counter
-	saltSwitchoverReads             *prometheus.CounterVec
-	saltSwitchoverRounds            *prometheus.CounterVec
-	realtimePieceCrossConfirmations *prometheus.CounterVec
 	realtimePieceConsumedReads      *prometheus.CounterVec
 	multiDetectUndecided            *prometheus.CounterVec
 	noDataEnd                       *prometheus.CounterVec
@@ -2070,45 +2064,13 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}
 	metrics.realtimePieceInherited = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_piece_inherited_total",
-		Help: "Rounds of a piece's Slot that read its sources for what its Plan stands under, by what it read (016 B9 6.1): kind=gap (the Plan's gap marker) or no_data (its no-data memory); and how it took them up: result=inherited (its sources held a hole, and the Plan stood under it), source_empty (they held nothing to carry: no marker on any level, or one cleared), source_unread (a source could not be read: the Plan stood under its own marker, and starts from nothing where the round writes that; a no-data memory is waited for as an unsettled source is, and counted once the wait ends, or at once where a re-split joined several sources back), source_unsettled (a source group had not settled past the cutover as the wait for it ended, and what it held then was taken), consumed_unread (which of the group's Plans consumed their sources could not be read: the Plan stood under its own marker), source_unreadable (no_data only: a source held a memory this build cannot read, and the Plan started from nothing at once), merged (no_data only: several sources joined back held memories, merged into one record the Plan stood under), truncated_over_limit (no_data only: that merge held more groups than the Plan's bound keeps and dropped the latest-ranked past it, kept and dropped on the realtime_piece_sources_truncated line) or split_uncleared (no_data only: a Plan joined back unsplit could not clear what its split kept of its groups spanning pieces; its sources stay unconsumed and the next round clears again). A Plan reads its sources each round until it has consumed them, and none once its own marker is newer than them; an early judgment's reads are not counted.",
+		Help: "Rounds of a piece's Slot that read its sources for what its Plan stands under, by what it read (016 B9 6.1): kind=gap (the Plan's gap marker) or no_data (its no-data memory); and how it took them up: result=inherited (its sources held a hole, and the Plan stood under it), source_empty (they held nothing to carry: no marker on any level, or one cleared), source_unread (a source could not be read: the Plan stood under its own marker, and starts from nothing where the round writes that), source_unsettled (a source group had not settled past the cutover as the wait for it ended, and what it held then was taken) or consumed_unread (which of the group's Plans consumed their sources could not be read: the Plan stood under its own marker). A Plan reads its sources each round until it has consumed them, and none once its own marker is newer than them; an early judgment's reads are not counted.",
 	}, []string{"kind", "result"})
 	for _, kind := range observability.PieceInheritedKinds() {
 		for _, result := range observability.PieceInheritedResults() {
 			metrics.realtimePieceInherited.WithLabelValues(kind, result)
 		}
 	}
-	metrics.realtimePieceNoDataCross = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: metricSubsystem, Name: "realtime_piece_no_data_cross_total",
-		Help: "Rounds of piece 0 of a split no-data Plan judging its split's groups spanning pieces one period behind its Slot, by how each went (016 B9 section 6.2): result=judged (every piece recorded the period whole and piece 0 judged it), before_cutover (the period was before the split's cutover and no piece of it recorded it: not judged, nothing stuck), or why the watermark stood: record_missing (a piece wrote no record of the period: it has not run it yet, or ran it on a build without the split), record_unreadable (a record this build cannot read, a rolling upgrade's), piece_incomplete (a piece recorded the period incomplete), read_failed (a read of the split failed), groups_unreadable (a piece's hash of groups of a shape this build does not know: refused by name, not read some other way), roster_missing, roster_unreadable, roster_snapshot_skew, roster_digest_mismatch (a target roster's pieces' accounts: one not there, one this build cannot read, accounts of hosts snapshots of different times, of one snapshot and different rosters). The watermark, since when it stood, at which piece and why are on the split's watermark key, for the CLI to read.",
-	}, []string{"result"})
-	for _, result := range nodata.CrossPieceJudgeResults() {
-		metrics.realtimePieceNoDataCross.WithLabelValues(result)
-	}
-	metrics.realtimePieceCrossConfirmations = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: metricSubsystem, Name: "realtime_piece_cross_confirmations_total",
-		Help: "Reads of a split's confirmed watermark by a piece of a split no-data Plan at its Slot's start, by what they read (016 B9 section 6.2, item 4): result=known (the watermark, and the returned groups it passed), returned_unread (the watermark, its returned hash not read: nothing dropped from it this round), missing (piece 0 has written none for the split, or it expired), unreadable (one this build cannot read) or read_failed (the read failed). All but known and returned_unread are an unknown watermark: the piece forgets nothing this round.",
-	}, []string{"result"})
-	for _, result := range nodata.CrossPieceConfirmationResults() {
-		metrics.realtimePieceCrossConfirmations.WithLabelValues(result)
-	}
-	metrics.saltSwitchoverReads = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: metricSubsystem, Name: "salt_switchover_reads_total",
-		Help: "Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.salt_switchovers) a worker holds to skip a polled round that reads across one (016 section 5.7), by what each came to: result=ok, absent (no hash: every deployment without salt, as normal as ok), schema_unsupported (a hash of another schema: the copy held kept), failed (the read failed: the copy held kept), or record_malformed (a table's record, or an entry of it, refused by name: the good entries of one kept, the copy held of one refused whole; the table is named on the worker's warning line).",
-	}, []string{"result"})
-	for _, result := range saltswitch.ReadResults() {
-		metrics.saltSwitchoverReads.WithLabelValues(result)
-	}
-	metrics.saltSwitchoverRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
-		Subsystem: metricSubsystem, Name: "salt_switchover_rounds_total",
-		Help: "Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.",
-	}, []string{"result"})
-	for _, result := range saltswitch.RoundResults() {
-		metrics.saltSwitchoverRounds.WithLabelValues(result)
-	}
-	metrics.realtimePieceCrossBehind = prometheus.NewCounter(prometheus.CounterOpts{
-		Subsystem: metricSubsystem, Name: "realtime_piece_cross_behind_total",
-		Help: "Rounds of piece 0 of a split no-data Plan that judged a period two or more periods behind the latest round some piece of its split had written (016 B9 section 6.2): such a piece may have lost a group twice since the period, and keeps the latest gap alone, so a group away in both gaps is read as seen in the period - an absence missed, never one said falsely. Counted where piece 0 read the pieces' memories by name; the rounds are judged as any other.",
-	})
 	metrics.realtimePieceConsumedReads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_piece_consumed_reads_total",
 		Help: "Slots that read which of their group's Plans consumed their pieces' sources themselves, their request not saying, by why (016 B9 6.1): reason=supplement (a supplement's request), expired_range (an expired range's) or unknown (any other: a Slot navigated from its Progress carries them, so a hop between dropped them). Each is one more Progress read.",
@@ -2138,7 +2100,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	})
 	metrics.multiDetectUndecided = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "multi_detect_undecided_total",
-		Help: "Rounds of items detected over several inputs that could not be decided, one per series whatever its Levels - the Levels share their inputs, and an input with nothing to judge at the round - not read, or read without the series - leaves every Level undecided alike - by why: " +
+		Help: "Rounds of items detected over several inputs that could not be decided, one per series and Level, by why: " +
 			"input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory " +
 			"limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed " +
 			"out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a " +
@@ -2905,7 +2867,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
 		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
@@ -4190,51 +4152,6 @@ func (r *Recorder) ObservePieceInherited(kind, result string) {
 		return
 	}
 	r.phaseTwo.realtimePieceInherited.WithLabelValues(kind, result).Inc()
-}
-
-// ObserveCrossPieceJudged counts how piece 0's round of its split went (worker's Ports.ObserveCrossPieceJudged); a
-// result outside nodata.CrossPieceJudgeResults is not counted.
-func (r *Recorder) ObserveCrossPieceJudged(result string) {
-	if r == nil || r.phaseTwo.realtimePieceNoDataCross == nil || !slices.Contains(nodata.CrossPieceJudgeResults(), result) {
-		return
-	}
-	r.phaseTwo.realtimePieceNoDataCross.WithLabelValues(result).Inc()
-}
-
-// ObserveSaltSwitchoverRead counts what a read of the tables' salt switchovers came to (saltswitch.ReadResults); a
-// result outside them is not counted.
-func (r *Recorder) ObserveSaltSwitchoverRead(result string) {
-	if r == nil || r.phaseTwo.saltSwitchoverReads == nil || !slices.Contains(saltswitch.ReadResults(), result) {
-		return
-	}
-	r.phaseTwo.saltSwitchoverReads.WithLabelValues(result).Inc()
-}
-
-// ObserveSaltSwitchoverRound counts how a due Plan's polled round was decided against the switchovers held
-// (saltswitch.RoundResults); a result outside them is not counted.
-func (r *Recorder) ObserveSaltSwitchoverRound(result string) {
-	if r == nil || r.phaseTwo.saltSwitchoverRounds == nil || !slices.Contains(saltswitch.RoundResults(), result) {
-		return
-	}
-	r.phaseTwo.saltSwitchoverRounds.WithLabelValues(result).Inc()
-}
-
-// ObserveCrossPieceBehind counts a round of piece 0 that judged a period two or more behind the latest round some piece
-// of its split had written (worker's Ports.ObserveCrossPieceBehind).
-func (r *Recorder) ObserveCrossPieceBehind() {
-	if r == nil || r.phaseTwo.realtimePieceCrossBehind == nil {
-		return
-	}
-	r.phaseTwo.realtimePieceCrossBehind.Inc()
-}
-
-// ObserveCrossPieceConfirmation counts how a piece read its split's watermark (worker's
-// Ports.ObserveCrossPieceConfirmation); a result outside nodata.CrossPieceConfirmationResults is not counted.
-func (r *Recorder) ObserveCrossPieceConfirmation(result string) {
-	if r == nil || r.phaseTwo.realtimePieceCrossConfirmations == nil || !slices.Contains(nodata.CrossPieceConfirmationResults(), result) {
-		return
-	}
-	r.phaseTwo.realtimePieceCrossConfirmations.WithLabelValues(result).Inc()
 }
 
 // ObservePieceConsumedRead counts a Slot that read which of its group's Plans

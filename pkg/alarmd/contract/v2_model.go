@@ -166,10 +166,6 @@ const (
 	// is aggregated to the labels of the one detection reads.
 	ReasonQueryNamedOutputDuplicateKey = "QUERY_NAMED_OUTPUT_DUPLICATE_KEY"
 	ReasonReadinessBudgetInvalid       = "READINESS_BUDGET_INVALID"
-	// ReasonSaltSwitchover names a Plan's round not read because an input of it reads across a salt switchover of a
-	// table it reads (016 section 5.7): VM holds each series under its old labels and its new ones at once there, and
-	// what reads both is biased, high or low. It ends by itself once the reads are past the switchover.
-	ReasonSaltSwitchover = "SALT_SWITCHOVER"
 	// ReasonQueryNotReady names a Slot deferred because the window it would
 	// query is not in yet. It is the normal pacing of every Slot, and the
 	// highest-volume observation alarmd makes, so it needs its own name:

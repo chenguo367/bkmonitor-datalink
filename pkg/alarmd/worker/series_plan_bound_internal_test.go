@@ -148,25 +148,3 @@ func TestAStateOverHalfTheShareStillLeavesTheGroupABound(t *testing.T) {
 			statePeak, share, seriesPlanBoundOf(share, statePeak, perSeriesPlan), want)
 	}
 }
-
-// A deployment that caps a piece's records holds each realtime group's bound at the cap where the share would hold
-// more, and leaves one the share holds fewer of where it was; no cap leaves every bound to the share (016 B9 section
-// 11, item 4).
-func TestACapHoldsTheBoundBelowWhatTheShareWould(t *testing.T) {
-	fixture := newWindowedFixture(t)
-	coordinator := fixture.stream.coordinator
-	group := fixture.stream.request.Contract.Slot.QueryGroup
-	uncapped := SeriesPlanBound(coordinator, group)
-	if uncapped < 2 {
-		t.Fatalf("the fixture's bound %d leaves no room to cap below it", uncapped)
-	}
-	for _, test := range []struct {
-		cap  uint64
-		want uint64
-	}{{0, uncapped}, {uncapped / 2, uncapped / 2}, {uncapped + 1, uncapped}} {
-		coordinator.budget.PieceSeriesPlansCap = test.cap
-		if got := SeriesPlanBound(coordinator, group); got != test.want {
-			t.Errorf("cap %d: bound %d, want %d (the share's %d)", test.cap, got, test.want, uncapped)
-		}
-	}
-}

@@ -44,9 +44,6 @@ type pieceSourceReads struct {
 	// unsettled, where its Progress stood.
 	observe   func(result string)
 	unsettled func(ctx context.Context, due execution.DuePlan, source execution.QueryGroupIdentity, nextSlot execution.EvaluationTime)
-	// progressOf, where set, is the source groups' Progress the round has read, shared with the no-data memories'
-	// take-up; otherwise the take-up keeps its own.
-	progressOf map[execution.QueryGroupIdentity]progressRead
 }
 
 // takeUpPieceGaps has the marker of each due Plan whose activation names its
@@ -81,10 +78,7 @@ func takeUpPieceGaps(ctx context.Context, contractRef execution.FrozenExecutionC
 	var groupConsumed map[execution.PlanKey]execution.EvaluationTime
 	consumedRead, consumedUnread := false, false
 	// Each source group's Progress, read once for every Plan cut from it.
-	progressOf := reads.progressOf
-	if progressOf == nil {
-		progressOf = make(map[execution.QueryGroupIdentity]progressRead)
-	}
+	progressOf := make(map[execution.QueryGroupIdentity]progressRead)
 	heard := func(result string) {
 		if observe != nil {
 			observe(result)
@@ -475,12 +469,9 @@ func (stream *streamedExecution) observePieceGap(result string) {
 // clock; every Plan's take-up heard, and every source taken up unsettled
 // written as a line.
 func (stream *streamedExecution) pieceSourceReads() pieceSourceReads {
-	if stream.piecesProgress == nil {
-		stream.piecesProgress = make(map[execution.QueryGroupIdentity]progressRead)
-	}
-	return pieceSourceReads{consumed: stream.consumedOnce, load: stream.loadSourceGapFacts,
+	return pieceSourceReads{consumed: stream.sourcesConsumed, load: stream.loadSourceGapFacts,
 		progress: stream.sourceProgress, now: stream.coordinator.now, observe: stream.observePieceGap,
-		unsettled: stream.observePieceSourceUnsettled, progressOf: stream.piecesProgress}
+		unsettled: stream.observePieceSourceUnsettled}
 }
 
 // sourceProgress reads a source group's Progress.

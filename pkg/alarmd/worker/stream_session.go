@@ -252,25 +252,10 @@ type slotStream struct {
 	// counted where they are found rather than where they are judged.
 	noDataPlansSeen int
 	noDataMutations []execution.PlanNoDataMutation
-	// crossPieces is what each piece of a split Plan writes of its round (crossPieceWrite).
-	crossPieces []crossPieceWrite
-	// crossConfirmed is what each piece read of its split's confirmed watermark at the Slot's start
-	// (readCrossPieceConfirmations); a piece absent from it has an unknown one.
-	crossConfirmed map[execution.PlanIdentity]crossPieceConfirmed
 	// noDataCarried is, for each Plan whose round starts from the memory of
 	// the generation its activation carries it from, that memory's header:
 	// the round scans that key in place of its own (carryNoDataMemory).
 	noDataCarried map[execution.PlanNoDataIdentity]execution.NoDataMemorySnapshot
-	// noDataInherited is the Plans whose round starts from their pieces' sources' memories this Slot
-	// (takeUpPieceNoData): the round relists and says every group it sees returned.
-	noDataInherited map[execution.PlanIdentity]bool
-	// noDataMerged is, for each Plan whose round starts from its several sources' merge, the merged record's identity,
-	// cleared once the round is done with it (clearPieceMerge).
-	noDataMerged map[execution.PlanIdentity]execution.PlanNoDataIdentity
-	// piecesConsumed and piecesProgress are what the Slot read of the Plans that consumed their pieces' sources and
-	// of their source groups' Progress, read once for the gap markers and the no-data memories both.
-	piecesConsumed *piecesConsumedRead
-	piecesProgress map[execution.QueryGroupIdentity]progressRead
 	// noDataAbsenceStarts carries each Plan's absent series to the output's
 	// manual-close check (decision-024).
 	noDataAbsenceStarts noDataAbsenceStarts
@@ -326,7 +311,7 @@ type slotStream struct {
 	// share, the slice limit and the windows see it.
 	aheads []*sliceReadAhead
 	// readsInFlight is the Slot's slice reads by how many were in flight as
-	// each began (handRead).
+	// each began (noteReadBegan).
 	readsInFlight [6]uint64
 	// replayedCancels ends the contexts of the reads ahead replayed, as the
 	// Slot ends (letGoReadAhead).
@@ -400,7 +385,7 @@ type slotStream struct {
 	// (collectPresent).
 	beginMu, poolMu, windowHeadMu, presentMu sync.Mutex
 	// sharedMu guards what the Slot's streams add to as they read side by
-	// side: its series (addSeries), its reads in flight (handRead), and
+	// side: its series (addSeries), its reads in flight (noteReadBegan), and
 	// its census, queries' facts and evidence, the series it took up and the
 	// superseded series it found (addShared).
 	sharedMu sync.Mutex
@@ -2474,11 +2459,6 @@ func (stream *streamedExecution) loadNoDataMemory(ctx context.Context) error {
 		// read as absent.
 		return nil
 	}
-	// A piece starts from what its sources remember, until it has consumed them (016 B9 6.1, item 3).
-	if err := stream.takeUpPieceNoData(ctx, request); err != nil {
-		return fmt.Errorf("alarmd worker: piece sources' no-data memories: %w", err)
-	}
-	stream.readCrossPieceConfirmations(ctx)
 	return stream.resolveNoDataRosterHosts()
 }
 

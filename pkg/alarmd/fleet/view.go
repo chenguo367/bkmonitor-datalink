@@ -1988,14 +1988,9 @@ type Snapshot struct {
 	// MaxFallbackWritesKept, and FallbackWritesEvicted the older ones pushed
 	// out (Tracker.FallbackWrites). Bounded, they ride in the summary's head,
 	// for the deployment's health to read.
-	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
-	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
-	// CrossPieceSplits is the splits this replica's pieces 0 wrote the watermark of, each its latest, those standing
-	// first, at most MaxCrossPieceSplitsKept, and CrossPieceSplitsEvicted those pushed out (Tracker.CrossPieceSplits).
-	// Bounded, they ride in the summary's head, for the deployment's health to read.
-	CrossPieceSplits        []CrossPieceSplitFacts   `json:"cross_piece_splits,omitempty"`
-	CrossPieceSplitsEvicted uint64                   `json:"cross_piece_splits_evicted,omitempty"`
-	ReadHolds               map[string]ReadHoldFacts `json:"read_holds,omitempty"`
+	FallbackWrites        []FallbackWriteFacts     `json:"fallback_writes,omitempty"`
+	FallbackWritesEvicted uint64                   `json:"fallback_writes_evicted,omitempty"`
+	ReadHolds             map[string]ReadHoldFacts `json:"read_holds,omitempty"`
 	// ReadHoldsCut says ReadHolds was cut to its budget, so a group it does
 	// not list may hold one (ReadHoldFacts).
 	ReadHoldsCut bool `json:"read_holds_cut,omitempty"`
@@ -2436,12 +2431,6 @@ type RebalanceFacts struct {
 	// first few by name with their hops and each decliner's hang stage.
 	DeclinedEverywhere       int                                      `json:"declined_everywhere,omitempty"`
 	DeclinedEverywhereSample []observability.DeclinedEverywhereSample `json:"declined_everywhere_sample,omitempty"`
-	// CapabilityHeld is how many Query Groups no ready worker took because
-	// each lacks a capability they need - not counted in Unplaceable - and
-	// the first few with the capabilities they wait for (016 B9 section 11,
-	// 3e).
-	CapabilityHeld       int                                  `json:"capability_held,omitempty"`
-	CapabilityHeldSample []observability.CapabilityHeldSample `json:"capability_held_sample,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7): each judged Worker's sum of its Query Groups' per-Slot
 	// retained-byte peaks, who was over the share, and what moved for it.
@@ -3292,12 +3281,7 @@ type View struct {
 	// pushed out and the bound left out (aggregateFallbackWrites).
 	FallbackWrites        []FallbackWriteFacts `json:"fallback_writes,omitempty"`
 	FallbackWritesEvicted uint64               `json:"fallback_writes_evicted,omitempty"`
-	// CrossPieceSplits is every replica's splits' watermarks, one row a split - the latest written, its piece 0 may
-	// have moved - those standing first and bounded, and CrossPieceSplitsEvicted what the replicas pushed out and the
-	// bound left out (aggregateCrossPieceSplits).
-	CrossPieceSplits        []CrossPieceSplitFacts `json:"cross_piece_splits,omitempty"`
-	CrossPieceSplitsEvicted uint64                 `json:"cross_piece_splits_evicted,omitempty"`
-	Anomalies               []Anomaly              `json:"anomalies"`
+	Anomalies             []Anomaly            `json:"anomalies"`
 	// Healthy is Determined minus the listed columns. It is computed here
 	// rather than left to the page because it is the column a reader trusts
 	// most, and a page that derives it by subtraction can be made to show a
@@ -3872,7 +3856,6 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 	aggregateLookbackUncovered(&view, counted)
 	aggregateReadinessSlack(&view, counted)
 	aggregateFallbackWrites(&view, counted)
-	aggregateCrossPieceSplits(&view, counted)
 	aggregateTrackerDropped(&view, counted)
 	aggregateEffectiveTimeUnread(&view, counted)
 	aggregateUndetermined(&view, counted)

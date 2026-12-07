@@ -127,20 +127,9 @@ type compactPlan struct {
 	interval     time.Duration
 	templates    map[string]*compactTemplate
 	members      map[compactDigest]*compactMember
-	// slotDigests holds each Slot digest the members' versions name once,
-	// with how many name it: one no member names any more goes
-	// (removeCompactLocked), so the table holds the Slots its members were
-	// last written at, not every Slot it was ever handed - a member written
-	// each round names a new one each round.
-	slotDigests map[execution.SlotIdentityDigest]heldSlotDigest
+	// slotDigests holds each Slot digest the members' versions name once.
+	slotDigests map[execution.SlotIdentityDigest]execution.SlotIdentityDigest
 	bytes       int64
-}
-
-// heldSlotDigest is a Slot digest a Plan's compact members share, and how
-// many of them name it.
-type heldSlotDigest struct {
-	digest  execution.SlotIdentityDigest
-	members int
 }
 
 // compactTemplate is what a Plan generation's members share of their
@@ -550,7 +539,7 @@ func (cache *stateCache) keepCompactLocked(entry stateCacheEntry, member *compac
 	if plan == nil {
 		plan = &compactPlan{key: key, fence: entry.fence, epoch: entry.epoch, segmentStart: entry.segmentStart, interval: entry.interval,
 			templates: map[string]*compactTemplate{}, members: map[compactDigest]*compactMember{},
-			slotDigests: map[execution.SlotIdentityDigest]heldSlotDigest{}}
+			slotDigests: map[execution.SlotIdentityDigest]execution.SlotIdentityDigest{}}
 		cache.compactPlans[key] = plan
 		group.compact[key] = plan
 	} else if plan.interval == 0 {
@@ -562,15 +551,11 @@ func (cache *stateCache) keepCompactLocked(entry stateCacheEntry, member *compac
 		plan.templates[member.template.signature] = member.template
 	}
 	member.template.members++
-	held, ok := plan.slotDigests[member.applyVersion.SlotDigest]
-	if ok {
-		member.applyVersion.SlotDigest = held.digest
+	if digest, ok := plan.slotDigests[member.applyVersion.SlotDigest]; ok {
+		member.applyVersion.SlotDigest = digest
 	} else {
-		held.digest = member.applyVersion.SlotDigest
-		cache.compactSlotDigests++
+		plan.slotDigests[member.applyVersion.SlotDigest] = member.applyVersion.SlotDigest
 	}
-	held.members++
-	plan.slotDigests[held.digest] = held
 	plan.members[member.series] = member
 	plan.bytes += member.cost
 	group.bytes += member.cost
@@ -587,16 +572,6 @@ func (cache *stateCache) removeCompactLocked(plan *compactPlan, member *compactM
 	}
 	delete(plan.members, member.series)
 	plan.bytes -= member.cost
-	// The Slot digest it named goes with the last member naming it.
-	if held, ok := plan.slotDigests[member.applyVersion.SlotDigest]; ok {
-		held.members--
-		if held.members > 0 {
-			plan.slotDigests[held.digest] = held
-		} else {
-			delete(plan.slotDigests, held.digest)
-			cache.compactSlotDigests--
-		}
-	}
 	member.template.members--
 	if member.template.members == 0 && plan.templates[member.template.signature] == member.template {
 		delete(plan.templates, member.template.signature)

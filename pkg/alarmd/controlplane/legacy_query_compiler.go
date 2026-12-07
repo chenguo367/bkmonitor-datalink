@@ -824,10 +824,9 @@ var (
 		"reg": "req", "nreg": "nreq", "include": "req", "exclude": "nreq", "eq": "contains", "neq": "ncontains",
 		"ne": "ne", "req": "req", "nreq": "nreq", "contains": "contains", "ncontains": "ncontains"}}
 	// bkdataConditions is the metric dialect for the computing platform's
-	// tables, which BkSql reads: it compares with gt, gte, lt and lte - a
-	// value that reads as a finite decimal number written as a number, any
-	// other as its dialect's string literal (UQ tsdb/bksql/sql_expr/base.go,
-	// comparisonLiteral) - and refuses what it does not know at query time.
+	// tables, which BkSql reads: it compares with gt, gte, lt and lte as
+	// written (UQ tsdb/bksql/sql_expr/base.go), and refuses what it does not
+	// know at query time.
 	bkdataConditions = conditionDialect{strict: true, operators: withOperators(metricConditions.operators,
 		map[string]string{"gt": "gt", "gte": "gte", "lt": "lt", "lte": "lte"}),
 		comparisons: map[string]bool{"gt": true, "gte": true, "lt": true, "lte": true}}
@@ -1146,8 +1145,7 @@ func typedFunctionScalar(raw json.RawMessage, kind execution.QueryScalarKind) (e
 // returns among its group keys, while the item's realtime input is projected to VictoriaMetrics' labels less them; and
 // bk_cmdb_level and bk_supplier_id, which the platform's realtime access leaves out of a REAL_TIME item's dimensions
 // (bkmonitor alarm_backends/service/access/data/processor.py, AccessRealTimeDataProcess). One list, read by every
-// provider of the item from its dataset contract. The salt label is not named here: every group of dynamic
-// dimensions leaves it out, and naming it would move each such item to another Query Group (execution.SaltLabel).
+// provider of the item from its dataset contract.
 var realTimeDimensionsExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 
 func buildLegacyUQNormalization(identityFields []string) (execution.DatasetNormalizationSpec, error) {

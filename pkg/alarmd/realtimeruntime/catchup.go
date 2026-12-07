@@ -157,7 +157,10 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 		runtime.endCatchUp(caught, nil, CatchUpReleased)
 		return
 	}
-	on := readersOf([]*heldGroup{caught.group})
+	on := &readers{groups: []*heldGroup{caught.group}, metrics: map[string]struct{}{}}
+	for metric := range caught.group.byMetric {
+		on.metrics[metric] = struct{}{}
+	}
 	reader, err := runtime.config.OpenCatchUp(read.key.cluster, read.key.topic, caught.from, caught.stops,
 		func(message realtimeinput.Message) { runtime.handleOn(read.kind, on, message) })
 	if err != nil {

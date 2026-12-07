@@ -616,7 +616,7 @@ func (runtime *productionPhaseTwoControl) refresh(
 	// return is what keeps the two from drifting: refresh has seven healthy
 	// returns, and a reader asking which data sources are running must not
 	// get an answer that depends on which one the round took.
-	composition, pieceSplits := result.Composition, result.PieceSplits
+	composition := result.Composition
 	changeSignalPresent, changeSignalAge := result.ChangeSignalPresent, result.ChangeSignalAgeSeconds
 	defer func() {
 		// Delivered whenever this round composed a Catalog, not only when the
@@ -637,9 +637,6 @@ func (runtime *productionPhaseTwoControl) refresh(
 		// that far leaves them nil rather than empty, and nothing is delivered.
 		refreshResult.Composition = publishedComposition(refreshErr, composition, refreshResult.Status)
 		refreshResult.ChangeSignalPresent, refreshResult.ChangeSignalAgeSeconds = changeSignalPresent, changeSignalAge
-		// The splits the publication made, whatever became of the activation
-		// after it: the publication is what split them.
-		refreshResult.PieceSplits = pieceSplits
 	}()
 	// Which strategies are behind the counts, once per change. Written here
 	// rather than at each return for the same reason the composition is: the
@@ -2230,7 +2227,6 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		Placed: settlement.Placed, PlacedFromSessionHolders: settlement.PlacedFromSessionHolders,
 		ReplacedFromSessionHolders: settlement.ReplacedFromSessionHolders, Unfit: settlement.Unfit,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
-		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
 		Bytes:      byteConstraintFacts(bytePlan, byteOutcome),
 		ShardAware: &observability.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware},
 	}
@@ -2268,7 +2264,6 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		Paused: outcome.paused, PausedForSeconds: outcome.pausedFor.Seconds(),
 		Replaced: settlement.Replaced, Deferred: settlement.Deferred, Unplaceable: settlement.Unplaceable,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
-		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
 	}
 	if len(plan.Moves) > 0 {
 		// The pair the round chose, from the round's own first move rather
@@ -4057,19 +4052,6 @@ func (runtime *productionPhaseTwoOwnership) ReleaseHeldControlLeader(ctx context
 // declinedEverywhereSamples is the round's declined-everywhere sample in the
 // shape the round's line and the fleet snapshot carry: each decliner as
 // worker:stage.
-// capabilityHeldSamples is the round's capability-held Query Groups as the line and the page name them.
-func capabilityHeldSamples(settlement scheduler.RoundSettlement) []observability.CapabilityHeldSample {
-	if len(settlement.CapabilityHeldSample) == 0 {
-		return nil
-	}
-	samples := make([]observability.CapabilityHeldSample, 0, len(settlement.CapabilityHeldSample))
-	for _, held := range settlement.CapabilityHeldSample {
-		samples = append(samples, observability.CapabilityHeldSample{QueryGroup: held.QueryGroup,
-			Missing: append([]string(nil), held.Missing...)})
-	}
-	return samples
-}
-
 func declinedEverywhereSamples(settlement scheduler.RoundSettlement) []observability.DeclinedEverywhereSample {
 	if len(settlement.DeclinedEverywhereSample) == 0 {
 		return nil

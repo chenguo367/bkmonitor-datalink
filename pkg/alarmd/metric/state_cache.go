@@ -29,8 +29,6 @@ type stateCacheCollector struct {
 	entries, readback, memberRenewals, fallbacks, compactDeclined  *prometheus.Desc
 	verified, sweeps, sweptEntries                                 *prometheus.Desc
 	cells, cellBytes                                               *prometheus.Desc
-	// compactSlotDigests is state.StateCacheStats.CompactSlotDigests.
-	compactSlotDigests *prometheus.Desc
 }
 
 func newStateCacheCollector() *stateCacheCollector {
@@ -167,12 +165,6 @@ func newStateCacheCollector() *stateCacheCollector {
 				"(its Plan's activation changed). The members' reads the cache exists to spare; hit low against "+
 				"expectation reads here first, then state_cache_readback_inserted_total's declined cells. Every cell "+
 				"exists from the start.", "reason"),
-		compactSlotDigests: descriptor("state_cache_compact_slot_digests",
-			"Slot digests the State cache's compact tables hold, every Plan's summed: each Plan's table holds the digest "+
-				"of each Slot one of its compact members was last written at, once, and lets it go when no member names it, "+
-				"so this is about the Plans with a compact member, more where some members are left unwritten for a few "+
-				"rounds. It is not charged to state_cache_bytes. Growing with the process's age, round by round, while "+
-				"state_cache_entries{kind=\"compact\"} holds steady is a table keeping digests no member names."),
 	}
 }
 
@@ -189,7 +181,7 @@ func (r *Recorder) SetStateCacheSource(source func() state.StateCacheStats) {
 func (c *stateCacheCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, desc := range []*prometheus.Desc{c.lookups, c.departures, c.restored, c.declined, c.bytes, c.budget, c.groups,
 		c.entries, c.readback, c.memberRenewals, c.fallbacks, c.compactDeclined, c.verified, c.sweeps, c.sweptEntries,
-		c.cells, c.cellBytes, c.compactSlotDigests} {
+		c.cells, c.cellBytes} {
 		ch <- desc
 	}
 }
@@ -244,5 +236,4 @@ func (c *stateCacheCollector) Collect(ch chan<- prometheus.Metric) {
 	for _, kind := range state.StateCacheEntryKinds {
 		ch <- prometheus.MustNewConstMetric(c.entries, prometheus.GaugeValue, float64(stats.Entries[kind]), kind)
 	}
-	ch <- prometheus.MustNewConstMetric(c.compactSlotDigests, prometheus.GaugeValue, float64(stats.CompactSlotDigests))
 }

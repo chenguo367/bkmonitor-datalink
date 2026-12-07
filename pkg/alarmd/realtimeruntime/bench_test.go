@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 )
 
@@ -57,47 +56,6 @@ func BenchmarkAPointRouted(b *testing.B) {
 			b.ResetTimer()
 			for index := 0; index < b.N; index++ {
 				read.deliver(rows[index%series])
-			}
-		})
-	}
-}
-
-// BenchmarkAPointOfASplitGroupRouted is BenchmarkAPointRouted's one Plan for a group split into four pieces (016 B9
-// section 5): every point's series digest derived once for the split group and its piece found, then filed in the
-// piece held here or counted not_owned. Two shapes: all four pieces held here, and one - three points in four
-// not_owned, which costs the digest and nothing after. Read beside one_plan: what finding a point's piece adds.
-func BenchmarkAPointOfASplitGroupRouted(b *testing.B) {
-	for _, shape := range []struct {
-		name string
-		held []int
-	}{{"four_pieces_held", []int{0, 1, 2, 3}}, {"one_piece_held", []int{0}}} {
-		b.Run(shape.name, func(b *testing.B) {
-			r := newRig(b, 0)
-			r.quiet = true
-			const series = 1000
-			for index := range series {
-				r.cmdb.learn(fmt.Sprintf("h%d", index), host{})
-			}
-			read := facts(b, input("ts"), nil)
-			for _, piece := range shape.held {
-				group := execution.QueryGroupIdentity(fmt.Sprintf("gs-%d", piece))
-				r.setPiece(group, next, delay, read, execution.SeriesHashShard(piece, 4), item{strategyID: "1001", metric: "cpu_usage"})
-				r.runtime.Held(group, 1)
-				r.heldOnce(group)
-			}
-			reader := r.mustReader("ts")
-			rows := make([]realtimeinput.Row, series)
-			for index := range rows {
-				value := 10.0
-				if index%5 == 0 {
-					value = 80
-				}
-				rows[index] = row("cpu_usage", value, start+int64(index%60), labels(fmt.Sprintf("h%d", index)))
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for index := 0; index < b.N; index++ {
-				reader.deliver(rows[index%series])
 			}
 		})
 	}

@@ -1082,11 +1082,6 @@ type Tracker struct {
 	// for a page found unrenewed to be read after the fact.
 	fallbackWrites        []FallbackWriteFacts
 	fallbackWritesEvicted uint64
-	// crossPieceSplits is each split's latest watermark as its piece 0 wrote it here, at most
-	// MaxCrossPieceSplitsKept, and crossPieceSplitsEvicted the ones pushed out (CrossPieceSplits). Not by object:
-	// a split's piece 0 moves between objects' holders.
-	crossPieceSplits        map[string]CrossPieceSplitFacts
-	crossPieceSplitsEvicted uint64
 }
 
 // NewTracker wraps an observer. A nil next observer is allowed; the tracker is
@@ -1272,11 +1267,6 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	// else it is.
 	if observation.Stage == observability.StageSegmentRenewalFallback {
 		tracker.noteFallbackWrite(queryGroup, trace.EvaluationTime, observation.SegmentFallback)
-	}
-	// A split's watermark is the split's, not a round of the object: kept, and nothing else of the object's row.
-	if observation.Stage == observability.StageRealtimeCrossPieceWatermark {
-		tracker.noteCrossPieceWatermark(queryGroup, trace.EvaluationTime, observation.CrossPieceWatermark)
-		return
 	}
 	if observation.Stage == observability.StageSourceLiveness {
 		tracker.noteSourceHeld(queryGroup, trace, observation.SourceLivenessHeld)

@@ -14,7 +14,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
@@ -48,35 +47,5 @@ func TestHowPiecesTookUpTheirSourcesIsCounted(t *testing.T) {
 	}
 	if got, want := testutil.CollectAndCount(recorder.phaseTwo.realtimePieceConsumedReads), len(observability.PieceConsumedReadReasons()); got != want {
 		t.Errorf("%d consumed-read series, want %d", got, want)
-	}
-}
-
-// How piece 0's rounds of its split went and how pieces read their split's watermark are counted by result, every
-// result a series from the start; a word outside the closed sets is not counted (016 B9 section 6.2, item 8).
-func TestPieceZerosRoundsAndWatermarkReadsAreCounted(t *testing.T) {
-	recorder := NewRecorder(BuildInfo{})
-	recorder.ObserveCrossPieceJudged(nodata.CrossPieceBeforeCutover)
-	recorder.ObserveCrossPieceJudged(nodata.CrossPieceStuckRosterSnapshotSkew)
-	recorder.ObserveCrossPieceJudged(nodata.CrossPieceStuckRosterSnapshotSkew)
-	recorder.ObserveCrossPieceJudged("guessed")
-	recorder.ObserveCrossPieceConfirmation(nodata.CrossPieceConfirmationReturnedUnread)
-	recorder.ObserveCrossPieceConfirmation("guessed")
-	for _, check := range []struct {
-		name   string
-		got    float64
-		want   float64
-		series int
-		count  int
-	}{
-		{"before_cutover", testutil.ToFloat64(recorder.phaseTwo.realtimePieceNoDataCross.WithLabelValues(nodata.CrossPieceBeforeCutover)), 1,
-			testutil.CollectAndCount(recorder.phaseTwo.realtimePieceNoDataCross), len(nodata.CrossPieceJudgeResults())},
-		{"roster_snapshot_skew", testutil.ToFloat64(recorder.phaseTwo.realtimePieceNoDataCross.WithLabelValues(nodata.CrossPieceStuckRosterSnapshotSkew)), 2,
-			testutil.CollectAndCount(recorder.phaseTwo.realtimePieceNoDataCross), len(nodata.CrossPieceJudgeResults())},
-		{"returned_unread", testutil.ToFloat64(recorder.phaseTwo.realtimePieceCrossConfirmations.WithLabelValues(nodata.CrossPieceConfirmationReturnedUnread)), 1,
-			testutil.CollectAndCount(recorder.phaseTwo.realtimePieceCrossConfirmations), len(nodata.CrossPieceConfirmationResults())},
-	} {
-		if check.got != check.want || check.series != check.count || check.count < 5 {
-			t.Errorf("%s = %v over %d series, want %v over %d", check.name, check.got, check.series, check.want, check.count)
-		}
 	}
 }

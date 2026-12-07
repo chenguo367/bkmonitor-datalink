@@ -176,10 +176,6 @@ func (store *ExecutionStore) readNoDataHashAndCloses(
 func (store *ExecutionStore) renewNoDataHash(
 	ctx context.Context, target StorageTarget, item execution.PlanNoDataLoadItem, key string,
 ) *execution.NoDataMemoryRenewal {
-	if item.WithoutRenewal {
-		// A source's memory, read for a piece that inherits from it, is left to the life its last write gave it.
-		return nil
-	}
 	attempt, err := RenewGenerationKeyReporting(ctx, target, key, item.Retention,
 		store.options.RestartMargin, store.options.MinTTL, store.options.MaxTTL, store.renewals, store.options.ReadHoldBound)
 	if !attempt.Asked && err == nil {
@@ -362,7 +358,7 @@ func (store *ExecutionStore) applyOneNoData(
 		}
 		// A revision belongs to the record that issued it. Only a statement
 		// derived from this record has one to expect of it.
-		if mutation.ExpectsRecord() && previous.MarkerRevision != mutation.ExpectedMarkerRevision {
+		if !mutation.ReplacesWholeRecord() && previous.MarkerRevision != mutation.ExpectedMarkerRevision {
 			// A delta is only meaningful against the revision it was derived
 			// from, so this is a conflict rather than something to reconcile.
 			kind := execution.StateVersionConflictRevisionMoved
@@ -371,18 +367,16 @@ func (store *ExecutionStore) applyOneNoData(
 			}
 			return conflict(kind, previous.PersistedMutationDigest, previous.MarkerRevision)
 		}
-		// A whole-record statement derived from no record expects to meet none.
-		// One it meets was written between this Slot's read and its write, and
-		// replacing it would take the round that wrote it out of the memory --
-		// the retry reads it and derives against it instead. A piece's
-		// statement from its sources names the older record it replaces, and
-		// passed the revision check above.
-		if !mutation.ExpectsRecord() {
+		// A whole-record statement is derived from no record, so it expects to
+		// meet none. One it meets was written between this Slot's read and its
+		// write, and replacing it would take the round that wrote it out of the
+		// memory -- the retry reads it and derives against it instead.
+		if mutation.ReplacesWholeRecord() {
 			return conflict(execution.StateVersionConflictRevisionMoved,
 				previous.PersistedMutationDigest, previous.MarkerRevision)
 		}
 		nextRevision = previous.MarkerRevision + 1
-	} else if mutation.ExpectsRecord() {
+	} else if mutation.ExpectedMarkerRevision != 0 && !mutation.ReplacesWholeRecord() {
 		// The caller read a record that is no longer there.
 		return conflict(execution.StateVersionConflictMissing, "", 0)
 	}
@@ -467,7 +461,7 @@ func (store *ExecutionStore) applyOneNoData(
 func raceConflictKind(
 	current []byte, mutation execution.PlanNoDataMutation,
 ) execution.StateVersionConflictKind {
-	if !mutation.ExpectsRecord() {
+	if mutation.ReplacesWholeRecord() {
 		// A replacing statement expects no revision of this record, so there is
 		// no comparison to name. What happened is the only thing that can: the
 		// record moved between this writer's read and its write. Comparing the

@@ -464,10 +464,6 @@ type StateCacheStats struct {
 	// Cells is the held Query Groups' State entries by StateCacheCell, as
 	// each group's latest counted round found them.
 	Cells map[StateCacheCell]StateCacheCellCount
-	// CompactSlotDigests is the Slot digests the compact tables hold
-	// (compactPlan.slotDigests), every Plan's summed: about the Plans with a
-	// compact member, each the Slots its members were last written at.
-	CompactSlotDigests int64
 }
 
 // stateCache is per ExecutionStore. Nil is a disabled cache: every method is
@@ -539,9 +535,6 @@ type stateCache struct {
 	// reads is each Query Group's State keys looked up a round, under mu: what
 	// the budget is sized by (resize).
 	reads map[execution.QueryGroupIdentity]*stateCacheReads
-	// compactSlotDigests is the Slot digests the compact tables hold, all of
-	// them, under mu (compactPlan.slotDigests).
-	compactSlotDigests int64
 }
 
 // stateCacheReads is one Query Group's State keys looked up in its latest
@@ -1435,7 +1428,6 @@ func (cache *stateCache) stats() StateCacheStats {
 	}
 	cache.mu.Lock()
 	bytes, segmentBytes, groups, budget := cache.bytes, cache.segmentBytes, len(cache.groups), cache.budget
-	slotDigests := cache.compactSlotDigests
 	entries := make(map[string]int64, len(StateCacheEntryKinds))
 	for _, kind := range StateCacheEntryKinds {
 		entries[kind] = cache.entries[kind]
@@ -1457,7 +1449,6 @@ func (cache *stateCache) stats() StateCacheStats {
 		Entries: entries, Readback: read(cache.readback), MemberRenewals: read(cache.memberRenewals), Fallbacks: read(cache.fallbacks),
 		CompactDeclined: read(cache.compactDeclined), Verified: read(cache.verified), Sweeps: read(cache.sweeps),
 		SweptEntries: cache.sweptEntries.Load(), Cells: cells}
-	stats.CompactSlotDigests = slotDigests
 	stats.StateDepartures, stats.SegmentDepartures = read(cache.stateDepartures), read(cache.segmentDepartures)
 	stats.Departures = make(map[string]uint64, len(stats.StateDepartures))
 	for reason, count := range stats.StateDepartures {

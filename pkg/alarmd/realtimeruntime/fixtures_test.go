@@ -160,13 +160,6 @@ func facts(t testing.TB, in execution.RealtimeInputFacts, aliases map[string]str
 func slot(t testing.TB, group execution.QueryGroupIdentity, evaluation execution.EvaluationTime, delay int64,
 	read execution.QueryPlanFacts, items ...item) (execution.FrozenExecutionContractRef, access.FrozenPlan) {
 	t.Helper()
-	return pieceSlot(t, group, evaluation, delay, read, execution.ShardRef{}, items...)
-}
-
-// pieceSlot is slot of a piece of a split group: each Plan frozen with shard.
-func pieceSlot(t testing.TB, group execution.QueryGroupIdentity, evaluation execution.EvaluationTime, delay int64,
-	read execution.QueryPlanFacts, shard execution.ShardRef, items ...item) (execution.FrozenExecutionContractRef, access.FrozenPlan) {
-	t.Helper()
 	ref := execution.LogicalQueryRef(read.QueryRevision)
 	schedule := execution.DeriveScheduleSpec(execution.RealtimePeriodSeconds)
 	schedule.CompletionDeadlineOffsetSeconds = execution.RealtimeCompletionDeadlineOffsetSeconds
@@ -188,7 +181,7 @@ func pieceSlot(t testing.TB, group execution.QueryGroupIdentity, evaluation exec
 		key := plan.Realtime().Item
 		due = append(due, execution.DuePlan{Identity: planOf(of.strategyID), CompiledPlan: plan,
 			StateGeneration: "state-v1", StateApplyEpoch: 1, ScheduleSpec: schedule, ScheduleRevision: scheduleRevision,
-			CompletionDeadlineUnixMilli: deadline, RealtimeItem: &key, Shard: shard})
+			CompletionDeadlineUnixMilli: deadline, RealtimeItem: &key})
 		requirement.Consumers = append(requirement.Consumers, execution.DataRequirementConsumer{
 			Consumer:                  execution.ConsumerRef{Plan: planOf(of.strategyID), LevelID: 1, HasLevel: true},
 			ConsumerDeadlineUnixMilli: deadline, DownstreamExecutionReserveMilliSec: 5_000})
@@ -695,18 +688,11 @@ func (r *rig) record(into *[]string, value string) {
 func (r *rig) set(group execution.QueryGroupIdentity, next execution.EvaluationTime, delay int64, read execution.QueryPlanFacts,
 	items ...item) {
 	r.t.Helper()
-	r.setPiece(group, next, delay, read, execution.ShardRef{}, items...)
-}
-
-// setPiece is set for a piece of a split group, each Plan frozen with shard.
-func (r *rig) setPiece(group execution.QueryGroupIdentity, next execution.EvaluationTime, delay int64, read execution.QueryPlanFacts,
-	shard execution.ShardRef, items ...item) {
-	r.t.Helper()
 	plans := map[execution.EvaluationTime]struct {
 		contractRef execution.FrozenExecutionContractRef
 		frozen      access.FrozenPlan
 	}{}
-	contractRef, frozen := pieceSlot(r.t, group, next, delay, read, shard, items...)
+	contractRef, frozen := slot(r.t, group, next, delay, read, items...)
 	plans[next] = struct {
 		contractRef execution.FrozenExecutionContractRef
 		frozen      access.FrozenPlan

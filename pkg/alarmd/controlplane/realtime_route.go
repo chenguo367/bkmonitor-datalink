@@ -33,8 +33,7 @@ import (
 // note. The set is closed.
 const (
 	// ReasonRealtimeChannelAbsent: the item's table has no channel record (a
-	// deployment whose strategy publisher writes none), or its record's phase
-	// is Detaching: the table is being taken off the realtime path.
+	// deployment whose strategy publisher writes none).
 	ReasonRealtimeChannelAbsent = "REALTIME_CHANNEL_ABSENT"
 	// ReasonRealtimeConditionUnsupported: a condition's method is not one of
 	// the six the strategy page offers (contract.RealtimeConditionMethods).
@@ -331,8 +330,6 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	switch {
 	case !recorded:
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable}, nil
-	case channel.Phase == RealtimeChannelPhaseDetaching:
-		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable + " detaching"}, nil
 	case candidate.reason != "":
 		return realtimeRoute{reason: candidate.reason, detail: candidate.detail}, nil
 	case !input.Admission.Admitted:

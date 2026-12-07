@@ -26,10 +26,7 @@ const stateRedisReadPurposes = "runtime (a Slot's State preflight: the keys the 
 	"key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes " +
 	"key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of " +
 	"its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for " +
-	"an object page, outside any Slot), cross_piece_records (piece 0's read of each piece's record of a period, one key a " +
-	"piece), cross_piece_confirmations (each piece's read of its split's confirmed watermark, one key a piece of the " +
-	"Slot), cross_piece_rosters (piece 0's read of each piece's roster account of a period, one key a piece), other (a " +
-	"purpose this build does not name, which should never be: non-zero is a " +
+	"an object page, outside any Slot), other (a purpose this build does not name, which should never be: non-zero is a " +
 	"defect)"
 
 // stateRedisReadsCollector reports the State store's MGETs by purpose

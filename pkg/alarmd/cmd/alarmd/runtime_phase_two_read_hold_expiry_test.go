@@ -40,14 +40,7 @@ func runtimeExpiredZeroBridge(t *testing.T) (*productionReadHolds, *cutoverStall
 	_ = runOneSlotFull(t, f)
 	p := f.progress(ctx)
 	if p.LastCompletion == nil || p.LastCompletion.Contract.ReadHoldMillis != 0 || p.LastDataSlot != p.LastCompletion.Slot {
-		var completion, gap any
-		if p.LastCompletion != nil {
-			completion = *p.LastCompletion
-		}
-		if p.CurrentOrRecentGap != nil {
-			gap = *p.CurrentOrRecentGap
-		}
-		t.Fatalf("no real h0 B completion: %+v; its last completion %+v; its gap %+v; clock %d", p, completion, gap, f.now().UnixMilli())
+		t.Fatalf("no real h0 B completion: %+v", p)
 	}
 	actual := f.bundle.dependencies.ReadHolds
 	control, ok := f.production.dependencies.Store.(readhold.Control)
