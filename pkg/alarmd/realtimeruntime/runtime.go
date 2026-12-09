@@ -17,6 +17,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -97,7 +99,8 @@ const (
 	// is not projected, and is counted once a group whatever it would project to: a flat plugin row is one count, not
 	// one a host.
 	PointNotReferenced = "not_referenced"
-	// PointNotOwned: the point's series is another piece's of a split group (016 B9); none yet.
+	// PointNotOwned: the point's series is another piece's of a split group (016 B9 section 5), a piece this worker
+	// does not hold; counted once a split group.
 	PointNotOwned = "not_owned"
 	// PointTargetRejected: the admission chain the point stream runs turns its series away - every filter of it: the
 	// group's monitoring target where facts the point has decide it, and its host's status (monitoring disabled).
@@ -361,14 +364,52 @@ type topic struct {
 type sharedReader struct{ TopicReader }
 
 // readers is the groups a topic's reader hands its messages to, and every metric one of them reads: a row of a metric
-// none reads is counted and goes no further, never projected.
+// none reads is counted and goes no further, never projected. dispatch is the groups as its points are handed out: a
+// group that is no piece on its own, the pieces of a split group held here together (016 B9 section 5).
 type readers struct {
-	groups  []*heldGroup
-	metrics map[string]struct{}
+	groups   []*heldGroup
+	metrics  map[string]struct{}
+	dispatch []dispatched
 }
 
-// heldGroup is a group as its points are routed: its Plans by the metric they read.
+// dispatched is one entry a topic's points are handed to: a group that is no piece, or the pieces of one split group
+// held here by index, of count, a point's piece found once for them all.
+type dispatched struct {
+	group  *heldGroup
+	count  int
+	pieces map[int]*heldGroup
+}
+
+// readersOf is the readers of groups: the metrics they read, and the dispatch of their points.
+func readersOf(groups []*heldGroup) *readers {
+	on := &readers{groups: groups, metrics: map[string]struct{}{}}
+	splits := map[string]int{}
+	for _, group := range groups {
+		for metric := range group.byMetric {
+			on.metrics[metric] = struct{}{}
+		}
+		if group.split == "" {
+			on.dispatch = append(on.dispatch, dispatched{group: group})
+			continue
+		}
+		at, seen := splits[group.split]
+		if !seen {
+			at = len(on.dispatch)
+			splits[group.split] = at
+			on.dispatch = append(on.dispatch, dispatched{count: group.piece.Count, pieces: map[int]*heldGroup{}})
+		}
+		on.dispatch[at].pieces[group.piece.Index] = group
+	}
+	return on
+}
+
+// heldGroup is a group as its points are routed: its Plans by the metric they read. A piece of a split group names the
+// split group - its Plans, the same in each piece, and how many pieces - its place in it, and the facts its points'
+// series are derived by (016 B9 section 4); a group that is no piece names none.
 type heldGroup struct {
+	split           string
+	piece           execution.ShardRef
+	facts           execution.QueryPlanFacts
 	queryGroup      execution.QueryGroupIdentity
 	uncommittedFrom time.Time
 	byMetric        map[string][]*heldPlan
@@ -1035,7 +1076,26 @@ func (runtime *Runtime) heldPlans(queryGroup execution.QueryGroupIdentity, froze
 		group.byMetric[item.Metric] = append(group.byMetric[item.Metric], &heldPlan{identity: due.Identity, facts: facts,
 			conditions: conditions, target: targetContext(due)})
 	}
+	if len(frozen.DuePlans) > 0 {
+		// The Plans of a piece are its split group's, each frozen with the piece's ShardRef, and read by its facts.
+		first := frozen.DuePlans[0]
+		if first.Shard.Dimension == execution.SeriesHashDimension && first.Shard.Count > 1 {
+			group.piece, group.facts = first.Shard, input.Facts[first.Identity]
+			group.split = splitOf(frozen.DuePlans, first.Shard.Count)
+		}
+	}
 	return plans, group, nil
+}
+
+// splitOf names the split group of a piece's Plans: the Plans, in order, and how many pieces - the pieces of one
+// split hold the same Plans, and a split into another count is another.
+func splitOf(plans []execution.DuePlan, count int) string {
+	names := make([]string, 0, len(plans))
+	for _, due := range plans {
+		names = append(names, due.Identity.TenantID+"/"+due.Identity.BusinessID+"/"+due.Identity.StrategyID)
+	}
+	sort.Strings(names)
+	return strings.Join(names, ";") + "#" + strconv.Itoa(count)
 }
 
 // targetContext is what the admission chain judges a point of due by: its identity and its monitoring target where
@@ -1195,21 +1255,16 @@ func (runtime *Runtime) register(ctx context.Context, queryGroup execution.Query
 // runtime's lock.
 func (read *topic) put(queryGroup execution.QueryGroupIdentity, group *heldGroup) {
 	before := read.groups.Load().groups
-	after := &readers{groups: make([]*heldGroup, 0, len(before)+1), metrics: map[string]struct{}{}}
+	groups := make([]*heldGroup, 0, len(before)+1)
 	for _, held := range before {
 		if held.queryGroup != queryGroup {
-			after.groups = append(after.groups, held)
+			groups = append(groups, held)
 		}
 	}
 	if group != nil {
-		after.groups = append(after.groups, group)
+		groups = append(groups, group)
 	}
-	for _, held := range after.groups {
-		for metric := range held.byMetric {
-			after.metrics[metric] = struct{}{}
-		}
-	}
-	read.groups.Store(after)
+	read.groups.Store(readersOf(groups))
 }
 
 // group is queryGroup's entry among the topic's groups; nil when it is not on the topic.

@@ -27,7 +27,8 @@ var shaConstants = map[string]string{
 	"recordHashFieldSHA": "recordHashFieldScript", "stageHashSegmentSHA": "stageHashSegmentScript",
 	"swapStagedHashSHA": "swapStagedHashScript", "discardStagedHashSHA": "discardStagedHashScript",
 	"renewIfBelowSHA": "renewIfBelowScript", "segmentWriteSHA": "segmentWriteScript",
-	"segmentRenewSHA": "segmentRenewScript",
+	"segmentRenewSHA": "segmentRenewScript", "removeStagedFieldsSHA": "removeStagedFieldsScript",
+	"sealStagedInPlaceSHA": "sealStagedInPlaceScript",
 }
 
 // scriptParameters are the script arguments that are a function's parameter,

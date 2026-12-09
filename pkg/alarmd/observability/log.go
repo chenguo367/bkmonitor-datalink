@@ -385,6 +385,10 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		// exists for, and it is the line a search for the strategy finds.
 		attributes = append(attributes, slog.Int("series_matched", *matched))
 	}
+	if c := observation.CrossPiece; c != nil {
+		// What the Slot's pieces 0 read judging their splits; zero said, not dropped.
+		attributes = append(attributes, slog.Int("cross_piece_candidates", c.Candidates), slog.Int("cross_piece_by_name", c.ByName))
+	}
 	if p := observation.PrimaryInput; p != nil {
 		// What the query answered, on the completion line: the fact a hole on
 		// a window is read against. EMPTY is rendered, not omitted -- it is
@@ -742,6 +746,16 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = append(attributes, slog.Float64("execution_slot_wait_ms", facts.WaitMillis),
 			slog.String("execution_slot_wait_cohort", facts.Cohort))
 	}
+	if facts := observation.CrossPieceWatermark; facts != nil {
+		attributes = append(attributes,
+			slog.String("cross_piece_tenant_id", facts.TenantID), slog.String("cross_piece_business_id", facts.BusinessID),
+			slog.String("cross_piece_strategy_id", facts.StrategyID), slog.String("cross_piece_generation", facts.Generation),
+			slog.Int("cross_piece_pieces", facts.Pieces), slog.Int64("cross_piece_confirmed", facts.Confirmed))
+		if facts.StuckReason != "" {
+			attributes = append(attributes, slog.Int64("cross_piece_stuck_since", facts.StuckSince),
+				slog.Int("cross_piece_stuck_piece", facts.StuckPiece), slog.String("cross_piece_stuck_reason", facts.StuckReason))
+		}
+	}
 	if facts := observation.SegmentFallback; facts != nil {
 		attributes = append(attributes,
 			slog.String("segment_fallback_tenant_id", facts.TenantID), slog.String("segment_fallback_business_id", facts.BusinessID),
@@ -1035,6 +1049,7 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("rebalance_replacements_deferred", facts.Deferred),
 			slog.Int("rebalance_unplaceable", facts.Unplaceable),
 			slog.Int("rebalance_declined_everywhere", facts.DeclinedEverywhere),
+			slog.Int("rebalance_capability_held", facts.CapabilityHeld),
 			slog.Bool("rebalance_paused", facts.Paused),
 			slog.Float64("rebalance_paused_for_seconds", facts.PausedForSeconds),
 			slog.Bool("rebalance_owned_truncated", facts.Truncated),
@@ -1862,6 +1877,8 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
 			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}
+	case StageRealtimePieceSourcesTruncated:
+		return []slog.Attr{slog.Int("realtime_merged_kept", facts.MergedKept), slog.Int("realtime_merged_dropped", facts.MergedDropped)}
 	}
 	return nil
 }

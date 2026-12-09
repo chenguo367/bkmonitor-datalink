@@ -472,8 +472,37 @@ func viewLacks(ctx context.Context, bundle *phaseTwoWorkerBundle, ownership *pro
 					lease.TimelineRecordRevision, record.TimelineRecordRevision)
 			}
 		}
+		if lag := localSegmentSkipLag(ownership, runtime, group, record); lag != "" {
+			return lag
+		}
 	}
 	return ""
+}
+
+// localSegmentSkipLag is what a Slot of group would follow that its record
+// does not: the segment skip words its local ownership check passes on,
+// rebuilt from the Worker's view entry, where they are not the record's. The
+// words are the record's and not on its timeline - a round changing one
+// leaves the timeline revision as it was - so a view at the record's
+// timeline can still be the one before that round. "" where the check sends
+// the Slot to the store, which reads the record's words - a view without the
+// record's fields, or one the Leader was not heard on within the window - or
+// the words agree. The check is the Runner's own, and reads only.
+func localSegmentSkipLag(owner *productionPhaseTwoOwnership, runtime *productionPhaseTwoQueryGroup,
+	group execution.QueryGroupIdentity, record ownership.AssignmentRecord,
+) string {
+	if owner.localView == nil {
+		return ""
+	}
+	local := productionLocalOwnership{session: runtime.session, queryGroup: group, view: owner.localView,
+		heardWithin: owner.localViewHeard}
+	_, held, reason, err := local.ValidateLocally(runtime.clock())
+	if err != nil || reason != ownership.LocalCheckPass ||
+		(held.SegmentSkip == record.SegmentSkip && held.SegmentSkipNoData == record.SegmentSkipNoData) {
+		return ""
+	}
+	return fmt.Sprintf("Query Group %s's local check passes on segment skip words %d and %d from the view, its record %d and %d",
+		group, held.SegmentSkip, held.SegmentSkipNoData, record.SegmentSkip, record.SegmentSkipNoData)
 }
 
 // settledRunner is a fixture's handle on one of the bundle's Query Group

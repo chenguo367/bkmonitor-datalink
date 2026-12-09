@@ -1457,7 +1457,7 @@ Recovery windows of Levels detected over several inputs that the recovery walk d
 
 Labels: `reason`
 
-Rounds of items detected over several inputs that could not be decided, one per series and Level, by why: input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a key does not name alone, and stay at zero while every input reads at one period by exactly the common dimensions. Such a round neither fires nor recovers its alert, and is written as a point the Level could not use. Levels of one query never count. Every reason exists from the start.
+Rounds of items detected over several inputs that could not be decided, one per series whatever its Levels - the Levels share their inputs, and an input with nothing to judge at the round - not read, or read without the series - leaves every Level undecided alike - by why: input_missing, every input read whole and one holding nothing of the series at the round (a pod with no memory limit beside its CPU, say); input_partial, an input came back PARTIAL; input_error, an input was not read - timed out, unavailable, refused; input_stale and key_ambiguous are kept for inputs of different periods and for series a key does not name alone, and stay at zero while every input reads at one period by exactly the common dimensions. Such a round neither fires nor recovers its alert, and is written as a point the Level could not use. Levels of one query never count. Every reason exists from the start.
 
 ## alarmd_new_opens_total
 
@@ -2029,11 +2029,27 @@ Labels: `reason`
 
 Slots that read which of their group's Plans consumed their pieces' sources themselves, their request not saying, by why (016 B9 6.1): reason=supplement (a supplement's request), expired_range (an expired range's) or unknown (any other: a Slot navigated from its Progress carries them, so a hop between dropped them). Each is one more Progress read.
 
+## alarmd_realtime_piece_cross_behind_total
+
+Rounds of piece 0 of a split no-data Plan that judged a period two or more periods behind the latest round some piece of its split had written (016 B9 section 6.2): such a piece may have lost a group twice since the period, and keeps the latest gap alone, so a group away in both gaps is read as seen in the period - an absence missed, never one said falsely. Counted where piece 0 read the pieces' memories by name; the rounds are judged as any other.
+
+## alarmd_realtime_piece_cross_confirmations_total
+
+Labels: `result`
+
+Reads of a split's confirmed watermark by a piece of a split no-data Plan at its Slot's start, by what they read (016 B9 section 6.2, item 4): result=known (the watermark, and the returned groups it passed), returned_unread (the watermark, its returned hash not read: nothing dropped from it this round), missing (piece 0 has written none for the split, or it expired), unreadable (one this build cannot read) or read_failed (the read failed). All but known and returned_unread are an unknown watermark: the piece forgets nothing this round.
+
 ## alarmd_realtime_piece_inherited_total
 
 Labels: `kind`, `result`
 
-Rounds of a piece's Slot that read its sources for what its Plan stands under, by what it read (016 B9 6.1): kind=gap (the Plan's gap marker) or no_data (its no-data memory); and how it took them up: result=inherited (its sources held a hole, and the Plan stood under it), source_empty (they held nothing to carry: no marker on any level, or one cleared), source_unread (a source could not be read: the Plan stood under its own marker, and starts from nothing where the round writes that), source_unsettled (a source group had not settled past the cutover as the wait for it ended, and what it held then was taken) or consumed_unread (which of the group's Plans consumed their sources could not be read: the Plan stood under its own marker). A Plan reads its sources each round until it has consumed them, and none once its own marker is newer than them; an early judgment's reads are not counted.
+Rounds of a piece's Slot that read its sources for what its Plan stands under, by what it read (016 B9 6.1): kind=gap (the Plan's gap marker) or no_data (its no-data memory); and how it took them up: result=inherited (its sources held a hole, and the Plan stood under it), source_empty (they held nothing to carry: no marker on any level, or one cleared), source_unread (a source could not be read: the Plan stood under its own marker, and starts from nothing where the round writes that; a no-data memory is waited for as an unsettled source is, and counted once the wait ends, or at once where a re-split joined several sources back), source_unsettled (a source group had not settled past the cutover as the wait for it ended, and what it held then was taken), consumed_unread (which of the group's Plans consumed their sources could not be read: the Plan stood under its own marker), source_unreadable (no_data only: a source held a memory this build cannot read, and the Plan started from nothing at once), merged (no_data only: several sources joined back held memories, merged into one record the Plan stood under), truncated_over_limit (no_data only: that merge held more groups than the Plan's bound keeps and dropped the latest-ranked past it, kept and dropped on the realtime_piece_sources_truncated line) or split_uncleared (no_data only: a Plan joined back unsplit could not clear what its split kept of its groups spanning pieces; its sources stay unconsumed and the next round clears again). A Plan reads its sources each round until it has consumed them, and none once its own marker is newer than them; an early judgment's reads are not counted.
+
+## alarmd_realtime_piece_no_data_cross_total
+
+Labels: `result`
+
+Rounds of piece 0 of a split no-data Plan judging its split's groups spanning pieces one period behind its Slot, by how each went (016 B9 section 6.2): result=judged (every piece recorded the period whole and piece 0 judged it), before_cutover (the period was before the split's cutover and no piece of it recorded it: not judged, nothing stuck), or why the watermark stood: record_missing (a piece wrote no record of the period: it has not run it yet, or ran it on a build without the split), record_unreadable (a record this build cannot read, a rolling upgrade's), piece_incomplete (a piece recorded the period incomplete), read_failed (a read of the split failed), groups_unreadable (a piece's hash of groups of a shape this build does not know: refused by name, not read some other way), roster_missing, roster_unreadable, roster_snapshot_skew, roster_digest_mismatch (a target roster's pieces' accounts: one not there, one this build cannot read, accounts of hosts snapshots of different times, of one snapshot and different rosters). The watermark, since when it stood, at which piece and why are on the split's watermark key, for the CLI to read.
 
 ## alarmd_realtime_piece_splits_total
 
@@ -2224,6 +2240,18 @@ Decided rounds (normal and retry) read at their Query Group's read hold limit wh
 Labels: `outcome`
 
 RunOne exits including panic, classified once by actual control flow.
+
+## alarmd_salt_switchover_reads_total
+
+Labels: `result`
+
+Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.salt_switchovers) a worker holds to skip a polled round that reads across one (016 section 5.7), by what each came to: result=ok, absent (no hash: every deployment without salt, as normal as ok), schema_unsupported (a hash of another schema: the copy held kept), failed (the read failed: the copy held kept), or record_malformed (a table's record, or an entry of it, refused by name: the good entries of one kept, the copy held of one refused whole; the table is named on the worker's warning line).
+
+## alarmd_salt_switchover_rounds_total
+
+Labels: `result`
+
+Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
 
 ## alarmd_schedule_cursor_advance_total
 
@@ -2579,6 +2607,10 @@ Labels: `reason`
 
 Values a preflight read back of a stable member that the State cache kept as their bytes rather than compact, by why: legacy_frame (a record carrying stored record ids), series_guard (a record carrying a series guard), digest_shape (a digest not 64 lowercase hexadecimal characters), rebuilt_bytes (the member rebuilt to other bytes than were read back: a header written another way, by another build), rebuilt_view (it decoded to another view than the bytes did), unreadable (the bytes did not parse). Each kept as its bytes costs some four times a compact one in state_cache_bytes. written_diverged is no value kept as its bytes but a defect of the compact form, never expected: a compact member found to part from the bytes it was taken in from - a value this process wrote, taken in unchecked, that the check found otherwise (the first of each template and one in 1024 of the rest are checked as they are taken in), or one the Plan's sampled round of the day found not to rebuild to the stored bytes its digest names. From the first, the process checks every value it keeps compact and lets every compact member go, and a state_cache_diverged line names the strategy and the field. Every cell exists from the start.
 
+## alarmd_state_cache_compact_slot_digests
+
+Slot digests the State cache's compact tables hold, every Plan's summed: each Plan's table holds the digest of each Slot one of its compact members was last written at, once, and lets it go when no member names it, so this is about the Plans with a compact member, more where some members are left unwritten for a few rounds. It is not charged to state_cache_bytes. Growing with the process's age, round by round, while state_cache_entries{kind="compact"} holds steady is a table keeping digests no member names.
+
 ## alarmd_state_cache_departures_total
 
 Labels: `reason`, `kind`
@@ -2681,13 +2713,13 @@ Runtime State preflight reads by how they ended: success when every series' stat
 
 Labels: `command`, `purpose`
 
-Keys the State store's reads asked Redis for, by command and purpose as state_redis_reads_total counts the reads: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), other (a purpose this build does not name, which should never be: non-zero is a defect). Every cell exists from the start.
+Keys the State store's reads asked Redis for, by command and purpose as state_redis_reads_total counts the reads: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), cross_piece_records (piece 0's read of each piece's record of a period, one key a piece), cross_piece_confirmations (each piece's read of its split's confirmed watermark, one key a piece of the Slot), cross_piece_rosters (piece 0's read of each piece's roster account of a period, one key a piece), other (a purpose this build does not name, which should never be: non-zero is a defect). Every cell exists from the start.
 
 ## alarmd_state_redis_reads_total
 
 Labels: `command`, `purpose`
 
-Reads the State store sent to Redis, by command - mget, every one of them - and purpose, each call that reached the backend, answered or not: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), other (a purpose this build does not name, which should never be: non-zero is a defect). A Slot's keys of a purpose are state_redis_read_keys_total of it over the Slots. Not counted: the MGET the State batch write's script sends inside Redis, one each batch it writes, so Redis's own mget count is these reads and the state_fenced_batch_write script's calls together. Every cell exists from the start.
+Reads the State store sent to Redis, by command - mget, every one of them - and purpose, each call that reached the backend, answered or not: runtime (a Slot's State preflight: the keys the State cache did not serve), runtime_verify (a preflight batch carrying keys a Plan's sampled round reads back to check against what the cache served; its keys are those checked, the batch's others counted under runtime), carry (the preflight's second pass: the previous generation's key of each series an edited Plan carries), gap_load (a Slot's read of each due Plan's gap key, one key a read), gap_apply (the read of a gap key before it is written), sequential (the read of a State key a write goes key by key for: no preflight witness, or a key twice in one request), segment_mark and segment_page (a Slot's reads of its Plans' stable segment marks and member pages the cache did not serve), plan_segments (the Plans' marks read for an object page, outside any Slot), cross_piece_records (piece 0's read of each piece's record of a period, one key a piece), cross_piece_confirmations (each piece's read of its split's confirmed watermark, one key a piece of the Slot), cross_piece_rosters (piece 0's read of each piece's roster account of a period, one key a piece), other (a purpose this build does not name, which should never be: non-zero is a defect). A Slot's keys of a purpose are state_redis_read_keys_total of it over the Slots. Not counted: the MGET the State batch write's script sends inside Redis, one each batch it writes, so Redis's own mget count is these reads and the state_fenced_batch_write script's calls together. Every cell exists from the start.
 
 ## alarmd_state_renewal_gate_resets_total
 

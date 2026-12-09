@@ -175,7 +175,7 @@ func (stream *streamedExecution) startSliceReadAhead(ctx context.Context, reques
 	ahead.contract = request.Contract
 	stream.aheads = append(stream.aheads, ahead)
 	// Begun as the read before ended: the Slot's own read is not in flight.
-	stream.noteReadBegan(0)
+	stream.handRead(0, true)
 	query := stream.coordinator.ports.Query
 	go func() {
 		defer close(ahead.done)
@@ -187,11 +187,20 @@ func (stream *streamedExecution) startSliceReadAhead(ctx context.Context, reques
 	}()
 }
 
-// noteReadBegan counts a slice read beginning by how many reads are in
-// flight with it: own, the Slot's own read (1 when it is that read), and
-// every read ahead not yet ended, this one included (015 O1). A Slot whose
-// reads ahead keep up reads at its width; one whose reads wait on it, at 1.
-func (stream *streamedExecution) noteReadBegan(own int) {
+// handRead is every slice read handed out, as it is handed and before it can
+// begin: the Slot's own read on its one stream, a slice handed to one of k
+// consumers, or a read ahead begun (readAhead). It counts the read by how
+// many reads are in flight with it: own, the Slot's own read (1 when it is
+// that read), and every read ahead not yet ended, this one included (015
+// O1). A Slot whose reads ahead keep up reads at its width; one whose reads
+// wait on it, at 1. It tells sliceReadHandedForTest of it: with k consumers
+// on the dispatch's goroutine, in its order with the slices it holds. A read
+// handed any other way is neither counted nor seen by the cases that hold
+// the dispatch to handing none while a slice waits.
+func (stream *streamedExecution) handRead(own int, readAhead bool) {
+	if note := sliceReadHandedForTest.Load(); note != nil {
+		(*note)(readAhead)
+	}
 	flying := own
 	for _, ahead := range stream.aheads {
 		select {

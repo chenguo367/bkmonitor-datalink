@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
@@ -133,5 +134,31 @@ func TestEachReadOfTheSeriesPlanReadingsSaysHowItWent(t *testing.T) {
 	want := []string{controlplane.SeriesPlanReadOwnersUnknown, controlplane.SeriesPlanReadOK, controlplane.SeriesPlanReadFailed}
 	if !reflect.DeepEqual(heard, want) {
 		t.Fatalf("reads heard as %v, want %v and nothing for the round not admitted", heard, want)
+	}
+}
+
+// A ready set of workers of this build reading realtime input passes the split contract, the pieces' series gate and
+// the gate for absence across pieces (016 B9 sections 6.2 and 11, item 4): a group whose readings call for pieces is
+// split whether a Plan of it detects no-data or not - as TestASplitIsHeldWhileAReadyWorkerCannotTakeIt in controlplane
+// has each of those admissions.
+func TestAReadySetOfThisBuildSplitsThresholdsAndAbsenceAcrossPieces(t *testing.T) {
+	reading := validGoAccessRuntimeConfig()
+	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	at := time.Unix(1_700_000_000, 0)
+	var workers []ownership.WorkerRegistration
+	for _, id := range []string{"worker-a", "worker-b", "worker-c"} {
+		registration, err := phaseTwoWorkerRegistration(reading, ownership.WorkerReady, at, nil, nil, viewStreamIdentity{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registration.WorkerID = id
+		workers = append(workers, registration)
+	}
+	gate := &readyWorkersGate{now: time.Now}
+	gate.record(workers)
+	got := gate.pieces(context.Background())
+	if !got.Known || got.Ready != 3 || len(got.ShardUnaware) != 0 || len(got.PieceUnaware) != 0 || len(got.NoDataUnaware) != 0 {
+		t.Fatalf("the split gates %+v: want three ready workers none of which holds a split back", got)
 	}
 }

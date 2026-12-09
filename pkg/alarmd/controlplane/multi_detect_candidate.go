@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -55,9 +56,9 @@ func algorithmInputRefRefusal(sourceID string, item legacyItem) *ObjectDispositi
 
 // compileMultiDetectItem compiles and checks an item detected over several
 // inputs: its inputs' queries (MultiDetectQueryCompiler), then its
-// algorithms against them - one level, one Threshold for each input, every
-// input bound - no no-data detection, and time series only. A refusal is
-// returned with the error that names it.
+// algorithms against them - at each level one Threshold for each input,
+// every input bound - no no-data detection, and time series only. A refusal
+// is returned with the error that names it.
 func compileMultiDetectItem(ctx context.Context, planner PrimaryQueryCompiler, sourceID string, item legacyItem,
 	querySource PrimaryQuerySource,
 ) (MultiDetect, *ObjectDisposition, error) {
@@ -102,9 +103,10 @@ func compileMultiDetectItem(ctx context.Context, planner PrimaryQueryCompiler, s
 	return detected, nil, nil
 }
 
-// multiDetectAlgorithmRefusal checks an item's algorithms against its inputs:
-// one level, Threshold algorithms only, each naming an input, and every
-// input named by one at least.
+// multiDetectAlgorithmRefusal checks an item's algorithms against its inputs,
+// level by level: Threshold algorithms only, each naming an input, and at
+// every level each input named once - the levels share the inputs and differ
+// in their limits alone.
 func multiDetectAlgorithmRefusal(sourceID string, item legacyItem, detected MultiDetect) *ObjectDisposition {
 	rejected := func(reason, field, detail string) *ObjectDisposition {
 		return &ObjectDisposition{SourceID: sourceID, Scope: "PLAN", Disposition: DispositionConfigRejected,
@@ -112,37 +114,45 @@ func multiDetectAlgorithmRefusal(sourceID string, item legacyItem, detected Mult
 	}
 	inputs := make(map[string]bool, len(detected.Inputs))
 	for _, input := range detected.Inputs {
-		inputs[input.Ref] = false
+		inputs[input.Ref] = true
 	}
-	levels := make(map[uint32]struct{}, 1)
+	bound := make(map[uint32]map[string]bool)
+	levels := make([]uint32, 0, 1)
 	for index, algorithm := range item.Algorithms {
 		field := fmt.Sprintf("items[0].algorithms[%d]", index)
-		levels[algorithm.Level] = struct{}{}
-		if len(levels) > 1 {
-			return rejected("MULTI_DETECT_LEVELS_UNSUPPORTED", field+".level",
-				"an item detected over several inputs has one level")
-		}
 		if algorithm.Type != strategy.DetectorKindThreshold {
 			return rejected("MULTI_DETECT_ALGORITHM_UNSUPPORTED", field+".type",
 				fmt.Sprintf("algorithm %q: an item detected over several inputs detects by thresholds only", algorithm.Type))
 		}
-		bound, known := inputs[algorithm.InputRef]
-		if !known {
+		if !inputs[algorithm.InputRef] {
 			return rejected("MULTI_DETECT_ALGORITHM_UNBOUND", field+".input_ref",
 				fmt.Sprintf("input_ref %q names no input", algorithm.InputRef))
 		}
-		if bound {
-			// One Threshold an input: its groups say or and its conditions
-			// and, and the level's join is the inputs' alone.
-			return rejected("MULTI_DETECT_ALGORITHM_UNSUPPORTED", field+".input_ref",
-				fmt.Sprintf("input %q has more than one algorithm: write its conditions in one Threshold", algorithm.InputRef))
+		level := bound[algorithm.Level]
+		if level == nil {
+			level = make(map[string]bool, len(detected.Inputs))
+			bound[algorithm.Level] = level
+			levels = append(levels, algorithm.Level)
 		}
-		inputs[algorithm.InputRef] = true
+		if level[algorithm.InputRef] {
+			// One Threshold an input at a level: its groups say or and its
+			// conditions and, and the level's join is the inputs' alone.
+			return rejected("MULTI_DETECT_ALGORITHM_UNSUPPORTED", field+".input_ref",
+				fmt.Sprintf("input %q has more than one algorithm at level %d: write its conditions in one Threshold", algorithm.InputRef, algorithm.Level))
+		}
+		level[algorithm.InputRef] = true
 	}
-	for _, input := range detected.Inputs {
-		if !inputs[input.Ref] {
-			return rejected("MULTI_DETECT_ALGORITHM_UNBOUND", "items[0].algorithms",
-				fmt.Sprintf("input %q has no algorithm", input.Ref))
+	if len(levels) == 0 && len(detected.Inputs) > 0 {
+		return rejected("MULTI_DETECT_ALGORITHM_UNBOUND", "items[0].algorithms",
+			fmt.Sprintf("input %q has no algorithm", detected.Inputs[0].Ref))
+	}
+	slices.Sort(levels)
+	for _, level := range levels {
+		for _, input := range detected.Inputs {
+			if !bound[level][input.Ref] {
+				return rejected("MULTI_DETECT_ALGORITHM_UNBOUND", "items[0].algorithms",
+					fmt.Sprintf("input %q has no algorithm at level %d", input.Ref, level))
+			}
 		}
 	}
 	return nil

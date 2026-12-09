@@ -58,8 +58,10 @@ func TestAMetricConditionWithAMethodTheStoreWouldReadAsEqualityIsRefused(t *test
 }
 
 // The computing platform's tables are read by BkSql, which compares with
-// gt, gte, lt and lte as written (UQ tsdb/bksql/sql_expr/base.go): those are
-// its operators too, and a method neither knows is refused the same way.
+// gt, gte, lt and lte - a number as a number, any other value as its
+// dialect's string literal (UQ tsdb/bksql/sql_expr/base.go,
+// comparisonLiteral): those are its operators too, and a method neither
+// knows is refused the same way.
 func TestABKDataConditionComparesAndRefusesAMethodNoStoreKnows(t *testing.T) {
 	// A computing platform query compiles with an expression: one read
 	// whole is the platform's local-time form, not migrated

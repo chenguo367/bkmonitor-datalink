@@ -240,12 +240,20 @@ func (stream *streamedExecution) decideNoDataRound(
 	if stream.noDataWithheld[due.Identity] != "" {
 		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
 	}
-	// A piece of a split strategy: this build does not judge absence across
-	// its pieces, so nothing of its no-data is judged or written; its points
-	// are (016 B9 6.2). The Leader keeps such a piece off a worker like this
-	// one, which does not declare ownership.CapabilityCrossPieceNoData.
+	// A piece of a split strategy judges none of the groups spanning its
+	// pieces: piece 0 does (016 B9 6.2). A piece of one split by series hash
+	// remembers them and lists what it did not see, for piece 0 to read; one
+	// cut otherwise, or on a worker with nowhere to keep the pieces' records,
+	// judges and writes nothing of its no-data, its points as before. It
+	// forgets by piece 0's confirmed watermark as the Slot read it
+	// (readCrossPieceConfirmations): unknown, nothing is forgotten.
+	var cross *nodata.CrossPieceTracking
 	if !due.Shard.IsZero() {
-		return noDataRound{outcome: nodata.OutcomeSkippedPieceUnsupported}, nil
+		if due.Shard.Dimension != execution.SeriesHashDimension || stream.coordinator.ports.CrossPieces == nil {
+			return noDataRound{outcome: nodata.OutcomeSkippedPieceUnsupported}, nil
+		}
+		tracking := stream.crossTrackingOf(due)
+		cross = &tracking
 	}
 	identity := due.NoDataIdentity()
 	snapshot, found := stream.noData.Find(identity)
@@ -284,6 +292,7 @@ func (stream *streamedExecution) decideNoDataRound(
 		TrackingHorizonSeconds: config.TrackingHorizonSeconds,
 		MaxGroups:              config.MaxGroups,
 		ManualCloses:           manualClosesFor(due, snapshot.ManualCloses),
+		CrossPiece:             cross,
 	})
 	if err != nil {
 		return noDataRound{}, derivationFailed(err)
@@ -327,7 +336,16 @@ func (stream *streamedExecution) decideNoDataRound(
 	if err := reading.hold(ctx, 0); err != nil {
 		return noDataRound{}, err
 	}
+	stream.clearPieceMerge(ctx, due)
 	result.outcome, result.facts, result.mutation = finished.Outcome, finished.Facts, finished.Mutation
+	result.cross = finished.CrossPiece
+	// Piece 0 judges its split's groups spanning pieces, one period behind, whatever its own round read.
+	if cross != nil && due.Shard.Index == 0 {
+		if result.judging, err = stream.judgeCrossPieces(ctx, due, view, version, emit, finished.CrossPiece,
+			manualClosesFor(due, snapshot.ManualCloses)); err != nil {
+			return noDataRound{}, err
+		}
+	}
 	if !finished.Judged {
 		return result, nil
 	}

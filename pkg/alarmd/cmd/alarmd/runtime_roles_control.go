@@ -370,7 +370,8 @@ func openProductionControlRoleBundle(
 		CloseResources: func(shutdownCtx context.Context) error {
 			observationMemory.Close()
 			viewServer.Close()
-			return errors.Join(events.Shutdown(shutdownCtx), closeCLI(), closeOwned())
+			return errors.Join(shutdownStep("shut down events", events.Shutdown(shutdownCtx)), shutdownStep("close cli", closeCLI()),
+				shutdownStep("close owned clients", closeOwned()))
 		},
 	})
 	if err != nil {

@@ -113,7 +113,9 @@ func (failingChannelsReader) HGetAll(ctx context.Context, _ string) *redis.Strin
 // A worker declares realtime-input.v1 only where it reads realtime input: configured with its clusters, which the
 // bundle builds the realtime runtime on or does not open. One that is not refuses a realtime Query Group by name, so
 // the gate stays closed while any ready worker is not configured, every REAL_TIME item read polled (016 B7 section 6).
-// The declaration moves no other contract and not the digest the Leader's placement compares.
+// Reading it, it takes a piece's series alone too (series-hash-pieces.v1, 016 B9 section 11, item 4), and judges
+// absence across the pieces of a split (cross-piece-no-data.v1, section 6.2). The declarations move no other contract
+// and not the digest the Leader's placement compares.
 func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 	plain := validGoAccessRuntimeConfig()
 	reading := validGoAccessRuntimeConfig()
@@ -131,7 +133,15 @@ func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 	if without.Declares(ownership.CapabilityRealtimeInput) || !with.Declares(ownership.CapabilityRealtimeInput) {
 		t.Fatalf("declared without realtime input %v, with it %v: want realtime-input.v1 only with it", without.Capabilities, with.Capabilities)
 	}
-	others := slices.DeleteFunc(slices.Clone(with.Capabilities), func(capability string) bool { return capability == ownership.CapabilityRealtimeInput })
+	if without.Declares(ownership.CapabilitySeriesHashPieces) || !with.Declares(ownership.CapabilitySeriesHashPieces) ||
+		without.Declares(ownership.CapabilityCrossPieceNoData) || !with.Declares(ownership.CapabilityCrossPieceNoData) {
+		t.Fatalf("declared without realtime input %v, with it %v: want series-hash-pieces.v1 and cross-piece-no-data.v1 only with it",
+			without.Capabilities, with.Capabilities)
+	}
+	others := slices.DeleteFunc(slices.Clone(with.Capabilities), func(capability string) bool {
+		return capability == ownership.CapabilityRealtimeInput || capability == ownership.CapabilitySeriesHashPieces ||
+			capability == ownership.CapabilityCrossPieceNoData
+	})
 	if !slices.Equal(others, without.Capabilities) || with.CapabilitiesDigest != without.CapabilitiesDigest {
 		t.Fatalf("with realtime input %v (digest %s), without %v (digest %s): want the same other contracts and digest",
 			with.Capabilities, with.CapabilitiesDigest, without.Capabilities, without.CapabilitiesDigest)
@@ -180,5 +190,18 @@ func TestAWorkerConfiguredWithRealtimeInputItCannotReadDoesNotOpen(t *testing.T)
 	}
 	if workers, _, err := store.ListReadyWorkers(ctx, time.Now()); err != nil || len(workers) != 0 {
 		t.Fatalf("ready workers %v (%v), want none: the worker that did not open never registered", workers, err)
+	}
+}
+
+// The piece cap a deployment configures under its realtime input reaches the Slot coordinator's budget, as the
+// bound its groups are split by and their buckets held under is read there (016 B9 section 11, item 4).
+func TestTheConfiguredPieceCapIsTheCoordinatorsBudget(t *testing.T) {
+	cfg := validGoAccessRuntimeConfig()
+	cfg.PhaseTwo.RealtimeInput.PieceSeriesPlansCap = 2000
+	if got := phaseTwoProvisionalBudget(cfg).PieceSeriesPlansCap; got != 2000 {
+		t.Fatalf("budget cap %d, want the configured 2000", got)
+	}
+	if got := phaseTwoProvisionalBudget(validGoAccessRuntimeConfig()).PieceSeriesPlansCap; got != 0 {
+		t.Fatalf("budget cap %d with none configured, want 0", got)
 	}
 }

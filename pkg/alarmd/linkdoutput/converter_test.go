@@ -732,6 +732,22 @@ func TestAnItemDetectedOverSeveralInputsWritesEachInputsValueByReference(t *test
 	assertAbsent(t, byInput(map[string]string{"mem": `"86.1"`, "value": "1"}), "values")
 }
 
+// An input whose value is not a finite number is left out of values and the
+// event is still written with the other inputs: NaN and the infinities as a
+// query writes them in text, as bare tokens, and numbers past float64.
+func TestAnInputWhoseValueIsNotFiniteIsLeftOut(t *testing.T) {
+	for _, value := range []string{`"NaN"`, `"+Inf"`, `"-Inf"`, `NaN`, `Infinity`, `-Infinity`, `1e999`, `-1e999`} {
+		message := convert(t, decision(func(e *contract.TriggerEventV1) {
+			e.ObservedByInput = true
+			e.Observed = contract.TriggerObservedV1{Values: map[string]json.RawMessage{
+				"cpu": json.RawMessage(`95.2`), "mem": json.RawMessage(value)}}
+		}))
+		if got, want := string(message["values"]), `{"cpu":95.2}`; got != want {
+			t.Fatalf("mem %s: values = %s, want %s", value, got, want)
+		}
+	}
+}
+
 // The observed value goes out as the record wrote it: 2^53+1 has no float64,
 // and read through one it would come out as 2^53. A value that is not a
 // finite number token is still no value.

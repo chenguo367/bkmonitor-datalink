@@ -922,6 +922,8 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	// renewals did not keep them alive: which Plans, after their lines are
 	// gone from the log.
 	snapshot.FallbackWrites, snapshot.FallbackWritesEvicted = publisher.tracker.FallbackWrites()
+	// And each split's watermark as its piece 0 wrote it here: where a split is held, one read of the replica.
+	snapshot.CrossPieceSplits, snapshot.CrossPieceSplitsEvicted = publisher.tracker.CrossPieceSplits()
 	// And the owned objects the lookback has no fresh measurement of, the
 	// largest first, with why: one read of the replica names them.
 	if publisher.lookbackUncovered != nil {

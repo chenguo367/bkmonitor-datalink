@@ -85,3 +85,35 @@ func TestARealtimeItemsPartGoesThroughPublication(t *testing.T) {
 		t.Fatalf("assembled Plan carries %+v, want %+v", group.Plans[0].Plan.Realtime, item)
 	}
 }
+
+// A piece of a realtime group split by series hash is of the contract after the realtime part's (016 B9 section 11,
+// item 4): a worker of a build that would judge every series of the group's input in the piece - one that does not
+// take a piece's series alone - refuses it by name as a newer object, and this build reads it back with its piece.
+// A realtime group that is no piece stays of v5.
+func TestARealtimePiecesObjectIsOfTheContractAfterTheRealtimePart(t *testing.T) {
+	item := contract.RealtimeItemV2{Item: contract.RealtimeItemKey{StrategyID: 1001, ItemID: 1, QueryMD5: "query-1"}, Metric: "cpu_usage"}
+	identity := execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "1001"}
+	shard := execution.SeriesHashShard(1, 4)
+	whole := controlplane.FrozenPlan{Identity: identity, Plan: contract.EvaluationPlanV2{PlanID: "1001",
+		StrategyRef: contract.StrategyRefV2{TenantID: "tenant", StrategyID: "1001"}, Realtime: &item}}
+	piece := whole
+	piece.Shard = &shard
+	if built := controlplane.BuildQueryGroupObject(controlplane.QueryGroup{Identity: "query-group", Plans: []controlplane.FrozenPlan{whole}}); built.ContractVersion != "alarmd-query-group-object-v5" {
+		t.Fatalf("a realtime group that is no piece is of %s, want v5", built.ContractVersion)
+	}
+	built := controlplane.BuildQueryGroupObject(controlplane.QueryGroup{Identity: "query-group-piece", Plans: []controlplane.FrozenPlan{piece}})
+	if built.ContractVersion != "alarmd-query-group-object-v6" {
+		t.Fatalf("a piece's object is of %s, want v6", built.ContractVersion)
+	}
+	encoded, err := json.Marshal(built)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object controlplane.QueryGroupObject
+	if err := json.Unmarshal(encoded, &object); err != nil {
+		t.Fatal(err)
+	}
+	if len(object.Plans) != 1 || object.Plans[0].Shard == nil || *object.Plans[0].Shard != shard {
+		t.Fatalf("read back %+v, want the Plan with its piece", object.Plans)
+	}
+}

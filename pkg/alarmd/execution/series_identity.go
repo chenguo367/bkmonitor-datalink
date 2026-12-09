@@ -19,6 +19,17 @@ import (
 // series does not carry.
 var NullDimension = json.RawMessage("null")
 
+// SaltLabel is the label a salted table adds to every series, its bucket by a
+// hash of the series' key (the query service treats it as a system label). It
+// is no dimension of a group whose dimensions are dynamic, whatever the
+// contract excludes: a series is the series it was before its table was
+// salted, and its State reads on across the salting. It is left out here and
+// not named in the contract's list: no series carries it before its table is
+// salted, so a series' identity is the same with or without the rule, and a
+// list that named it would move every such Plan to another Query Group, which
+// carries nothing. An item grouped by it by name keeps it.
+const SaltLabel = "bk_salt"
+
 // SeriesIdentity is one series' dimension identity under its Query Group's
 // normalization (DeriveSeriesIdentity). Fields is the list Encoding is of: a
 // record of the series carries this very list, which is what lets the
@@ -34,8 +45,8 @@ type SeriesIdentity struct {
 // DeriveSeriesIdentity is a series' identity from its dimensions, named and
 // encoded as its Query Group's normalization has them: the dataset
 // contract's identity fields - every dimension, where its dimensions are
-// dynamic, but those the contract excludes, which are taken out of
-// dimensions too - in name order, one the series lacks bound to null, added
+// dynamic, but those the contract excludes and the salt label, which are
+// taken out of dimensions too - in name order, one the series lacks bound to null, added
 // to dimensions and counted. One derivation for every provider of a group, so
 // a series read from a realtime input and the same series queried are one
 // series, its State the same whichever way it is read.
@@ -47,6 +58,7 @@ func DeriveSeriesIdentity(facts QueryPlanFacts, dimensions map[string]json.RawMe
 		for _, name := range facts.Normalization.DatasetContract.DynamicDimensionsExclude {
 			delete(dimensions, name)
 		}
+		delete(dimensions, SaltLabel)
 		names = make([]string, 0, len(dimensions))
 		for name := range dimensions {
 			names = append(names, name)

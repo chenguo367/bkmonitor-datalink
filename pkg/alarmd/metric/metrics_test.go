@@ -48,6 +48,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisscript"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scopeclose"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/segment"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/sourceliveness"
@@ -229,8 +230,8 @@ func TestEverySlotCompletedReasonIsACellFromTheStart(t *testing.T) {
 			t.Errorf("scrape lacks %s", line)
 		}
 	}
-	if len(want) != 135 || len(slotReasonCells()) != len(want) {
-		t.Fatalf("slot_completed reason cells = %d (built %d), want 135: three words and the catalogue's 132",
+	if len(want) != 136 || len(slotReasonCells()) != len(want) {
+		t.Fatalf("slot_completed reason cells = %d (built %d), want 136: three words and the catalogue's 133",
 			len(want), len(slotReasonCells()))
 	}
 }
@@ -1025,18 +1026,25 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// consumed itself (016 B9 6.1).
 		fqName("realtime_piece_inherited_total"):      len(observability.PieceInheritedKinds()) * len(observability.PieceInheritedResults()),
 		fqName("realtime_piece_consumed_reads_total"): len(observability.PieceConsumedReadReasons()),
-		fqName("rebalance_byte_unread_groups"):        1,
-		fqName("placement_unfit_total"):               1,
-		fqName("state_series_held"):                   1,
-		fqName("rebalance_paused_total"):              1,
-		fqName("control_read_round_trips_total"):      len(ControlReadKinds),
-		fqName("control_read_keys_total"):             len(ControlReadKinds),
-		fqName("control_record_reads_total"):          len(observability.RecordReadReasons),
-		fqName("control_record_cache_mismatch_total"): len(observability.RecordFields),
-		fqName("control_record_conflicts_total"):      2,
-		fqName("control_read_duration_seconds"):       histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
-		fqName("assignment_index_stale_rounds"):       1,
-		fqName("assignment_index_write_total"):        2,
+		// One series a result piece 0's round of its split went by, and one a result a piece read its split's watermark
+		// by (016 B9 section 6.2, item 8).
+		fqName("realtime_piece_no_data_cross_total"):       len(nodata.CrossPieceJudgeResults()),
+		fqName("realtime_piece_cross_confirmations_total"): len(nodata.CrossPieceConfirmationResults()),
+		fqName("realtime_piece_cross_behind_total"):        1,
+		fqName("salt_switchover_reads_total"):              len(saltswitch.ReadResults()),
+		fqName("salt_switchover_rounds_total"):             len(saltswitch.RoundResults()),
+		fqName("rebalance_byte_unread_groups"):             1,
+		fqName("placement_unfit_total"):                    1,
+		fqName("state_series_held"):                        1,
+		fqName("rebalance_paused_total"):                   1,
+		fqName("control_read_round_trips_total"):           len(ControlReadKinds),
+		fqName("control_read_keys_total"):                  len(ControlReadKinds),
+		fqName("control_record_reads_total"):               len(observability.RecordReadReasons),
+		fqName("control_record_cache_mismatch_total"):      len(observability.RecordFields),
+		fqName("control_record_conflicts_total"):           2,
+		fqName("control_read_duration_seconds"):            histogramSeries(len(ControlReadKinds), len(controlReadDurationBuckets)),
+		fqName("assignment_index_stale_rounds"):            1,
+		fqName("assignment_index_write_total"):             2,
 		// Closed label sets, every series created at construction; see
 		// control_facts.go.
 		fqName("control_facts_read_total"):                len(controlFactNames),
@@ -1171,6 +1179,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("state_cache_budget_bytes")] = 1
 	bounds[fqName("state_cache_query_groups")] = 1
 	bounds[fqName("state_cache_entries")] = len(state.StateCacheEntryKinds)
+	bounds[fqName("state_cache_compact_slot_digests")] = 1
 	bounds[fqName("state_cache_readback_inserted_total")] = len(state.StateCacheReadbackResults)
 	bounds[fqName("state_cache_member_renewed_total")] = len(state.StateCacheMemberRenewalResults)
 	bounds[fqName("state_cache_fallback_mget_total")] = len(state.StateCacheFallbackReasons)

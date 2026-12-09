@@ -81,6 +81,10 @@ type cutoverStallFixture struct {
 	// uqHosts selects the series the UQ stub returns for a query ending at
 	// the given Unix second; nil serves one constant series.
 	uqHosts func(end int64) []string
+	// uqValue is the value the UQ stub answers every series with for a query
+	// ending at the given Unix second; nil answers 5, under the strategy's
+	// threshold.
+	uqValue func(end int64) float64
 	// uqPartial marks the UQ answer for a query ending at the given Unix
 	// second as partial, so the PRIMARY input is genuinely incomplete; nil
 	// answers every query FULL.
@@ -225,10 +229,14 @@ func openCutoverFixtureSharing(
 		if fixture.uqHosts != nil {
 			hosts = fixture.uqHosts(end)
 		}
+		value := "5"
+		if fixture.uqValue != nil {
+			value = strconv.FormatFloat(fixture.uqValue(end), 'f', -1, 64)
+		}
 		series := make([]string, 0, len(hosts))
 		for _, host := range hosts {
 			series = append(series, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],"group_keys":["host"],"group_values":["`+host+`"],"values":[[`+
-				strconv.FormatInt(at*1000, 10)+`,5]]}`)
+				strconv.FormatInt(at*1000, 10)+`,`+value+`]]}`)
 		}
 		if takes := fixture.uqTakes.Load(); takes != nil {
 			fixture.clock.Add((*takes)(end).Milliseconds())

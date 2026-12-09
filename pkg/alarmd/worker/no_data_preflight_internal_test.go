@@ -59,6 +59,15 @@ func noDataPreflightPlanWithIdentity(
 	t *testing.T, ref contract.StrategyRefV2, noData *contract.NoDataConfigV1, identity *contract.MonitorOutputIdentity,
 ) *strategy.CompiledPlan {
 	t.Helper()
+	return noDataPreflightPlanTargeted(t, ref, noData, identity, nil)
+}
+
+// noDataPreflightPlanTargeted is noDataPreflightPlanWithIdentity with a target plan: its no-data roster is the target.
+func noDataPreflightPlanTargeted(
+	t *testing.T, ref contract.StrategyRefV2, noData *contract.NoDataConfigV1, identity *contract.MonitorOutputIdentity,
+	target *contract.TargetPlanV1,
+) *strategy.CompiledPlan {
+	t.Helper()
 	strategyID := ref.StrategyID
 	compiler, err := strategy.NewCompiler(strategy.NewDefaultAlgorithmCompilerRegistry(), strategy.Limits{
 		MaxPlanBytes: 64 << 10, MaxLevelsPerPlan: 16, MaxAlgorithmsPerLevel: 8, MaxGroupsPerAlgorithm: 16,
@@ -76,6 +85,7 @@ func noDataPreflightPlanWithIdentity(
 	}
 	plan := contract.EvaluationPlanV2{
 		PlanID: strategyID, StrategyRef: ref, InputProjection: projection, NoData: noData, OutputIdentity: identity,
+		TargetPlan: target,
 		StrategyIR: contract.StrategyIRV2{
 			Schema: contract.Schema{Name: contract.StrategyIRSchemaV2, Major: 2}, StrategyRef: ref,
 			InputProjection: projection,

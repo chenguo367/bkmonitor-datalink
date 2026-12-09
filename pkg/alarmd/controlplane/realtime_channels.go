@@ -297,6 +297,10 @@ func (states *RealtimeChannelStates) readChannel(ctx context.Context, tenant, re
 // as its record says (006 C4); any other phase is a channel not healthy.
 const RealtimeChannelPhaseOK = "Ok"
 
+// RealtimeChannelPhaseDetaching is the phase of a channel whose table the strategy cache's publisher is taking off the
+// realtime path, its applied items cleared (006 section 7.2): the table has no channel to read, as one with no record.
+const RealtimeChannelPhaseDetaching = "Detaching"
+
 // PhaseOK is whether the tenant's result table's channel record says phase
 // Ok. known is false when there is no record for the table, or no hash; err
 // names a record that could not be read, as NoDataFrom's does. One read, the

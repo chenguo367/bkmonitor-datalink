@@ -24,6 +24,8 @@ import (
 // value this item would call anomalous is present, and a group that sent
 // nothing is absent, and no value anywhere changes either.
 type SlotInput struct {
+	// CrossPiece is AbsenceInput.CrossPiece.
+	CrossPiece     *CrossPieceTracking
 	Plan           *contract.EvaluationPlanV2
 	EvaluationTime int64
 	PeriodSeconds  int64
@@ -187,8 +189,9 @@ const (
 	// takes effect (016 section 5.4).
 	OutcomeSkippedRealtimeChannelPending SlotOutcome = "SKIPPED_REALTIME_CHANNEL_PENDING"
 	// OutcomeSkippedPieceUnsupported means the Plan is a piece of a split
-	// strategy and this build does not judge absence across a split
-	// strategy's pieces (016 B9 6.2): a group may have series in pieces this
+	// strategy and this worker does not judge absence across its pieces -
+	// one not cut by series hash, or a worker without the store of the
+	// pieces' records (016 B9 6.2): a group may have series in pieces this
 	// one does not see, so a piece alone cannot say it is absent, and the
 	// whole item never can. Its points are judged; nothing of its no-data is
 	// - no group judged absent or present, its memory left as it was. The
@@ -378,6 +381,7 @@ func newSlotJudgeWith(input SlotInput, kept *PresentSet) (*absenceJudge, SlotOut
 		RecoveryDisabled:       config.RecoveryDisabled,
 		AnswerTruncated:        input.AnswerTruncated,
 		RosterUnresolved:       targetSkip != OutcomeNone,
+		CrossPiece:             input.CrossPiece,
 	}, class.Source == RosterHistory, input.ManualCloses, present)
 	return judge, outcome, nil
 }

@@ -439,15 +439,16 @@ func RealtimeInputAdmission(workers []WorkerRegistration) CapabilityGate {
 // CapabilityCrossPieceNoData is judging absence across the pieces of a split strategy (016 B9 6.2): a worker that
 // declares it writes each piece's no-data record and judges the groups spanning pieces on piece 0. A Query Group whose
 // Plan is such a piece and detects no-data is placed only on a worker declaring it; a worker that does not skips that
-// Plan's no-data by name (SKIPPED_PIECE_UNSUPPORTED) and judges its thresholds. No build declares it until the
-// judgment is in.
+// Plan's no-data by name (SKIPPED_PIECE_UNSUPPORTED) and judges its thresholds. A worker declares it where it reads
+// realtime input (016 B9 section 11, item 4): the groups split by series hash are realtime groups.
 const CapabilityCrossPieceNoData = "cross-piece-no-data.v1"
 
 // CapabilitySeriesHashPieces is reading a realtime Query Group split by series hash piece by piece (016 B9 section
 // 5): of the points of a piece's input a worker that declares it takes only those whose series falls in its piece,
 // the others counted not_owned. A Leader splits a realtime group further only while every ready worker declares it:
-// a worker without it judges every series of the input in each piece it holds, once a piece. No build declares it
-// until the point flow is split by piece.
+// a worker without it judges every series of the input in each piece it holds, once a piece. A worker declares it
+// where it reads realtime input (016 B9 section 11, item 4), and refuses a piece's object of contract v6 by name
+// where it does not.
 const CapabilitySeriesHashPieces = "series-hash-pieces.v1"
 
 // SeriesHashPiecesAdmission decides, for a ready set, whether a realtime Query Group may be split into more pieces:
