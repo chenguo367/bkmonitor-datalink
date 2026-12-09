@@ -212,6 +212,23 @@ func realtimeUpdatedAt(document json.RawMessage, compiledAt time.Time) (time.Tim
 	return time.Unix(int64(whole), int64(math.Round(fraction*1e9))).UTC(), nil
 }
 
+// realtimeTable is the table a REAL_TIME item's channel is keyed by: its
+// query's result table, or, where the query names none - a built-in metric
+// published by its data label alone - its data label, which is the table
+// its polled query reads (compileLegacyQueryConfig). It is the order the channel
+// publisher keys a channel in, so a query naming both keeps the key its
+// channel was published under. Empty when the query names neither.
+func realtimeTable(config legacyQueryConfig) string {
+	if config.ResultTableID != "" {
+		return config.ResultTableID
+	}
+	return config.DataLabel
+}
+
+// realtimeTableUnnamed is the detail of a REAL_TIME item whose query names
+// neither a result table nor a data label: no channel is keyed by nothing.
+const realtimeTableUnnamed = "the query names no result table or data label"
+
 // compileRealtimeCandidate is the realtime candidate of item, nil when the
 // item is not a REAL_TIME one. polled is the item's Plan as polled;
 // compiledAt the round compiling the document.
@@ -237,7 +254,7 @@ func compileRealtimeCandidate(source SourceStrategy, item legacyItem, polled Fro
 	if err != nil {
 		return nil, fmt.Errorf("alarmd controlplane: update_time of strategy %q: %w", source.SourceID, err)
 	}
-	candidate := &realtimeCandidate{resultTable: configs[0].ResultTableID, updatedAt: updatedAt,
+	candidate := &realtimeCandidate{resultTable: realtimeTable(configs[0]), updatedAt: updatedAt,
 		key: contract.RealtimeItemKey{StrategyID: strategyID, ItemID: item.ID, QueryMD5: item.QueryMD5}}
 	conditions, reason, detail := realtimeConditions(configs[0].AggConditions)
 	if reason == "" {
@@ -354,6 +371,9 @@ type realtimeRoute struct {
 // query's facts; identity its strategy's.
 func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCandidate,
 	polledFacts execution.QueryPlanFacts, now time.Time) (realtimeRoute, error) {
+	if candidate.resultTable == "" {
+		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeTableUnnamed}, nil
+	}
 	channel, recorded := input.Channels[RealtimeChannelKey{Tenant: identity.TenantID, ResultTable: candidate.resultTable}]
 	switch {
 	case !recorded:

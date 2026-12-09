@@ -234,6 +234,22 @@ func (ledger *CostLedger) Readings(
 	owners map[execution.QueryGroupIdentity]string,
 	workers []ownership.WorkerRegistration,
 ) ByteReadings {
+	var at time.Time
+	if ledger != nil {
+		at = ledger.now()
+	}
+	return ledger.ReadingsAt(owners, workers, at)
+}
+
+// ReadingsAt is Readings for a round whose workers were listed after at:
+// a holder's report the ledger received before at was received before the
+// registrations were read, which is what lets a landing settle against the
+// next registration that holder writes (settleLocked).
+func (ledger *CostLedger) ReadingsAt(
+	owners map[execution.QueryGroupIdentity]string,
+	workers []ownership.WorkerRegistration,
+	at time.Time,
+) ByteReadings {
 	readings := ByteReadings{Pool: map[string]uint64{}, Peak: map[execution.QueryGroupIdentity]uint64{}, Share: map[string]uint64{}}
 	for _, worker := range workers {
 		if worker.Load != nil && worker.Load.RetainedPoolBytes > 0 {
@@ -268,7 +284,7 @@ func (ledger *CostLedger) Readings(
 		readings.Peak[piece], readings.Cut[piece] = peak, true
 	}
 	slices.Sort(readings.CutUnread)
-	ledger.occupancyLocked(&readings, owners, workers)
+	ledger.occupancyLocked(&readings, owners, workers, at)
 	return readings
 }
 

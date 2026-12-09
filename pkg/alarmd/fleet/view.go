@@ -2445,6 +2445,10 @@ type RebalanceFacts struct {
 	// 3e).
 	CapabilityHeld       int                                  `json:"capability_held,omitempty"`
 	CapabilityHeldSample []observability.CapabilityHeldSample `json:"capability_held_sample,omitempty"`
+	// Refused is the candidates the count correction looked at and did not
+	// move, by reason (scheduler.RebalanceRefusedReasons): why a round past
+	// the stop spread planned no move.
+	Refused map[string]int `json:"refused,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7): each judged Worker's sum of its Query Groups' per-Slot
 	// retained-byte peaks, who was over the share, and what moved for it.
@@ -2562,7 +2566,7 @@ type ByteSumSample struct {
 }
 
 // ByteOccupancy is what a Worker's occupancy was made of: Bytes = HighBytes
-// + LongPeriodBytes + ArrivingBytes - LeavingBytes. HighBytes is the
+// + LongPeriodBytes + SettlingBytes + ArrivingBytes - LeavingBytes. HighBytes is the
 // retained high-water the Worker reported over WindowSeconds;
 // LongPeriodBytes the peaks of its Query Groups whose period the window may
 // not have seen; ArrivingBytes the Query Groups landing on it (Arriving,
@@ -2574,11 +2578,16 @@ type ByteOccupancy struct {
 	HighBytes       uint64 `json:"high_bytes"`
 	WindowSeconds   int64  `json:"window_seconds"`
 	LongPeriodBytes uint64 `json:"long_period_bytes"`
-	ArrivingBytes   uint64 `json:"arriving_bytes"`
-	Arriving        int    `json:"arriving"`
-	Waiting         int    `json:"waiting,omitempty"`
-	LeavingBytes    uint64 `json:"leaving_bytes"`
-	Leaving         int    `json:"leaving"`
+	// SettlingBytes is what the Worker reported of the Query Groups it has
+	// held less than a period; Settled, the landings counted at what their
+	// peak is past its own report of them (014 C1 section 8.3).
+	SettlingBytes uint64 `json:"settling_bytes"`
+	Settled       int    `json:"settled,omitempty"`
+	ArrivingBytes uint64 `json:"arriving_bytes"`
+	Arriving      int    `json:"arriving"`
+	Waiting       int    `json:"waiting,omitempty"`
+	LeavingBytes  uint64 `json:"leaving_bytes"`
+	Leaving       int    `json:"leaving"`
 	// WaitingSample names up to five of the Waiting, lowest first.
 	WaitingSample []string `json:"waiting_sample,omitempty"`
 }

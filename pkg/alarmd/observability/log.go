@@ -1050,6 +1050,8 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 			slog.Int("rebalance_unplaceable", facts.Unplaceable),
 			slog.Int("rebalance_declined_everywhere", facts.DeclinedEverywhere),
 			slog.Int("rebalance_capability_held", facts.CapabilityHeld),
+			slog.Int("rebalance_refused", refusedTotal(facts.Refused)),
+			slog.Any("rebalance_refused_by", facts.Refused),
 			slog.Bool("rebalance_paused", facts.Paused),
 			slog.Float64("rebalance_paused_for_seconds", facts.PausedForSeconds),
 			slog.Bool("rebalance_owned_truncated", facts.Truncated),
@@ -1085,6 +1087,8 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 				slog.Bool("byte_constraint_all_over", bytes.AllOver),
 				slog.Bool("byte_constraint_held", bytes.Held),
 				slog.Int("byte_constraint_over_share", bytes.OverShare),
+				slog.Uint64("byte_constraint_settling_bytes", bytes.SettlingBytes),
+				slog.Int("byte_constraint_settled", bytes.Settled),
 			)
 		}
 		if gate := facts.ShardAware; gate != nil {
@@ -1881,4 +1885,13 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 		return []slog.Attr{slog.Int("realtime_merged_kept", facts.MergedKept), slog.Int("realtime_merged_dropped", facts.MergedDropped)}
 	}
 	return nil
+}
+
+// refusedTotal is the candidates a rebalance round refused, all reasons.
+func refusedTotal(refused map[string]int) int {
+	total := 0
+	for _, count := range refused {
+		total += count
+	}
+	return total
 }

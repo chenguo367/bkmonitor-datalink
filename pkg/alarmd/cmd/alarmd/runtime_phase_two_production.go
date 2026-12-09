@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1489,6 +1490,10 @@ type productionPhaseTwoOwnership struct {
 	// fleet snapshot this replica publishes. Nil until this process has
 	// planned a round, which only a Leader does.
 	lastRebalance *fleet.RebalanceFacts
+	// lastRefused is the reasons the latest round's count correction
+	// refused candidates for, sorted and joined: a round whose reasons
+	// differ writes its rebalance line (RefusedChanged).
+	lastRefused string
 	// segmentSkipGate is the segment skip gate this Leader's latest round
 	// found (segmentSkipGateChanged).
 	segmentSkipGate segmentSkipGate
@@ -1773,7 +1778,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	runtime.dependencies.Costs.Lead(authority.Fence.OwnerEpoch)
 	settlement, err := runtime.reconciler.ReconcileRoundSettlingWithBytes(ctx, authority, ordered, workers, at, scopes,
 		func(owners map[execution.QueryGroupIdentity]string) scheduler.ByteReadings {
-			return runtime.dependencies.Costs.Readings(owners, workers)
+			return runtime.dependencies.Costs.ReadingsAt(owners, workers, at)
 		})
 	records := settlement.Records
 	runtime.observeControlReads(ctx, settlement, registryReads, len(ordered))
@@ -1831,7 +1836,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		return err
 	}
 	round.done(fleet.LeaderRoundStageSegmentSkip)
-	readings := runtime.dependencies.Costs.Readings(owners, workers)
+	readings := runtime.dependencies.Costs.ReadingsAt(owners, workers, at)
 	bytePlan := runtime.reconciler.PlanByteMoves(owners, workers, readings, at)
 	byteMoves := make([]scheduler.RebalanceMove, 0, len(bytePlan.Moves))
 	for _, move := range bytePlan.Moves {
@@ -2242,6 +2247,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		ReplacedFromSessionHolders: settlement.ReplacedFromSessionHolders, Unfit: settlement.Unfit,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
 		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
+		Refused:    plan.Refused,
 		Bytes:      byteConstraintFacts(bytePlan, byteOutcome),
 		ShardAware: &observability.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware},
 	}
@@ -2252,6 +2258,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	if skip.Asked || skip.Withdrawn > 0 || skip.Failed > 0 || skip.Changed {
 		facts.SegmentSkip = &skip
 	}
+	facts.RefusedChanged = runtime.refusedChanged(plan.Refused)
 	workerIDs := make([]string, 0, len(plan.Owned))
 	for workerID := range plan.Owned {
 		workerIDs = append(workerIDs, workerID)
@@ -2280,6 +2287,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 		Replaced: settlement.Replaced, Deferred: settlement.Deferred, Unplaceable: settlement.Unplaceable,
 		DeclinedEverywhere: settlement.DeclinedEverywhere, DeclinedEverywhereSample: declinedEverywhereSamples(settlement),
 		CapabilityHeld: settlement.CapabilityHeld, CapabilityHeldSample: capabilityHeldSamples(settlement),
+		Refused: plan.Refused,
 	}
 	if len(plan.Moves) > 0 {
 		// The pair the round chose, from the round's own first move rather
@@ -2296,6 +2304,33 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	runtime.mu.Unlock()
 }
 
+// refusedChanged records the reasons this round refused candidates for and
+// says whether they differ from the previous round's.
+func (runtime *productionPhaseTwoOwnership) refusedChanged(refused map[string]int) bool {
+	reasons := refusedReasons(refused)
+	runtime.mu.Lock()
+	defer runtime.mu.Unlock()
+	changed := reasons != runtime.lastRefused
+	runtime.lastRefused = reasons
+	return changed
+}
+
+// refusedReasons is the reasons a round refused candidates for, sorted and
+// joined: what RefusedChanged compares round to round. The counts are left
+// out on purpose - they move with every round's moves - so a refusal that
+// goes on for the same reason is one line when it starts and one when it
+// ends.
+func refusedReasons(refused map[string]int) string {
+	reasons := make([]string, 0, len(refused))
+	for reason, count := range refused {
+		if count > 0 {
+			reasons = append(reasons, reason)
+		}
+	}
+	sort.Strings(reasons)
+	return strings.Join(reasons, ",")
+}
+
 // byteConstraintFacts is one round's byte-constraint planning for the log
 // line: what was judged, what was not, who was over, what moved.
 func byteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome) *observability.ByteConstraintFacts {
@@ -2306,6 +2341,10 @@ func byteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome) *obs
 		PublishedFromSessionHolders: outcome.fromSessionHolders, MostLoadedShare: plan.MostLoadedShare,
 		Judgement: plan.Judgement, NotReporting: plan.NotReporting, AllOver: plan.AllOver, Held: plan.Held, OverShare: len(plan.OverShare),
 		CutUnread: plan.CutUnread,
+	}
+	for _, part := range plan.Parts {
+		facts.SettlingBytes += part.SettlingBytes
+		facts.Settled += part.Settled
 	}
 	for _, queryGroup := range plan.CutUnreadSample {
 		facts.CutUnreadSample = append(facts.CutUnreadSample, string(queryGroup))
@@ -2343,7 +2382,8 @@ func fleetByteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome)
 		if part, judged := plan.Parts[workerID]; judged && plan.Judgement == scheduler.ByteJudgementOccupancy {
 			sample.PeakSumBytes = plan.PeakSum[workerID]
 			sample.Occupancy = &fleet.ByteOccupancy{Bytes: plan.Sum[workerID], HighBytes: part.HighBytes, WindowSeconds: part.WindowSeconds,
-				LongPeriodBytes: part.LongPeriodBytes, ArrivingBytes: part.ArrivingBytes, Arriving: part.Arriving, Waiting: part.Waiting,
+				LongPeriodBytes: part.LongPeriodBytes, SettlingBytes: part.SettlingBytes, Settled: part.Settled,
+				ArrivingBytes: part.ArrivingBytes, Arriving: part.Arriving, Waiting: part.Waiting,
 				LeavingBytes: part.LeavingBytes, Leaving: part.Leaving}
 			for _, queryGroup := range part.WaitingSample {
 				sample.Occupancy.WaitingSample = append(sample.Occupancy.WaitingSample, string(queryGroup))

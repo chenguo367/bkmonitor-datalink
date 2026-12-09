@@ -44,6 +44,21 @@ type inFlight struct {
 type arrival struct {
 	to string
 	at time.Time
+	// peak is the Query Group's peak when it landed, as its previous holder
+	// reported it (known), and what the landing counts at in full: the
+	// holder's own report replaces the ledger's reading of it once it has
+	// run there, and may read lower than the Query Group runs at.
+	peak  uint64
+	known bool
+	// stamp is the holder's registration renewal (its ExpiresAt, on the
+	// holder's clock) the first round after its own report of the Query
+	// Group was received read; settled, that the holder has since written a
+	// newer one - written after the report, so carrying the Query Group in
+	// its SettlingBytes for as long as it has not run a period there. A
+	// settled landing counts only what its peak is past the holder's own
+	// report of it (settleLocked).
+	stamp   time.Time
+	settled bool
 }
 
 type departure struct {
@@ -95,7 +110,10 @@ func (ledger *CostLedger) Settle(records map[execution.QueryGroupIdentity]owners
 		// the two clocks' skew.
 		recent := !record.AssignedAt.IsZero() && now.Sub(record.AssignedAt) < InFlightWindow
 		if recent || !ledger.reportedLocked(record.DesiredWorkerID, queryGroup) {
-			ledger.moving.arrivals[queryGroup] = arrival{to: record.DesiredWorkerID, at: record.AssignedAt}
+			// The previous holder is not on the record: the landing counts at
+			// the reading the ledger holds for the holder, or the estimate.
+			peak, known := ledger.peakLocked(queryGroup, record.DesiredWorkerID)
+			ledger.moving.arrivals[queryGroup] = arrival{to: record.DesiredWorkerID, at: record.AssignedAt, peak: peak, known: known}
 		}
 	}
 	ledger.moving.held = held
@@ -137,7 +155,8 @@ func (ledger *CostLedger) recordMovesLocked(owners map[execution.QueryGroupIdent
 			continue
 		}
 		if owner != "" {
-			moving.arrivals[queryGroup] = arrival{to: owner, at: now}
+			peak, known := ledger.peakLocked(queryGroup, previous, owner)
+			moving.arrivals[queryGroup] = arrival{to: owner, at: now, peak: peak, known: known}
 		}
 		if previous != "" && ledger.reportedLocked(previous, queryGroup) {
 			moving.departures = append(moving.departures, departure{queryGroup: queryGroup, from: previous, at: now})
@@ -176,6 +195,12 @@ type OccupancyParts struct {
 	LongPeriodBytes uint64
 	ArrivingBytes   uint64
 	Arriving        int
+	// SettlingBytes is what the Worker reported of the Query Groups it has
+	// held less than a period (RetainedHighReading.SettlingBytes); Settled
+	// the landings counted at what their peak is past the Worker's own
+	// report, the rest of it being in SettlingBytes or the high-water.
+	SettlingBytes uint64
+	Settled       int
 	// Waiting is how many of the arriving are past the hour and counted
 	// only because the Worker has not reported them yet - one it never runs
 	// is counted for as long as it holds it - and WaitingSample up to
@@ -193,6 +218,7 @@ func (ledger *CostLedger) occupancyLocked(
 	readings *ByteReadings,
 	owners map[execution.QueryGroupIdentity]string,
 	workers []ownership.WorkerRegistration,
+	at time.Time,
 ) {
 	moving := &ledger.moving
 	now := ledger.now()
@@ -208,6 +234,10 @@ func (ledger *CostLedger) occupancyLocked(
 		readings.TermAge = now.Sub(moving.began)
 	}
 	high := map[string]ownership.RetainedHighReading{}
+	// settling is the Workers that report SettlingBytes, whose landings may
+	// settle (settleLocked); a Worker of an earlier build reports none and
+	// its landings count in full until the hour is out, as before.
+	settling := map[string]ownership.WorkerRegistration{}
 	for _, worker := range workers {
 		if worker.Load == nil || worker.Load.RetainedPoolBytes == 0 || worker.AssignmentReadiness != ownership.WorkerReady {
 			continue
@@ -224,6 +254,9 @@ func (ledger *CostLedger) occupancyLocked(
 			continue
 		}
 		high[worker.WorkerID] = *worker.Load.RetainedHigh
+		if worker.Load.RetainedHigh.SettlingBytes != nil {
+			settling[worker.WorkerID] = worker
+		}
 	}
 	sort.Strings(readings.NotReporting)
 	if len(readings.NotReporting) > 0 || len(high) == 0 {
@@ -239,16 +272,26 @@ func (ledger *CostLedger) occupancyLocked(
 	parts := make(map[string]OccupancyParts, len(high))
 	for workerID, reading := range high {
 		parts[workerID] = OccupancyParts{HighBytes: reading.Bytes, WindowSeconds: reading.WindowSeconds, LongPeriodBytes: reading.LongPeriodBytes}
+		if reading.SettlingBytes != nil {
+			part := parts[workerID]
+			part.SettlingBytes = *reading.SettlingBytes
+			parts[workerID] = part
+		}
 	}
+	// arrived is every Query Group landing, settled or not: a settled one
+	// counts at what its peak is past its holder's report, but it is still
+	// one the hour has not seen settle, and relieves leaves it where it is
+	// while every Worker is over the line - a move judged on a high-water
+	// that has seen it run once could take it straight back. It stops being
+	// one when the landing ends, at the hour and the holder's report.
 	arrived := map[execution.QueryGroupIdentity]bool{}
-	land := func(queryGroup execution.QueryGroupIdentity, to string, waiting bool) {
+	land := func(queryGroup execution.QueryGroupIdentity, to string, peak uint64, settled, waiting bool) {
 		part, judged := parts[to]
 		if !judged {
 			return
 		}
-		peak, known := ledger.peakLocked(queryGroup, to, moving.held[queryGroup])
-		if !known {
-			peak = estimate
+		if settled {
+			part.Settled++
 		}
 		part.ArrivingBytes += peak
 		part.Arriving++
@@ -275,9 +318,30 @@ func (ledger *CostLedger) occupancyLocked(
 		part.Leaving++
 		parts[from] = part
 	}
+	current := func(queryGroup execution.QueryGroupIdentity, to string) uint64 {
+		peak, known := ledger.peakLocked(queryGroup, to, moving.held[queryGroup])
+		if !known {
+			return estimate
+		}
+		return peak
+	}
 	for queryGroup, landed := range moving.arrivals {
-		if owners[queryGroup] == landed.to {
-			land(queryGroup, landed.to, now.Sub(landed.at) >= InFlightWindow)
+		if owners[queryGroup] != landed.to {
+			continue
+		}
+		full := landed.peak
+		if !landed.known {
+			full = current(queryGroup, landed.to)
+		}
+		landed = ledger.settleLocked(queryGroup, landed, settling, at)
+		moving.arrivals[queryGroup] = landed
+		_, aware := settling[landed.to]
+		if counted := full; landed.settled && aware {
+			own := ledger.entries[landed.to][queryGroup].RetainedBytesPeak
+			counted = full - min(full, own)
+			land(queryGroup, landed.to, counted, true, now.Sub(landed.at) >= InFlightWindow)
+		} else {
+			land(queryGroup, landed.to, counted, false, now.Sub(landed.at) >= InFlightWindow)
 		}
 	}
 	for _, left := range moving.departures {
@@ -293,7 +357,7 @@ func (ledger *CostLedger) occupancyLocked(
 				continue
 			}
 			if landed, recorded := moving.arrivals[queryGroup]; owner != "" && (!recorded || landed.to != owner) {
-				land(queryGroup, owner, false)
+				land(queryGroup, owner, current(queryGroup, owner), false, false)
 			}
 			if previous != "" && ledger.reportedLocked(previous, queryGroup) {
 				leave(queryGroup, previous, now)
@@ -305,9 +369,46 @@ func (ledger *CostLedger) occupancyLocked(
 		sort.Slice(part.WaitingSample, func(left, right int) bool { return part.WaitingSample[left] < part.WaitingSample[right] })
 		part.WaitingSample = part.WaitingSample[:min(len(part.WaitingSample), unreadSampleLimit)]
 		parts[workerID] = part
-		held := part.HighBytes + part.LongPeriodBytes + part.ArrivingBytes
+		held := part.HighBytes + part.LongPeriodBytes + part.SettlingBytes + part.ArrivingBytes
 		readings.Occupancy[workerID] = held - min(held, part.LeavingBytes)
 	}
 	readings.Parts = parts
 	readings.Arrived = arrived
+}
+
+// settleLocked brings a landing to what its holder has said of it. The
+// holder's report of the Query Group says it has run there; the high-water
+// a registration carries includes it only from a registration the holder
+// wrote after that report, and only for what it ran at, so the landing
+// settles on the holder's registration renewal rather than the Leader's
+// clock: the first round that read the registrations after the report was
+// received takes the holder's renewal stamp, and a later round that reads a
+// newer one settles it. The two stamps are the holder's clock both; the
+// Leader's read time is never compared with them. Until the holder has run
+// it a period, the Query Group is in the holder's SettlingBytes at its own
+// report, so a settled landing counts in all no less than its peak; past
+// the period the holder's high-water has seen its phases, and only what its
+// peak is past the holder's report stays, until the hour is out.
+func (ledger *CostLedger) settleLocked(
+	queryGroup execution.QueryGroupIdentity,
+	landed arrival,
+	settling map[string]ownership.WorkerRegistration,
+	at time.Time,
+) arrival {
+	worker, aware := settling[landed.to]
+	if landed.settled || !aware || at.IsZero() {
+		return landed
+	}
+	entry, reported := ledger.entries[landed.to][queryGroup]
+	if !reported || entry.Provisional {
+		return landed
+	}
+	if landed.stamp.IsZero() {
+		if entry.ReportedAt.Before(at) {
+			landed.stamp = worker.ExpiresAt
+		}
+		return landed
+	}
+	landed.settled = worker.ExpiresAt.After(landed.stamp)
+	return landed
 }
