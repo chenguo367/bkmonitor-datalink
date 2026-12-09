@@ -55,6 +55,10 @@ type controlSourceState struct {
 	// splits is each realtime Query Group's last split this process made
 	// as the Leader, for the fleet.
 	splits fleet.RealtimePieceSplitLedger
+	// saltModes is how the last successful publication split each realtime Query Group by salt or by series hash,
+	// and saltModesOmitted how many past the bound it did not list.
+	saltModes        []fleet.RealtimeSaltModeFacts
+	saltModesOmitted int
 	// composition is what the Catalog this process last saw built is made
 	// of. Kept from the last round that built one: a degraded round and an
 	// activation load compose nothing, and reporting empty then would read
@@ -128,6 +132,9 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		state.lastFailure = ""
 	}
 	state.splits.Note(pieceSplitFactsOf(result.PieceSplits, bundle.dependencies.Now()))
+	if result.Published {
+		state.saltModes, state.saltModesOmitted = saltModeFactsOf(result.SaltModes)
+	}
 	if result.Composition != nil {
 		state.composition = result.Composition
 		at := bundle.dependencies.Now()
@@ -140,6 +147,7 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		state.source = sourceFactsOf(result, at)
 		state.source.Set = state.set.Facts(at)
 		state.source.PieceSplits = state.splits.Facts()
+		state.source.SaltModes, state.source.SaltModesOmitted = state.saltModes, state.saltModesOmitted
 	}
 	bundle.noteActivationLocked(result.Activation)
 }
@@ -319,6 +327,18 @@ func sourceSetRoundOf(composition *controlplane.CatalogComposition, at time.Time
 }
 
 // pieceSplitFactsOf is a round's splits as the fleet keeps them, made at at.
+// saltModeFactsOf is the publication's salt modes as the page lists them, at most fleet.MaxRealtimeSaltModes, and how
+// many past it are not listed.
+func saltModeFactsOf(modes []controlplane.RealtimeSaltMode) ([]fleet.RealtimeSaltModeFacts, int) {
+	listed := modes[:min(len(modes), fleet.MaxRealtimeSaltModes)]
+	facts := make([]fleet.RealtimeSaltModeFacts, 0, len(listed))
+	for _, mode := range listed {
+		facts = append(facts, fleet.RealtimeSaltModeFacts{QueryGroup: string(mode.QueryGroup), Table: mode.Table,
+			Cluster: mode.Cluster, Topic: mode.Topic, Partitions: mode.Partitions, Pieces: mode.Pieces, Reason: mode.Reason})
+	}
+	return facts, len(modes) - len(listed)
+}
+
 func pieceSplitFactsOf(splits []controlplane.RealtimePieceSplit, at time.Time) []fleet.RealtimePieceSplitFacts {
 	facts := make([]fleet.RealtimePieceSplitFacts, 0, len(splits))
 	for _, split := range splits {

@@ -134,13 +134,14 @@ func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 		t.Fatalf("declared without realtime input %v, with it %v: want realtime-input.v1 only with it", without.Capabilities, with.Capabilities)
 	}
 	if without.Declares(ownership.CapabilitySeriesHashPieces) || !with.Declares(ownership.CapabilitySeriesHashPieces) ||
-		without.Declares(ownership.CapabilityCrossPieceNoData) || !with.Declares(ownership.CapabilityCrossPieceNoData) {
-		t.Fatalf("declared without realtime input %v, with it %v: want series-hash-pieces.v1 and cross-piece-no-data.v1 only with it",
-			without.Capabilities, with.Capabilities)
+		without.Declares(ownership.CapabilityCrossPieceNoData) || !with.Declares(ownership.CapabilityCrossPieceNoData) ||
+		without.Declares(ownership.CapabilityRealtimeBasereport) || !with.Declares(ownership.CapabilityRealtimeBasereport) {
+		t.Fatalf("declared without realtime input %v, with it %v: want series-hash-pieces.v1, cross-piece-no-data.v1 and "+
+			"realtime-basereport.v1 only with it", without.Capabilities, with.Capabilities)
 	}
 	others := slices.DeleteFunc(slices.Clone(with.Capabilities), func(capability string) bool {
 		return capability == ownership.CapabilityRealtimeInput || capability == ownership.CapabilitySeriesHashPieces ||
-			capability == ownership.CapabilityCrossPieceNoData
+			capability == ownership.CapabilityCrossPieceNoData || capability == ownership.CapabilityRealtimeBasereport
 	})
 	if !slices.Equal(others, without.Capabilities) || with.CapabilitiesDigest != without.CapabilitiesDigest {
 		t.Fatalf("with realtime input %v (digest %s), without %v (digest %s): want the same other contracts and digest",

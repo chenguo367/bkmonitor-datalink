@@ -25,6 +25,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimecrosscheck"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
@@ -80,22 +81,22 @@ func (readers realtimeReaders) cluster(name string) (realtimeinput.Cluster, erro
 	return cluster, nil
 }
 
-func (readers realtimeReaders) open(name, topic string, from func() time.Time, handle func(realtimeinput.Message)) (
-	realtimeruntime.TopicReader, error) {
+func (readers realtimeReaders) open(name, topic string, from func() time.Time, decode realtimeinput.Decoder,
+	handle func(realtimeinput.Message)) (realtimeruntime.TopicReader, error) {
 	cluster, err := readers.cluster(name)
 	if err != nil {
 		return nil, err
 	}
-	return realtimeinput.NewReader(cluster, readers.clientID, topic, from, handle, readers.counts)
+	return realtimeinput.NewReaderDecoding(cluster, readers.clientID, topic, from, decode, handle, readers.counts)
 }
 
 func (readers realtimeReaders) catchUp(name, topic string, from time.Time, stops map[int32]realtimeinput.Position,
-	handle func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
+	decode realtimeinput.Decoder, handle func(realtimeinput.Message)) (realtimeruntime.CatchUpReader, error) {
 	cluster, err := readers.cluster(name)
 	if err != nil {
 		return nil, err
 	}
-	return realtimeinput.NewCatchUp(cluster, readers.clientID, topic, from, stops, handle, readers.counts)
+	return realtimeinput.NewCatchUpDecoding(cluster, readers.clientID, topic, from, stops, decode, handle, readers.counts)
 }
 
 // noRealtimeProgress is the progress of a Worker reading no realtime input: no topic read.
@@ -278,7 +279,7 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 			ObserveHold: in.Recorder.ObserveRealtimeHold, ObservePoint: in.Recorder.ObserveRealtimePoint,
 			ObserveCatchUp: in.Recorder.ObserveRealtimeCatchUp, ObserveRefresh: in.Recorder.ObserveRealtimeRefresh,
 			ObserveWaiting: lines.waiting, ObserveHeld: lines.held, ObserveRefused: lines.refused, ObserveGap: lines.gap,
-			Now: in.Now,
+			ObserveSaltWiden: in.Recorder.ObserveRealtimeSaltWiden, Now: in.Now,
 		})
 		if err != nil {
 			return nil, err
@@ -325,6 +326,48 @@ func (realtime *phaseTwoRealtime) fleetFacts() func() *fleet.RealtimeWorkerFacts
 		return nil
 	}
 	return newRealtimeFleetFacts(realtime.runtime.Census, realtime.counts.Snapshot, realtimeperiod.ClockLag).read
+}
+
+// decodeFailing reads the topics the runtime reads failing to decode, as the worker's registration names them (016
+// section 5.6); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) decodeFailing() func() []ownership.RealtimeDecodeFailing {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime := realtime.runtime
+	return func() []ownership.RealtimeDecodeFailing {
+		topics := runtime.DecodeFailing()
+		if len(topics) == 0 {
+			return nil
+		}
+		out := make([]ownership.RealtimeDecodeFailing, 0, len(topics))
+		for _, topic := range topics {
+			out = append(out, ownership.RealtimeDecodeFailing{Cluster: topic.Cluster, Topic: topic.Topic, Reason: topic.Reason,
+				Since: topic.Since.UTC()})
+		}
+		return out
+	}
+}
+
+// saltReadings reads what the runtime read of each topic, as the worker's registration names it for the Leader to
+// split a group by salt on (016 section 4); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) saltReadings() func() []ownership.RealtimeSaltReading {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime := realtime.runtime
+	return func() []ownership.RealtimeSaltReading {
+		topics := runtime.SaltReadings()
+		if len(topics) == 0 {
+			return nil
+		}
+		out := make([]ownership.RealtimeSaltReading, 0, len(topics))
+		for _, topic := range topics {
+			out = append(out, ownership.RealtimeSaltReading{Cluster: topic.Cluster, Topic: topic.Topic,
+				Partitions: topic.Partitions, Salted: topic.Salted, Unsalted: topic.Unsalted})
+		}
+		return out
+	}
 }
 
 func (realtime *phaseTwoRealtime) holdings() phaseTwoRealtimeHoldings {
