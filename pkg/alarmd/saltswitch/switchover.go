@@ -37,10 +37,13 @@ const Suffix = ".salt_switchovers"
 const (
 	schemaField = "__schema__"
 	schema      = "1"
-	// reservedPrefix begins the fields the publisher reserves beside the tables' records. alarmd reads __schema__ alone
-	// of them and leaves the others - __acks__, __data_labels__ - unread: none is a table's record, read or refused as
-	// one. The salt mode reads __acks__ when it comes.
+	// reservedPrefix begins the fields the publisher reserves beside the tables' records. alarmd reads __schema__ and
+	// __acks__ of them and leaves the others - __data_labels__ - unread: none is a table's record, read or refused as
+	// one.
 	reservedPrefix = "__"
+	// acksField is "1" where metadata waits for the Leader's confirmation before it turns a table's salt off or
+	// changes its key (006 design 7.2 item 3): only then may a group be split by salt.
+	acksField = "__acks__"
 	// vmLookbackSeconds is how far before a query's window VM may still read a series' last sample, its default
 	// lookback, which a series no longer written stays visible for: the reach of a query whose own cannot be read
 	// (controlplane.PromQLRead, QueryClauseReads).
@@ -157,6 +160,7 @@ type Reader struct {
 	read   bool
 	readAt time.Time
 	tables map[string][]Window
+	acks   bool
 }
 
 // NewReader is a Reader of <prefix>.salt_switchovers; observe hears what each read came to, and each table's record
@@ -165,6 +169,16 @@ func NewReader(client HashReader, prefix string, interval time.Duration, now fun
 	observe func(result, table string),
 ) *Reader {
 	return &Reader{client: client, key: prefix + Suffix, interval: interval, now: now, observe: observe}
+}
+
+// Acks is whether metadata waits for the Leader's confirmation before it turns salt off or changes its key, as the
+// hash last read says (__acks__); false for a hash absent or not yet read, kept as it was for one that failed to read.
+// Read again where the copy is older than the interval.
+func (reader *Reader) Acks(ctx context.Context) bool {
+	reader.Windows(ctx)
+	reader.mu.Lock()
+	defer reader.mu.Unlock()
+	return reader.acks
 }
 
 // Windows is the switchovers held, by <tenant>|<table>, read again where the copy is older than the interval.
@@ -188,12 +202,13 @@ func (reader *Reader) refresh(ctx context.Context) {
 		return
 	case len(values) == 0:
 		reader.heard(ReadAbsent, "")
-		reader.tables = nil
+		reader.tables, reader.acks = nil, false
 		return
 	case values[schemaField] != schema:
 		reader.heard(ReadSchemaUnsupported, "")
 		return
 	}
+	reader.acks = values[acksField] == "1"
 	tables := make(map[string][]Window, len(values))
 	for field, value := range values {
 		if strings.HasPrefix(field, reservedPrefix) {

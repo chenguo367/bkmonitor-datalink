@@ -52,8 +52,15 @@ const (
 	// threshold.
 	ReasonRealtimeAlgorithmUnsupported = "REALTIME_ALGORITHM_UNSUPPORTED"
 	// ReasonRealtimeInputHeld: not every ready worker reads the realtime
-	// input (RealtimeInputAdmission), named in the note's detail.
+	// input (RealtimeInputAdmission), or, for a host basic table, its source;
+	// named in the note's detail.
 	ReasonRealtimeInputHeld = "REALTIME_INPUT_HELD"
+	// ReasonRealtimeDecodeFailing: a ready worker reading the channel's topic
+	// has failed to decode every message of it since one last decoded, past
+	// the bounds (realtimeinput.DecodeFailing), and the topic is held to
+	// polling (RealtimeDecodeHolds); named in the note's detail with the
+	// reason and the workers.
+	ReasonRealtimeDecodeFailing = "REALTIME_DECODE_FAILING"
 	// ReasonRealtimeRuleRefused: the channel's rules left the item out, for
 	// the writer's reason (its refused items).
 	ReasonRealtimeRuleRefused = "REALTIME_RULE_REFUSED"
@@ -72,7 +79,8 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
+		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending,
+		ReasonRealtimeChannelMissing}
 }
 
 // RealtimeChannelMissingAfter is how long after its strategy's update an item
@@ -95,13 +103,28 @@ type RealtimeInputAdmission struct {
 	// that do not declare the input, named on the held note.
 	Known   bool
 	Unaware []string
+	// BasereportAdmitted is the host basic gate open: every ready worker declares the host basic source too
+	// (ownership.CapabilityRealtimeBasereport); BasereportUnaware are those that do not.
+	BasereportAdmitted bool
+	BasereportUnaware  []string
+	// DecodeFailing are the topics held to polling as failing to decode, by
+	// cluster and topic (RealtimeDecodeHolds.Decide).
+	DecodeFailing map[RealtimeTopicKey]RealtimeDecodeHold
 }
 
 // key is the admission as the round key carries it.
 func (admission RealtimeInputAdmission) key() string {
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)
-	return fmt.Sprintf("realtime:%t:%t:%s", admission.Admitted, admission.Known, strings.Join(unaware, ","))
+	basereport := append([]string(nil), admission.BasereportUnaware...)
+	sort.Strings(basereport)
+	failing := make([]string, 0, len(admission.DecodeFailing))
+	for key, hold := range admission.DecodeFailing {
+		failing = append(failing, key.Cluster+"/"+key.Topic+"="+realtimeDecodeFailingDetail(hold))
+	}
+	sort.Strings(failing)
+	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s", admission.Admitted, admission.Known, strings.Join(unaware, ","),
+		admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"))
 }
 
 // RealtimeInput is what a round is told of the realtime input: the admission,
@@ -118,6 +141,10 @@ type RealtimeInput struct {
 	SeriesPlans map[execution.QueryGroupIdentity]SeriesPlanReading
 	// Pieces is whether a group may be split into more pieces this round.
 	Pieces PieceSplitAdmission
+	// Salt is what a group split into pieces is split by salt on (016 section 4), and Now the round's moment its
+	// switchovers and readings are judged at, one for the key and the Catalog alike.
+	Salt RealtimeSaltInput
+	Now  time.Time
 
 	// pieces is the round's decision, made before its key (decided).
 	pieces realtimePieces
@@ -337,6 +364,12 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: candidate.reason, detail: candidate.detail}, nil
 	case !input.Admission.Admitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeHeldDetail(input.Admission)}, nil
+	case channel.SourceKind == contract.RealtimeSourceBasereport && !input.Admission.BasereportAdmitted:
+		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
+	}
+	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
+		channel.Topic != "" {
+		return realtimeRoute{reason: ReasonRealtimeDecodeFailing, detail: realtimeDecodeFailingDetail(hold)}, nil
 	}
 	covered := RealtimeItemRef{StrategyID: candidate.key.StrategyID, ItemID: candidate.key.ItemID, QueryMD5: candidate.key.QueryMD5}
 	for _, refused := range channel.RefusedItems {
@@ -383,6 +416,17 @@ func realtimeHeldDetail(admission RealtimeInputAdmission) string {
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)
 	return dispositionDetail("workers not declaring the realtime input: " + strings.Join(unaware, ","))
+}
+
+// realtimeBasereportCapability is the word a worker declares to read a host basic table's channel; it is
+// ownership.CapabilityRealtimeBasereport, which this package does not import.
+const realtimeBasereportCapability = "realtime-basereport.v1"
+
+// realtimeBasereportHeldDetail names the ready workers that read realtime input but not a host basic table's rows.
+func realtimeBasereportHeldDetail(admission RealtimeInputAdmission) string {
+	unaware := append([]string(nil), admission.BasereportUnaware...)
+	sort.Strings(unaware)
+	return dispositionDetail("workers not declaring " + realtimeBasereportCapability + ": " + strings.Join(unaware, ","))
 }
 
 // realtimePolledNote is the note a polled REAL_TIME item's Plan carries.

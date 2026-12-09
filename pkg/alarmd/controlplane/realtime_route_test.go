@@ -375,21 +375,28 @@ func TestACatalogSaysWhenItsFirstPendingRealtimeItemTurnsMissing(t *testing.T) {
 
 // A round's realtime input joins its round key: the same input keys the
 // same, whatever order its records and its unaware workers are held in, and
-// a record that applies another item, or an admission that opens, keys
-// another round - so the Catalog is built again, not reused.
+// a record that applies another item, or an admission that opens - the
+// realtime input's or the host basic source's - or names other workers keys
+// another round, so the Catalog is built again, not reused.
 func TestARoundsRealtimeInputKeyMovesWithTheRecordsAndTheAdmission(t *testing.T) {
 	first, second := defaultRealtimeStrategy(1001), defaultRealtimeStrategy(1002)
-	held := controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2", "worker-1"}}
+	held := controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-2", "worker-1"},
+		BasereportUnaware: []string{"worker-4", "worker-3"}}
 	base := controlplane.RealtimeInput{Admission: held, Channels: appliedChannel(first.ref())}
-	same := controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"}},
-		Channels: appliedChannel(first.ref())}
+	same := controlplane.RealtimeInput{Admission: controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-1", "worker-2"},
+		BasereportUnaware: []string{"worker-3", "worker-4"}}, Channels: appliedChannel(first.ref())}
+	hostBasicAdmitted, hostBasicOther := held, held
+	hostBasicAdmitted.BasereportAdmitted, hostBasicAdmitted.BasereportUnaware = true, nil
+	hostBasicOther.BasereportUnaware = []string{"worker-3"}
 	if base.KeyForTest() != same.KeyForTest() {
 		t.Fatal("the same input keys two rounds")
 	}
 	for name, other := range map[string]controlplane.RealtimeInput{
-		"another item applied": {Admission: held, Channels: appliedChannel(first.ref(), second.ref())},
-		"the input admitted":   {Admission: admitted(), Channels: appliedChannel(first.ref())},
-		"no records":           {Admission: held},
+		"another item applied":                      {Admission: held, Channels: appliedChannel(first.ref(), second.ref())},
+		"the input admitted":                        {Admission: admitted(), Channels: appliedChannel(first.ref())},
+		"no records":                                {Admission: held},
+		"the host basic source admitted":            {Admission: hostBasicAdmitted, Channels: appliedChannel(first.ref())},
+		"another worker not reading the host basic": {Admission: hostBasicOther, Channels: appliedChannel(first.ref())},
 	} {
 		if other.KeyForTest() == base.KeyForTest() {
 			t.Errorf("%s: keyed the same round", name)

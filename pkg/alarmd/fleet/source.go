@@ -79,7 +79,29 @@ type SourceFacts struct {
 	// PieceSplits is each realtime Query Group's last split into more pieces this Leader process made, the latest
 	// first (RealtimePieceSplitLedger). Absent while it made none, and on a build before it.
 	PieceSplits []RealtimePieceSplitFacts `json:"piece_splits,omitempty"`
+	// SaltModes is how this Leader process's last successful publication split each realtime Query Group of more
+	// than one piece, or held one out of salt mode, by salt or by series hash and why (016 section 4), at most
+	// MaxRealtimeSaltModes in order of group, SaltModesOmitted counting the rest. Absent while it published none, and
+	// on a build before it.
+	SaltModes        []RealtimeSaltModeFacts `json:"salt_modes,omitempty"`
+	SaltModesOmitted int                     `json:"salt_modes_omitted,omitempty"`
 }
+
+// RealtimeSaltModeFacts is one realtime Query Group as a publication split it (controlplane.RealtimeSaltMode): its
+// identity unsplit, its table, cluster and topic, the topic's partitions where split by salt - zero by series hash -
+// its pieces, and why it is not split by salt or keeps its pieces split by salt, empty where nothing holds it.
+type RealtimeSaltModeFacts struct {
+	QueryGroup string `json:"query_group"`
+	Table      string `json:"table"`
+	Cluster    string `json:"cluster"`
+	Topic      string `json:"topic"`
+	Partitions int32  `json:"partitions,omitempty"`
+	Pieces     int    `json:"pieces"`
+	Reason     string `json:"reason,omitempty"`
+}
+
+// MaxRealtimeSaltModes bounds the groups SourceFacts.SaltModes lists.
+const MaxRealtimeSaltModes = 256
 
 // WithheldGroup is one (disposition, reason) pair the round withheld
 // strategies under.
