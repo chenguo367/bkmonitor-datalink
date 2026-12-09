@@ -3269,9 +3269,8 @@ func (bundle *phaseTwoWorkerBundle) loadFacts() *ownership.WorkerLoad {
 		// section 8), and the share a Query Group is held to here: the Leader
 		// judges the byte constraint by these, as this replica measured them.
 		high, window, share := bundle.retained()
-		settling := bundle.workerCosts.SettlingPeaks(window)
 		load.RetainedHigh = &ownership.RetainedHighReading{Bytes: high, WindowSeconds: int64(window / time.Second),
-			LongPeriodBytes: bundle.workerCosts.LongPeriodPeaks(window), SettlingBytes: &settling}
+			LongPeriodBytes: bundle.workerCosts.LongPeriodPeaks(window)}
 		load.RetainedShareBytes = share
 	}
 	return load

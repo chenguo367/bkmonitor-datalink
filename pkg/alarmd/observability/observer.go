@@ -1883,13 +1883,6 @@ type ByteConstraintFacts struct {
 	AllOver      bool     `json:"all_over,omitempty"`
 	Held         bool     `json:"held,omitempty"`
 	OverShare    int      `json:"over_share,omitempty"`
-	// SettlingBytes is what the judged Workers reported of the Query Groups
-	// they have held less than a period, summed, and Settled the landings
-	// counted at what their peak is past their holder's own report (014 C1
-	// section 8.3): beside the long-period part, what the occupancy holds
-	// for Query Groups the high-waters have not seen whole.
-	SettlingBytes uint64 `json:"settling_bytes"`
-	Settled       int    `json:"settled"`
 	// CutUnread is how many pieces of a re-split were counted at the
 	// estimate for want of their sources' readings, CutUnreadSample up to
 	// five of them: a source that left the roster before a round named its

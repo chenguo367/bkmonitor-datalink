@@ -1087,8 +1087,6 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 				slog.Bool("byte_constraint_all_over", bytes.AllOver),
 				slog.Bool("byte_constraint_held", bytes.Held),
 				slog.Int("byte_constraint_over_share", bytes.OverShare),
-				slog.Uint64("byte_constraint_settling_bytes", bytes.SettlingBytes),
-				slog.Int("byte_constraint_settled", bytes.Settled),
 			)
 		}
 		if gate := facts.ShardAware; gate != nil {

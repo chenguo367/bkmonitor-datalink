@@ -245,17 +245,11 @@ type WorkerLoad struct {
 // reservation; WindowSeconds, how much of the hour the reading spans - less
 // than an hour after a start; LongPeriodBytes, the peaks of the Query Groups
 // it holds whose period is longer than the window, whose Slots the window
-// may not have seen; SettlingBytes, the peaks of the Query Groups whose
-// period is within the window that it has held for less than their period,
-// as it read them - in the window by their first Slots at most, not yet by
-// each phase against the others. Nil from a Worker of an earlier build: the
-// Leader then counts every Query Group landing on it in full for the hour
-// (014 C1 section 8.3).
+// may not have seen.
 type RetainedHighReading struct {
-	Bytes           uint64  `json:"bytes"`
-	WindowSeconds   int64   `json:"window_seconds"`
-	LongPeriodBytes uint64  `json:"long_period_bytes"`
-	SettlingBytes   *uint64 `json:"settling_bytes,omitempty"`
+	Bytes           uint64 `json:"bytes"`
+	WindowSeconds   int64  `json:"window_seconds"`
+	LongPeriodBytes uint64 `json:"long_period_bytes"`
 }
 
 func (load *WorkerLoad) validate() error {

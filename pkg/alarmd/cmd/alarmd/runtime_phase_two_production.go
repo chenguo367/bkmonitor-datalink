@@ -1778,7 +1778,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	runtime.dependencies.Costs.Lead(authority.Fence.OwnerEpoch)
 	settlement, err := runtime.reconciler.ReconcileRoundSettlingWithBytes(ctx, authority, ordered, workers, at, scopes,
 		func(owners map[execution.QueryGroupIdentity]string) scheduler.ByteReadings {
-			return runtime.dependencies.Costs.ReadingsAt(owners, workers, at)
+			return runtime.dependencies.Costs.Readings(owners, workers)
 		})
 	records := settlement.Records
 	runtime.observeControlReads(ctx, settlement, registryReads, len(ordered))
@@ -1836,7 +1836,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		return err
 	}
 	round.done(fleet.LeaderRoundStageSegmentSkip)
-	readings := runtime.dependencies.Costs.ReadingsAt(owners, workers, at)
+	readings := runtime.dependencies.Costs.Readings(owners, workers)
 	bytePlan := runtime.reconciler.PlanByteMoves(owners, workers, readings, at)
 	byteMoves := make([]scheduler.RebalanceMove, 0, len(bytePlan.Moves))
 	for _, move := range bytePlan.Moves {
@@ -2342,10 +2342,6 @@ func byteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome) *obs
 		Judgement: plan.Judgement, NotReporting: plan.NotReporting, AllOver: plan.AllOver, Held: plan.Held, OverShare: len(plan.OverShare),
 		CutUnread: plan.CutUnread,
 	}
-	for _, part := range plan.Parts {
-		facts.SettlingBytes += part.SettlingBytes
-		facts.Settled += part.Settled
-	}
 	for _, queryGroup := range plan.CutUnreadSample {
 		facts.CutUnreadSample = append(facts.CutUnreadSample, string(queryGroup))
 	}
@@ -2382,8 +2378,7 @@ func fleetByteConstraintFacts(plan scheduler.BytePlan, outcome rebalanceOutcome)
 		if part, judged := plan.Parts[workerID]; judged && plan.Judgement == scheduler.ByteJudgementOccupancy {
 			sample.PeakSumBytes = plan.PeakSum[workerID]
 			sample.Occupancy = &fleet.ByteOccupancy{Bytes: plan.Sum[workerID], HighBytes: part.HighBytes, WindowSeconds: part.WindowSeconds,
-				LongPeriodBytes: part.LongPeriodBytes, SettlingBytes: part.SettlingBytes, Settled: part.Settled,
-				ArrivingBytes: part.ArrivingBytes, Arriving: part.Arriving, Waiting: part.Waiting,
+				LongPeriodBytes: part.LongPeriodBytes, ArrivingBytes: part.ArrivingBytes, Arriving: part.Arriving, Waiting: part.Waiting,
 				LeavingBytes: part.LeavingBytes, Leaving: part.Leaving}
 			for _, queryGroup := range part.WaitingSample {
 				sample.Occupancy.WaitingSample = append(sample.Occupancy.WaitingSample, string(queryGroup))

@@ -89,9 +89,6 @@ type workerCostSource struct {
 	// periods is the owned Query Groups' peaks and periods as the last ask
 	// read them, for LongPeriodPeaks.
 	periods atomic.Pointer[[]observability.CostRetainedPeak]
-	// heldSince is when each owned Query Group was first on the roster an
-	// ask read, on this Worker's clock, for SettlingPeaks; under mu.
-	heldSince map[execution.QueryGroupIdentity]time.Time
 }
 
 // LongPeriodPeaks is the peaks of the owned Query Groups whose period is
@@ -108,38 +105,6 @@ func (source *workerCostSource) LongPeriodPeaks(window time.Duration) uint64 {
 	var sum uint64
 	for _, peak := range *peaks {
 		if peak.Interval <= 0 || peak.Interval > window {
-			sum += peak.RetainedBytesPeak
-		}
-	}
-	return sum
-}
-
-// SettlingPeaks is the peaks of the owned Query Groups whose period is
-// known and within window that this Worker has held for less than their
-// period, as the last ask read them: run here at most a Slot or so, so the
-// high-water over window has not seen them against the others in every
-// phase (014 C1 section 8.3). The ones LongPeriodPeaks counts are not
-// counted again, and a Query Group with no reading yet has nothing to count.
-// Held is from the first ask that found it on the roster, which is no
-// earlier than this Worker took it.
-func (source *workerCostSource) SettlingPeaks(window time.Duration) uint64 {
-	if source == nil {
-		return 0
-	}
-	peaks := source.periods.Load()
-	if peaks == nil {
-		return 0
-	}
-	now := source.now()
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	var sum uint64
-	for _, peak := range *peaks {
-		if peak.Interval <= 0 || peak.Interval > window {
-			continue
-		}
-		since, held := source.heldSince[execution.QueryGroupIdentity(peak.QueryGroupKey)]
-		if held && now.Sub(since) < peak.Interval {
 			sum += peak.RetainedBytesPeak
 		}
 	}
@@ -318,7 +283,6 @@ func (source *workerCostSource) Costs() []viewstream.QueryGroupCost {
 		}
 		source.census.Retain(keys)
 		roster = len(keys)
-		source.holdRoster(groups)
 	}
 	peaks := source.census.RetainedPeaks()
 	// The census was just pruned to the roster, so every reading is an owned
@@ -354,23 +318,6 @@ func (source *workerCostSource) Costs() []viewstream.QueryGroupCost {
 	}
 	source.computed.Store(&reading)
 	return costs
-}
-
-// holdRoster brings heldSince to the roster: a Query Group new to it is
-// held from now, one gone from it is forgotten.
-func (source *workerCostSource) holdRoster(groups []execution.QueryGroupIdentity) {
-	now := source.now()
-	source.mu.Lock()
-	defer source.mu.Unlock()
-	held := make(map[execution.QueryGroupIdentity]time.Time, len(groups))
-	for _, group := range groups {
-		since, known := source.heldSince[group]
-		if !known {
-			since = now
-		}
-		held[group] = since
-	}
-	source.heldSince = held
 }
 
 // ComputeCost is the owned Query Groups' compute cost by band as the last
