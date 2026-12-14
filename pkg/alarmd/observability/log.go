@@ -1876,6 +1876,9 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 			slog.String("realtime_closed_by", facts.ClosedBy), slog.Int("realtime_series", facts.Series),
 			slog.Any("realtime_partial_plans", facts.PartialPlans), slog.Any("realtime_no_data_withheld", facts.NoDataWithheld),
 			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimeEarlyFailed:
+		return []slog.Attr{slog.String("realtime_early_cause", facts.Detail), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.Int("realtime_repeats", facts.Repeats)}
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
 			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}

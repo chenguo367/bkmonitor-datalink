@@ -12,6 +12,7 @@ package realtimeperiod
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -56,11 +57,55 @@ type EarlyWriterConfig struct {
 	// Observe hears each point the writer is handed, once, by how it went
 	// (observability.RealtimeEarlyPointResults).
 	Observe func(result string)
+	// ObserveFailure hears, for each point counted judge_failed or
+	// refused_no_lease, why (EarlyFailure); nil hears none.
+	ObserveFailure func(EarlyFailure)
 	// ObserveLatency hears, for each event written, how long after its point's message was written to Kafka it was
 	// (LatencyEarly); a point whose message's timestamp is not known is not heard.
 	ObserveLatency func(path string, latency time.Duration)
 	// Now is the writer's clock; zero is time.Now.
 	Now func() time.Time
+}
+
+// EarlyFailure is a point the writer counted judge_failed or
+// refused_no_lease, and why (016 B5 section 9.5): Cause is one of
+// observability.RealtimeEarlyJudgeCauses or RealtimeEarlyRefusalCauses, Err
+// what failed when an error did.
+type EarlyFailure struct {
+	Result      string
+	Cause       string
+	QueryGroup  execution.QueryGroupIdentity
+	PeriodStart int64
+	Err         error
+}
+
+// earlyStepError is an error of a judgement's step, naming the step.
+type earlyStepError struct {
+	cause string
+	err   error
+}
+
+func (err *earlyStepError) Error() string { return err.err.Error() }
+func (err *earlyStepError) Unwrap() error { return err.err }
+
+// EarlyStepFailed is err named as the failure of the judgement's step cause
+// (observability.RealtimeEarlyJudgeCauses): the cause the writer counts a
+// point judge_failed under. Nil for a nil err.
+func EarlyStepFailed(cause string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &earlyStepError{cause: cause, err: err}
+}
+
+// EarlyStepOf is the step err names, other when it names none or one the
+// set does not hold.
+func EarlyStepOf(err error) string {
+	var step *earlyStepError
+	if errors.As(err, &step) && slices.Contains(observability.RealtimeEarlyJudgeCauses(), step.cause) {
+		return step.cause
+	}
+	return observability.RealtimeEarlyCauseOther
 }
 
 // EarlyWriter writes the events of a worker's early points (016 section
@@ -95,7 +140,13 @@ func (writer *EarlyWriter) Run(ctx context.Context) {
 				// Taken as it was stopped, the two ready at once.
 				return
 			}
-			result := writer.write(ctx, point)
+			result, failure := writer.write(ctx, point)
+			// The cause heard before the result: a reader of both has the
+			// cause in hand once it has heard the point.
+			if failure != nil && writer.config.ObserveFailure != nil {
+				failure.QueryGroup, failure.PeriodStart = point.QueryGroup, point.PeriodStart
+				writer.config.ObserveFailure(*failure)
+			}
 			if writer.config.Observe != nil {
 				writer.config.Observe(result)
 			}
@@ -121,46 +172,48 @@ var earlyNotWritten = []string{observability.RealtimeEarlyDeferredOpenPeriod, ob
 	observability.RealtimeEarlyStateUnread, observability.RealtimeEarlyActivationNotSettled, observability.RealtimeEarlyPlanRevised,
 	observability.RealtimeEarlyNotAdmitted, observability.RealtimeEarlySlotApplied}
 
-// write writes point's event, or nothing, and says how it went: its record
-// by the facts it was judged under, as its period's Slot reads it; the
-// group's lease taken, the write in flight on it until done, refused
+// write writes point's event, or nothing, and says how it went, and for a
+// point counted judge_failed or refused_no_lease why (EarlyFailure): its
+// record by the facts it was judged under, as its period's Slot reads it;
+// the group's lease taken, the write in flight on it until done, refused
 // without one or past its deadline and not confirmed on before anything is
-// read - the sink
-// admits a context without a lease (016 B5 section 4); the judgement over
-// the group's periods not committed; the event written under the lease and
-// noted on the point's record.
-func (writer *EarlyWriter) write(ctx context.Context, point EarlyPoint) string {
+// read - the sink admits a context without a lease (016 B5 section 4); the
+// judgement over the group's periods not committed; the event written under
+// the lease and noted on the point's record.
+func (writer *EarlyWriter) write(ctx context.Context, point EarlyPoint) (string, *EarlyFailure) {
 	now := writer.config.Now()
 	record, _, ok, err := periodRecord(point.Held.Facts, point.PeriodStart, now.Unix(), point.Point)
 	switch {
 	case errors.Is(err, ErrDimensionsConflict):
-		return observability.RealtimeEarlyDimensionsConflict
+		return observability.RealtimeEarlyDimensionsConflict, nil
 	case err != nil || !ok:
-		return observability.RealtimeEarlyJudgeFailed
+		return earlyFailed(observability.RealtimeEarlyJudgeFailed, observability.RealtimeEarlyCauseRecord, err)
 	}
 	authority, done, held := writer.config.Leases.EnterLease(point.QueryGroup)
 	if !held {
-		return observability.RealtimeEarlyRefusedNoLease
+		return earlyFailed(observability.RealtimeEarlyRefusedNoLease, observability.RealtimeEarlyCauseNotHeld, nil)
 	}
 	defer done()
 	if !now.Before(authority.Deadline()) && !confirmed(ctx, authority, now) {
-		return observability.RealtimeEarlyRefusedNoLease
+		return earlyFailed(observability.RealtimeEarlyRefusedNoLease, observability.RealtimeEarlyCauseConfirmRefused, nil)
 	}
 	open, known := writer.buckets.openBefore(point.QueryGroup, point.PeriodStart)
 	if !known {
-		return observability.RealtimeEarlyDeferredOpenPeriod
+		return observability.RealtimeEarlyDeferredOpenPeriod, nil
 	}
 	verdict, err := writer.config.Judge.JudgeEarly(ctx, EarlyRequest{Point: point, Record: record, Open: open})
 	switch {
 	case err != nil:
-		return observability.RealtimeEarlyJudgeFailed
+		return earlyFailed(observability.RealtimeEarlyJudgeFailed, EarlyStepOf(err), err)
 	case verdict.NotWritten != "":
 		if slices.Contains(earlyNotWritten, verdict.NotWritten) {
-			return verdict.NotWritten
+			return verdict.NotWritten, nil
 		}
-		return observability.RealtimeEarlyJudgeFailed
+		return earlyFailed(observability.RealtimeEarlyJudgeFailed, observability.RealtimeEarlyCauseVerdict,
+			fmt.Errorf("alarmd realtimeperiod: the judge answered %q", verdict.NotWritten))
 	case verdict.Event == nil || verdict.Event.EventKind != contract.TriggerEventAbnormal:
-		return observability.RealtimeEarlyJudgeFailed
+		return earlyFailed(observability.RealtimeEarlyJudgeFailed, observability.RealtimeEarlyCauseVerdict,
+			errors.New("alarmd realtimeperiod: the judge answered no ABNORMAL event"))
 	}
 	if err := writer.config.Sink.WriteBatch(execution.ContextWithLeaseAuthority(ctx, authority),
 		[]contract.TriggerEventV1{*verdict.Event}); err != nil {
@@ -168,14 +221,19 @@ func (writer *EarlyWriter) write(ctx context.Context, point EarlyPoint) string {
 		// (kafka admitAgainstLease): no broker was asked.
 		var deferral interface{ OutputDeferralReason() string }
 		if errors.As(err, &deferral) && deferral.OutputDeferralReason() != "" {
-			return observability.RealtimeEarlyRefusedNoLease
+			return earlyFailed(observability.RealtimeEarlyRefusedNoLease, observability.RealtimeEarlyCauseSinkDeferred, err)
 		}
-		return observability.RealtimeEarlyWriteFailed
+		return observability.RealtimeEarlyWriteFailed, nil
 	}
 	writer.buckets.NoteEarly(point.QueryGroup, point.Plan, point.PeriodStart, point.Point.Identity(),
 		EarlyEvent{EventID: verdict.Event.EventID, EventTimeMs: point.Point.EventTimeMs})
 	if writer.config.ObserveLatency != nil && point.Point.CreateTimeMs > 0 {
 		writer.config.ObserveLatency(LatencyEarly, writer.config.Now().Sub(time.UnixMilli(point.Point.CreateTimeMs)))
 	}
-	return observability.RealtimeEarlyFired
+	return observability.RealtimeEarlyFired, nil
+}
+
+// earlyFailed is a point counted result for cause, err what failed.
+func earlyFailed(result, cause string, err error) (string, *EarlyFailure) {
+	return result, &EarlyFailure{Result: result, Cause: cause, Err: err}
 }

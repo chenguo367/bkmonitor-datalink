@@ -1969,6 +1969,12 @@ Labels: `result`
 
 Records of realtime Plans an event was written for early, held against the event their period's Slot wrote as the period closed, by how (016 B5 section 3): matched (the same event), mismatched (another, or none: realtime_early_event_mismatches_total says why) or resumed (not held: the Plan resumed series an earlier attempt of the Slot applied, which send no event this attempt). The denominator of the mismatches; a Plan whose output was withheld is not counted. Every result exists from the start.
 
+## alarmd_realtime_early_failures_total
+
+Labels: `result`, `cause`
+
+Realtime points the early writer counted judge_failed or refused_no_lease (alarmd_realtime_early_points_total), by why (016 B5 section 9.5). judge_failed by the step of the judgement that failed: period_slot (its period's Slot, the frozen Plan, could not be read), delivery, revision, bindings, inputs (not built, or not whole), activation (could not be read), state_item, effective_time, evaluation (not asked, or no result known), event, record (the point's record could not be formed), verdict (the judge answered a reason or an event the writer does not take) or other (an error naming no step). refused_no_lease by how the lease refused the write: not_held (not held here), confirm_refused (past its deadline, and a confirmation did not move it on) or sink_deferred (too near it for the batch). Each failure has a line, the first of a result and cause in a minute, the rest of that minute counted on its next (stage realtime_early_failed). Every point counted here is judged by its period's Slot as it closes.
+
 ## alarmd_realtime_early_points_total
 
 Labels: `result`
