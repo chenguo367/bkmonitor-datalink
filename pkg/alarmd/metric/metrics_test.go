@@ -946,6 +946,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
 		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
 		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
+		// One series a (result, cause) cell of an early point counted judge_failed or refused_no_lease (016 B5 section 9.5).
+		fqName("realtime_early_failures_total"): len(observability.RealtimeEarlyFailureCells()),
 		// One series a holding result, and one an outcome of a point, of the realtime input runtime (016 B6).
 		fqName("realtime_holds_total"):         len(realtimeruntime.HoldResults()),
 		fqName("realtime_points_total"):        len(realtimeruntime.PointOutcomes()),

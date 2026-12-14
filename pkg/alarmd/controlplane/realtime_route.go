@@ -331,7 +331,9 @@ func realtimeShapeRefusal(item legacyItem, configs []legacyQueryConfig) (string,
 		return ReasonRealtimeShapeUnsupported, "functions"
 	case expression != "" && !strings.EqualFold(expression, alias):
 		return ReasonRealtimeShapeUnsupported, "expression " + strconv.Quote(expression)
-	case len(config.AggDimensions) != 0:
+	case len(config.AggDimensions) != 0 && !realTimeTargetIdentityOnly(config.AggDimensions):
+		// Grouped by the target identity alone it is a series per label set (realTimeTargetIdentity); by anything
+		// else its dimensions are not the point's labels.
 		return ReasonRealtimeShapeUnsupported, "agg_dimension " + strings.Join(config.AggDimensions, ",")
 	}
 	if interval, _, err := itemInterval(item); err != nil || interval != execution.RealtimePeriodSeconds {

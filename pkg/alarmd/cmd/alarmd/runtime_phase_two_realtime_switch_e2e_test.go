@@ -66,6 +66,8 @@ type switchReader struct {
 	// opened with: the rows handed over are what it decodes.
 	hostBasic bool
 	decode    realtimeinput.Decoder
+	// disks has each host be a disk of one target (realtimeSwitchSeries).
+	disks bool
 }
 
 // fallBehind has the reader report its partition behind its high watermark from now on.
@@ -106,7 +108,7 @@ func (reader *switchReader) point(value float64, eventMs int64) {
 		reader.maxEventMs = eventMs
 	}
 	handle, hosts, vmLabels := reader.handle, reader.hosts, reader.vmLabels
-	hostBasic, decode := reader.hostBasic, reader.decode
+	hostBasic, decode, disks := reader.hostBasic, reader.decode, reader.disks
 	reader.mu.Unlock()
 	if hostBasic {
 		rows, err := decode.Decode(hostBasicSwitchMessage(hosts, value, eventMs))
@@ -118,6 +120,9 @@ func (reader *switchReader) point(value float64, eventMs int64) {
 		metric, dimensions, value, eventMs := "usage", `{"host":"`+host+`"}`, value, eventMs
 		if vmLabels {
 			dimensions = `{"host":"` + host + `","bk_cmdb_level":"","bk_supplier_id":0}`
+		}
+		if disks {
+			dimensions = `{"disk_name":"` + host + `","model_id":"cw-Host","model_inst_id":"8"}`
 		}
 		rows = append(rows, realtimeinput.Row{Metric: &metric, Value: &value, EventTimeMs: &eventMs, Dimensions: &dimensions})
 	}
@@ -144,6 +149,9 @@ type realtimeSwitchFull struct {
 	vmLabels bool
 	// hostBasic has the table's channel be a host basic table's, its reader handing over host basic messages.
 	hostBasic bool
+	// disks has each host be a disk of one target, the query service answering its series by the target identity and
+	// the disk (realtimeSwitchSeries).
+	disks bool
 	// salted has the query service answer each series of vmLabels with the salt label too, as a salted table's.
 	salted atomic.Bool
 	// lines are the Worker's observations that are not a success, for the diagnosis.
@@ -184,15 +192,32 @@ func openRealtimeSwitchFullOf(t *testing.T, applying bool, hosts []string, vmLab
 // openRealtimeSwitchFullWith is openRealtimeSwitchFullOf, the table a host basic one where hostBasic is set.
 func openRealtimeSwitchFullWith(t *testing.T, applying bool, hosts []string, vmLabels, hostBasic bool) *realtimeSwitchFull {
 	t.Helper()
+	return openRealtimeSwitchFullOver(t, applying, switchStrategyDocument(t), realtimeSwitchSeries{hosts: hosts, vmLabels: vmLabels,
+		hostBasic: hostBasic})
+}
+
+// realtimeSwitchSeries is what the query service and the topic answer the pipeline: one series per host, with
+// VictoriaMetrics' own labels too where vmLabels is set, a host basic table's where hostBasic is; or, where disks is
+// set, one series per host taken as a disk of one target - model_id and model_inst_id the same, disk_name each host.
+type realtimeSwitchSeries struct {
+	hosts               []string
+	vmLabels, hostBasic bool
+	disks               bool
+}
+
+// openRealtimeSwitchFullOver opens the pipeline over document as the strategy and series as what is read.
+func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, answers realtimeSwitchSeries) *realtimeSwitchFull {
+	t.Helper()
+	hosts, vmLabels, hostBasic := answers.hosts, answers.vmLabels, answers.hostBasic
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
 	full := &realtimeSwitchFull{t: t, clock: &atomic.Int64{}, redis: redisClient, sink: &recordingPhaseTwoEventSink{},
-		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic}
+		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic, disks: answers.disks}
 	full.polled.Store(float64(0))
 	full.clock.Store(phaseTwoQueryableSlotBoundary())
 	now := func() time.Time { return time.Unix(full.clock.Load(), 0) }
 	for key, value := range map[string]any{"alarm-config.strategy_ids": "[" + switchStrategy + "]",
-		"alarm-config.strategy_" + switchStrategy: switchStrategyDocument(t)} {
+		"alarm-config.strategy_" + switchStrategy: document} {
 		if err := redisClient.Set(ctx, key, value, 0).Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -217,6 +242,10 @@ func openRealtimeSwitchFullWith(t *testing.T, applying bool, hosts []string, vmL
 		series := make([]string, 0, len(full.hosts))
 		for index, host := range full.hosts {
 			keys, values := `"host"`, `"`+host+`"`
+			if full.disks {
+				// A host model's plugin metric, a series a disk: the target identity and the disk.
+				keys, values = `"disk_name","model_id","model_inst_id"`, `"`+host+`","cw-Host","8"`
+			}
 			if full.vmLabels {
 				// An unaggregated query's series as the service returns it: every label of the series, those
 				// VictoriaMetrics adds among them, and the two the platform leaves out of a REAL_TIME item's dimensions.
@@ -278,7 +307,8 @@ func openRealtimeSwitchFullWith(t *testing.T, applying bool, hosts []string, vmL
 				if cluster != switchCluster || topic != switchTopic {
 					t.Errorf("a reader of %s/%s, want %s/%s", cluster, topic, switchCluster, switchTopic)
 				}
-				reader := &switchReader{handle: handle, hosts: full.hosts, vmLabels: full.vmLabels, hostBasic: full.hostBasic, decode: decode}
+				reader := &switchReader{handle: handle, hosts: full.hosts, vmLabels: full.vmLabels, hostBasic: full.hostBasic, decode: decode,
+					disks: full.disks}
 				full.reader.Store(reader)
 				return reader, nil
 			},

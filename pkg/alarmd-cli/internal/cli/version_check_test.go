@@ -75,20 +75,47 @@ func TestACLIOfAnotherVersionIsToldAtLoginAndDiscover(t *testing.T) {
 }
 
 // A pre-release is a release too, stamped as the Makefile stamps one
-// (x.y.z-<pre-release>): either side being one is still compared.
+// (x.y.z-<pre-release>): either side being one is still compared, in
+// semantic order.
 func TestAPreReleaseOfAnotherVersionIsTold(t *testing.T) {
-	for _, c := range []struct{ cli, served string }{
-		{"0.2.0-ci.7", "0.2.0-ci.8"},
-		{"0.4.4753", "0.4.4800-rc.1"},
-		{"0.4.4800-rc.1", "0.4.4753"},
+	for _, c := range []struct {
+		cli, served string
+		newer       bool
+	}{
+		{"0.2.0-ci.7", "0.2.0-ci.8", false},
+		{"0.4.4753", "0.4.4800-rc.1", false},
+		{"0.4.4800-rc.1", "0.4.4800", false},
+		{"0.4.4800-rc.1", "0.4.4753", true},
 	} {
 		var p Profile
 		server, _ := versionServer(t, &p, http.StatusOK, c.served+"\n")
 		code, stderr := runAs(t, c.cli, Store{t.TempDir()}, server.Client(), bundle(p), "auth", "login")
 		server.Close()
-		if want := "Warning: this alarmd-cli is " + c.cli + " and the deployment serves " + c.served + "."; code != 0 || !strings.Contains(stderr, want) {
+		want := "Warning: this alarmd-cli is " + c.cli + " and the deployment serves " + c.served + "."
+		if c.newer {
+			want = "Note: this alarmd-cli is " + c.cli + ", newer than the " + c.served + " the deployment serves"
+		}
+		if code != 0 || !strings.Contains(stderr, want) {
 			t.Fatalf("cli %s served %s: code %d stderr %q, want %q", c.cli, c.served, code, stderr, want)
 		}
+	}
+}
+
+// A CLI newer than the deployment - one CLI on a machine logged in to several, the newest of them served by another -
+// is told it is newer and may be used as it is, not to install the older one: that would take it below the newest. One
+// older is told to install the one the deployment serves.
+func TestACLINewerThanTheDeploymentIsNotToldToInstallTheOlderOne(t *testing.T) {
+	var p Profile
+	server, _ := versionServer(t, &p, http.StatusOK, "1.0.4947\n")
+	defer server.Close()
+	code, stderr := runAs(t, "1.0.4972", Store{t.TempDir()}, server.Client(), bundle(p), "auth", "login")
+	if code != 0 || strings.Contains(stderr, "Install") || strings.Contains(stderr, "install.sh") ||
+		!strings.Contains(stderr, "Note: this alarmd-cli is 1.0.4972, newer than the 1.0.4947 the deployment serves; it can be used as it is.") {
+		t.Fatalf("newer CLI: code %d stderr %q, want the note and no install command", code, stderr)
+	}
+	code, stderr = runAs(t, "1.0.4900", Store{t.TempDir()}, server.Client(), bundle(p), "auth", "login")
+	if code != 0 || !strings.Contains(stderr, "Warning: this alarmd-cli is 1.0.4900 and the deployment serves 1.0.4947. Install the matching one") {
+		t.Fatalf("older CLI: code %d stderr %q, want the install command", code, stderr)
 	}
 }
 

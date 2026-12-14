@@ -155,6 +155,8 @@ type phaseTwoRealtime struct {
 	counts *realtimeinput.Counts
 	// periodLines writes its periods' lines, counting a reason's periods in a row by group.
 	periodLines *realtimePeriodLines
+	// earlyFailures counts and writes the early points counted judge_failed or refused_no_lease, by cause.
+	earlyFailures *realtimeEarlyFailureLines
 	// early is the early judge as it is shown each realtime Slot's contract, bound as the realtime input starts.
 	early atomic.Pointer[earlyContractsBox]
 
@@ -288,6 +290,8 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 	}
 	closed := newRealtimePeriodLines(realtimeLines{observer: in.Observer, recorder: in.Recorder, workerID: in.Config.PhaseTwo.Worker.ID})
 	realtime.periodLines = closed
+	realtime.earlyFailures = newRealtimeEarlyFailureLines(realtimeLines{observer: in.Observer, recorder: in.Recorder,
+		workerID: in.Config.PhaseTwo.Worker.ID}, in.Now)
 	periods, err := realtimeperiod.NewSource(realtime.buckets, realtimeperiod.SourceConfig{Plans: in.Plans, Progress: progress,
 		Access: in.Access, Now: in.Now, Channels: channels, Crosscheck: crosscheck, Holdings: holdings,
 		ObserveRefused: func(_ execution.QueryGroupIdentity, detail string) { in.Recorder.ObserveRealtimeSlotRefused(detail) },
@@ -397,8 +401,8 @@ func (realtime *phaseTwoRealtime) start(bundle *phaseTwoWorkerBundle, evaluator 
 	}
 	realtime.early.Store(&earlyContractsBox{judge: judge})
 	writer, err := realtimeperiod.NewEarlyWriter(realtime.buckets, realtimeperiod.EarlyWriterConfig{Leases: bundle,
-		Judge: judge, Sink: events, Observe: recorder.ObserveRealtimeEarlyPoint, ObserveLatency: recorder.ObserveRealtimeLatency,
-		Now: bundle.dependencies.Now})
+		Judge: judge, Sink: events, Observe: recorder.ObserveRealtimeEarlyPoint, ObserveFailure: realtime.earlyFailures.observe,
+		ObserveLatency: recorder.ObserveRealtimeLatency, Now: bundle.dependencies.Now})
 	if err != nil {
 		return err
 	}
