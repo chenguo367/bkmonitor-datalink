@@ -2445,6 +2445,10 @@ type RebalanceFacts struct {
 	// 3e).
 	CapabilityHeld       int                                  `json:"capability_held,omitempty"`
 	CapabilityHeldSample []observability.CapabilityHeldSample `json:"capability_held_sample,omitempty"`
+	// Refused is the candidates the count correction looked at and did not
+	// move, by reason (scheduler.RebalanceRefusedReasons): why a round past
+	// the stop spread planned no move.
+	Refused map[string]int `json:"refused,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7): each judged Worker's sum of its Query Groups' per-Slot
 	// retained-byte peaks, who was over the share, and what moved for it.

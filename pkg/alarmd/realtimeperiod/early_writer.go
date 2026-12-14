@@ -103,6 +103,19 @@ func (writer *EarlyWriter) Run(ctx context.Context) {
 	}
 }
 
+// confirmed is whether a lease past its deadline is confirmed on at now. A
+// lease held under a worker session has no renewal of its own: its deadline
+// is its last fence check's horizon, and a group quiet for longer than that
+// is past it while the lease is still held. A fence check moves it on, as
+// the sink asks for one before it defers a batch (kafka admitAgainstLease);
+// a check the store refuses, or one whose answer caps the lease short of
+// now - the group moved away and its grace over - leaves it refused (016 B5
+// section 9).
+func confirmed(ctx context.Context, authority execution.LeaseAuthority, now time.Time) bool {
+	confirmer, ok := authority.(execution.LeaseConfirmer)
+	return ok && confirmer.Confirm(ctx, now) == nil && now.Before(authority.Deadline())
+}
+
 // earlyNotWritten is why a judge may say nothing is written for a record.
 var earlyNotWritten = []string{observability.RealtimeEarlyDeferredOpenPeriod, observability.RealtimeEarlyNotAbnormal,
 	observability.RealtimeEarlyStateUnread, observability.RealtimeEarlyActivationNotSettled, observability.RealtimeEarlyPlanRevised,
@@ -111,7 +124,8 @@ var earlyNotWritten = []string{observability.RealtimeEarlyDeferredOpenPeriod, ob
 // write writes point's event, or nothing, and says how it went: its record
 // by the facts it was judged under, as its period's Slot reads it; the
 // group's lease taken, the write in flight on it until done, refused
-// without one or past its deadline before anything is read - the sink
+// without one or past its deadline and not confirmed on before anything is
+// read - the sink
 // admits a context without a lease (016 B5 section 4); the judgement over
 // the group's periods not committed; the event written under the lease and
 // noted on the point's record.
@@ -129,7 +143,7 @@ func (writer *EarlyWriter) write(ctx context.Context, point EarlyPoint) string {
 		return observability.RealtimeEarlyRefusedNoLease
 	}
 	defer done()
-	if !now.Before(authority.Deadline()) {
+	if !now.Before(authority.Deadline()) && !confirmed(ctx, authority, now) {
 		return observability.RealtimeEarlyRefusedNoLease
 	}
 	open, known := writer.buckets.openBefore(point.QueryGroup, point.PeriodStart)

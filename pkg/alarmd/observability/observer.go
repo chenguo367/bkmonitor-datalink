@@ -1792,6 +1792,17 @@ type RebalanceFacts struct {
 	// the first few with the capabilities they wait for.
 	CapabilityHeld       int                    `json:"capability_held"`
 	CapabilityHeldSample []CapabilityHeldSample `json:"capability_held_sample,omitempty"`
+	// Refused is the candidates the count correction looked at and did not
+	// move, by reason (scheduler.RebalanceRefusedReasons): a round that
+	// plans no move while the gap is past the stop spread says why here.
+	// RefusedChanged says the reasons are not the ones the previous round
+	// this process planned refused for - a refusal starting, ending or
+	// changing its reason - and the round's line is written for it, so an
+	// hour of refusals is two lines, not one a round and not none. A process
+	// that leads again after losing the term compares with its last round
+	// of the earlier term: the same reasons there write no line.
+	Refused        map[string]int `json:"refused,omitempty"`
+	RefusedChanged bool           `json:"refused_changed,omitempty"`
 	// Bytes is the same round's byte-constraint planning (decision-020
 	// section 5.7), which runs before the count correction above.
 	Bytes *ByteConstraintFacts `json:"bytes,omitempty"`

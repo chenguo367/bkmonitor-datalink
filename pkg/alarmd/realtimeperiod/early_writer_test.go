@@ -157,6 +157,12 @@ func newEarlyRig(t *testing.T, plans ...realtimeperiod.HeldPlan) *earlyRig {
 // uncommittedFrom: zero, none known committed.
 func newEarlyRigFrom(t *testing.T, uncommittedFrom time.Time, plans ...realtimeperiod.HeldPlan) *earlyRig {
 	t.Helper()
+	return newEarlyRigAt(t, func() time.Time { return earlyNow }, uncommittedFrom, plans...)
+}
+
+// newEarlyRigAt is newEarlyRigFrom, the writer on the clock now.
+func newEarlyRigAt(t *testing.T, now func() time.Time, uncommittedFrom time.Time, plans ...realtimeperiod.HeldPlan) *earlyRig {
+	t.Helper()
 	r := &earlyRig{leases: &earlyLeases{authority: earlyLease{deadline: earlyNow.Add(time.Minute)}, held: true},
 		judge: &earlyJudge{verdict: abnormalVerdict("early-event")}, results: make(chan string, 16), latencies: make(chan earlyLatency, 16)}
 	r.sink = &earlySink{leases: r.leases}
@@ -165,7 +171,7 @@ func newEarlyRigFrom(t *testing.T, uncommittedFrom time.Time, plans ...realtimep
 		t.Fatal(err)
 	}
 	writer, err := realtimeperiod.NewEarlyWriter(r.buckets, realtimeperiod.EarlyWriterConfig{Leases: r.leases, Judge: r.judge,
-		Sink: r.sink, Now: func() time.Time { return earlyNow }, Observe: func(result string) { r.results <- result },
+		Sink: r.sink, Now: now, Observe: func(result string) { r.results <- result },
 		ObserveLatency: func(path string, latency time.Duration) { r.latencies <- earlyLatency{path, latency} }})
 	if err != nil {
 		t.Fatal(err)
