@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -159,6 +160,8 @@ type phaseTwoRealtime struct {
 	earlyFailures *realtimeEarlyFailureLines
 	// early is the early judge as it is shown each realtime Slot's contract, bound as the realtime input starts.
 	early atomic.Pointer[earlyContractsBox]
+	// omitted counts a host basic topic's metric fields left out of the registration, by why.
+	omitted func(reason string)
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
@@ -212,7 +215,7 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 		return nil, errors.New("alarmd: the realtime input is built by the polled source, frozen Plans, channel records, " +
 			"presence, detection, admission and a clock")
 	}
-	realtime := &phaseTwoRealtime{}
+	realtime := &phaseTwoRealtime{omitted: in.Recorder.ObserveRealtimeMetricFieldsOmitted}
 	realtime.buckets = realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{Now: in.Now,
 		ObserveEarly: in.Recorder.ObserveRealtimeEarlyPoint})
 	channels := controlplane.NewRealtimeChannelStates(in.Channels, in.Config.PhaseTwo.Control.StrategyCachePrefix)
@@ -350,6 +353,48 @@ func (realtime *phaseTwoRealtime) decodeFailing() func() []ownership.RealtimeDec
 				Since: topic.Since.UTC()})
 		}
 		return out
+	}
+}
+
+// realtimeMetricFieldsBytes is the room a registration gives the metric fields of its host basic topics, as their
+// JSON: a worker's topics of a schema of some tens of fields take a few hundred bytes each.
+const realtimeMetricFieldsBytes = 64 << 10
+
+// metricFieldsRegistration is topics as a registration names them: those reported, in order, while they fit in
+// realtimeMetricFieldsBytes. Each one left out - too many fields, or no room left - is told to omitted by why
+// (ownership.RealtimeMetricFieldsOmittedReasons); the registration is written whatever is left out.
+func metricFieldsRegistration(topics []realtimeruntime.TopicMetricFields, omitted func(reason string)) []ownership.RealtimeMetricFields {
+	var out []ownership.RealtimeMetricFields
+	room := realtimeMetricFieldsBytes - len("[]")
+	for _, topic := range topics {
+		if topic.Omitted != "" {
+			omitted(topic.Omitted)
+			continue
+		}
+		named := ownership.RealtimeMetricFields{Cluster: topic.Cluster, Topic: topic.Topic, Fields: topic.Fields}
+		encoded, err := json.Marshal(named)
+		if err != nil || len(encoded)+len(",") > room {
+			omitted(ownership.RealtimeMetricFieldsRegistrationBytes)
+			continue
+		}
+		room -= len(encoded) + len(",")
+		out = append(out, named)
+	}
+	return out
+}
+
+// metricFields reads the metric fields of each host basic topic the runtime reads, as the worker's registration names
+// them (016 section 5.6); nil on a worker configured with no cluster.
+func (realtime *phaseTwoRealtime) metricFields() func() []ownership.RealtimeMetricFields {
+	if realtime == nil || realtime.runtime == nil {
+		return nil
+	}
+	runtime, omitted := realtime.runtime, realtime.omitted
+	if omitted == nil {
+		omitted = func(string) {}
+	}
+	return func() []ownership.RealtimeMetricFields {
+		return metricFieldsRegistration(runtime.MetricFields(), omitted)
 	}
 }
 

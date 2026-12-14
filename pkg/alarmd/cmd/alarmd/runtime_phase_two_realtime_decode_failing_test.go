@@ -11,6 +11,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 )
 
 // A worker's registration names the realtime topics it reads failing to decode, as its runtime says them (016 section
@@ -86,5 +89,74 @@ func TestASourceRoundHoldsTheTopicsTheReadyWorkersReportFailingToDecode(t *testi
 	if len(facts) != 1 || facts[0].Topic != "inner_system_cpu" || facts[0].HoldSeconds != controlplane.RealtimeDecodeHoldFirst.Seconds() ||
 		!facts[0].Until.Equal(clock.Add(-time.Minute).Add(controlplane.RealtimeDecodeHoldFirst)) || facts[0].Retries != 0 || facts[0].LetBackAt != nil {
 		t.Fatalf("the page lists %+v, want the topic, its hold and when it ends", facts)
+	}
+}
+
+// A worker's registration names the metric fields of the host basic topics it reads, as its runtime says them (016
+// section 5.6).
+func TestAWorkersRegistrationNamesTheMetricFieldsOfItsHostBasicTopics(t *testing.T) {
+	fields := []ownership.RealtimeMetricFields{{Cluster: "kafka-inner", Topic: "basereport_cpu", Fields: []string{"idle", "usage"}}}
+	owner := &fakePhaseTwoOwnership{}
+	bundle, err := newPhaseTwoWorkerBundle(phaseTwoWorkerBundleDependencies{
+		Config: validGoAccessRuntimeConfig(), Health: newPhaseTwoApplicationHealth(), Control: &fakePhaseTwoControl{}, Ownership: owner,
+		Observer: observability.NopObserver{}, Now: time.Now,
+		RealtimeMetricFields: func() []ownership.RealtimeMetricFields { return fields },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bundle.register(context.Background(), ownership.WorkerStarting); err != nil {
+		t.Fatal(err)
+	}
+	if got := owner.lastRegistration(t).RealtimeMetricFields; !reflect.DeepEqual(got, fields) {
+		t.Fatalf("the registration names %+v, want the runtime's %+v", got, fields)
+	}
+}
+
+// The metric fields a registration names are the topics the runtime reports, in its order, while they fit in the
+// registration's room for them; a topic of too many fields, or past the room, is left out by why, counted, and the
+// registration is written with the rest.
+func TestTheMetricFieldsARegistrationNamesAreBoundedAndWhatIsLeftOutIsCounted(t *testing.T) {
+	long := make([]string, 0, 512)
+	for index := 0; index < 512; index++ {
+		long = append(long, fmt.Sprintf("%0200d", index))
+	}
+	topics := []realtimeruntime.TopicMetricFields{
+		{Cluster: "kafka-inner", Topic: "basereport_cpu", Fields: []string{"idle", "usage"}},
+		{Cluster: "kafka-inner", Topic: "basereport_wide", Omitted: ownership.RealtimeMetricFieldsTooMany},
+		{Cluster: "kafka-inner", Topic: "basereport_long", Fields: long},
+		{Cluster: "kafka-inner", Topic: "basereport_mem", Fields: []string{"free"}},
+	}
+	var told []string
+	got := metricFieldsRegistration(topics, func(reason string) { told = append(told, reason) })
+	want := []ownership.RealtimeMetricFields{{Cluster: "kafka-inner", Topic: "basereport_cpu", Fields: []string{"idle", "usage"}},
+		{Cluster: "kafka-inner", Topic: "basereport_mem", Fields: []string{"free"}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("named %+v, want %+v", got, want)
+	}
+	if !reflect.DeepEqual(told, []string{ownership.RealtimeMetricFieldsTooMany, ownership.RealtimeMetricFieldsRegistrationBytes}) {
+		t.Fatalf("told %v, want the topic of too many fields and the one past the room", told)
+	}
+	if encoded, _ := json.Marshal(got); len(encoded) > realtimeMetricFieldsBytes {
+		t.Fatalf("%d bytes named, more than the room's %d", len(encoded), realtimeMetricFieldsBytes)
+	}
+}
+
+// A source round's realtime admission carries the metric fields each ready worker reports of a host basic topic, by
+// topic, the workers in order; a worker reporting none of a topic adds nothing to it.
+func TestASourceRoundReadsTheMetricFieldsTheReadyWorkersReport(t *testing.T) {
+	clock := time.Unix(1_800_000_000, 0).UTC()
+	report := func(worker string, fields ...string) ownership.WorkerRegistration {
+		return ownership.WorkerRegistration{WorkerID: worker, Capabilities: []string{ownership.CapabilityRealtimeInput},
+			RealtimeMetricFields: []ownership.RealtimeMetricFields{{Cluster: "kafka-inner", Topic: "basereport_cpu", Fields: fields}}}
+	}
+	gate := &readyWorkersGate{now: func() time.Time { return clock }}
+	gate.record([]ownership.WorkerRegistration{report("worker-b", "idle"), report("worker-a", "idle", "usage"),
+		{WorkerID: "worker-c", Capabilities: []string{ownership.CapabilityRealtimeInput}}})
+	got := gate.realtimeInput(context.Background())
+	want := map[controlplane.RealtimeTopicKey][]controlplane.RealtimeMetricFieldsReport{
+		{Cluster: "kafka-inner", Topic: "basereport_cpu"}: {{Worker: "worker-a", Fields: []string{"idle", "usage"}}, {Worker: "worker-b", Fields: []string{"idle"}}}}
+	if !reflect.DeepEqual(got.MetricFields, want) {
+		t.Fatalf("admission's metric fields %+v, want %+v", got.MetricFields, want)
 	}
 }

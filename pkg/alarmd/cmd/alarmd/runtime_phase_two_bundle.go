@@ -1376,6 +1376,7 @@ func openProductionPhaseTwoBundleAssembly(
 		RealtimeForget:        realtime.forget,
 		RealtimeDecodeFailing: realtime.decodeFailing(),
 		RealtimeSalt:          realtime.saltReadings(),
+		RealtimeMetricFields:  realtime.metricFields(),
 		FrozenPlans:           frozen,
 		Flights:               flights,
 		LiveReserve:           liveReserve,

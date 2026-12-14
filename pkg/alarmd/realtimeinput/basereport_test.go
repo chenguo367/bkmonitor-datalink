@@ -205,3 +205,37 @@ func TestAHostBasicMessageIsReadOrRefusedByName(t *testing.T) {
 		}
 	}
 }
+
+// A host basic table's message tells what its schema says of its rows, the fields a strategy's metric may be read from
+// (016 section 5.6): the numbers every row has, sorted - not the salt, the times or the texts, nor a number that may be
+// null - whether or not the message is read: a referenced field that may be null refuses the message, its schema still
+// told, so the Leader can poll the strategy rather than every one of the topic. The schema of one text is told as one,
+// the same each time; a message whose schema is not read tells none.
+func TestAHostBasicMessageTellsTheFieldsItsSchemaReadsAsAMetric(t *testing.T) {
+	strictFields := []string{"guest", "idle", "interrupt", "iowait", "nice", "softirq", "system", "usage", "user"}
+	var told []*realtimeinput.BasereportSchema
+	seen := func(schema *realtimeinput.BasereportSchema) { told = append(told, schema) }
+	strict := writeHostBasic(t, hostBasicFields(`"double"`, `"string"`), []map[string]any{hostBasicRow("11", "", 1.0, 1.0, "h")},
+		goavro.CompressionSnappyLabel)
+	if _, err := realtimeinput.DecodeBasereportSeen(strict, referencing("idle"), seen); err != nil {
+		t.Fatal(err)
+	}
+	if len(told) != 1 || !reflect.DeepEqual(told[0].MetricFields, strictFields) {
+		t.Fatalf("the strict schema told %+v, want the metric fields %v", told, strictFields)
+	}
+	if _, err := realtimeinput.DecodeBasereportSeen(strict, referencing("idle"), seen); err != nil || len(told) != 2 || told[1] != told[0] {
+		t.Fatalf("the same schema again told %+v (%v), want the same one", told, err)
+	}
+	nullable := writeHostBasic(t, hostBasicFields(`["null","double"]`, `"string"`),
+		[]map[string]any{hostBasicRow("11", "", 1.0, map[string]any{"double": 1.0}, "h")}, goavro.CompressionSnappyLabel)
+	if _, err := realtimeinput.DecodeBasereportSeen(nullable, referencing("usage"), seen); err == nil {
+		t.Fatal("a referenced metric that may be null was read")
+	}
+	withoutUsage := []string{"guest", "idle", "interrupt", "iowait", "nice", "softirq", "system", "user"}
+	if len(told) != 3 || !reflect.DeepEqual(told[2].MetricFields, withoutUsage) {
+		t.Fatalf("the schema of a message refused told %+v, want the metric fields without usage", told[len(told)-1])
+	}
+	if _, err := realtimeinput.DecodeBasereportSeen(asText([]byte("not a container")), referencing("idle"), seen); err == nil || len(told) != 3 {
+		t.Fatalf("a message with no schema read: %v, told %d, want refused and none told", err, len(told))
+	}
+}

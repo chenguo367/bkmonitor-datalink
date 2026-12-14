@@ -119,9 +119,10 @@ func TestACLINewerThanTheDeploymentIsNotToldToInstallTheOlderOne(t *testing.T) {
 	}
 }
 
-// The same version says nothing; a development build does not ask; a
-// deployment that serves no version (an older one, or one built without the
-// CLI) or answers something that is not a version is not a mismatch.
+// The same version says nothing, a local build of it with its commit
+// appended too; a development build does not ask; a deployment that serves no
+// version (an older one, or one built without the CLI) or answers something
+// that is not a version is not a mismatch.
 func TestOnlyAKnownDifferentVersionWarns(t *testing.T) {
 	for _, c := range []struct {
 		name, cli, served string
@@ -135,6 +136,7 @@ func TestOnlyAKnownDifferentVersionWarns(t *testing.T) {
 		{"not a version", "0.4.4753", "<html>proxy</html>", http.StatusOK, true},
 		{"a version inside something else", "0.4.4753", "release 0.4.4800", http.StatusOK, true},
 		{"the same pre-release", "0.2.0-ci.7", "0.2.0-ci.7\n", http.StatusOK, true},
+		{"a local build of the same version", "1.0.4961-a338ea1ab", "1.0.4961\n", http.StatusOK, true},
 		{"a leading zero is not a release", "0.4.04800", "0.4.4800\n", http.StatusOK, false},
 		{"a refusal that looks like a version", "0.4.4753", "0.4.4800", http.StatusNotFound, true},
 		{"too long", "0.4.4753", "0.4.4800" + strings.Repeat(" ", 70), http.StatusOK, true},

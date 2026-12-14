@@ -30,6 +30,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/detect"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 )
@@ -421,6 +422,74 @@ type topic struct {
 	partitions int32
 	// salted and unsalted are the rows its readers handed over with a bk_salt and without, since the process started.
 	salted, unsalted atomic.Uint64
+	// schemas are the schemas its messages were written by, for its metric fields (MetricFields).
+	schemas metricSchemas
+}
+
+// metricSchemas is the schemas a host basic topic's messages were written by, over the window now and the one before
+// (MetricFieldsWindow): a window ends once MetricFieldsWindow has passed since it began, the one before it then
+// forgotten. A window over with no message read begins again instead: a quiet stretch keeps the schemas read last, so
+// the first message after it is read beside them, not in their place.
+type metricSchemas struct {
+	mu                sync.Mutex
+	began             time.Time
+	current, previous map[*realtimeinput.BasereportSchema]struct{}
+}
+
+// saw takes a message's schema, read at now.
+func (schemas *metricSchemas) saw(schema *realtimeinput.BasereportSchema, now time.Time) {
+	schemas.mu.Lock()
+	defer schemas.mu.Unlock()
+	schemas.turn(now)
+	if schemas.current == nil {
+		schemas.current = map[*realtimeinput.BasereportSchema]struct{}{}
+	}
+	schemas.current[schema] = struct{}{}
+}
+
+// turn ends the window now if it is over. Under the lock.
+func (schemas *metricSchemas) turn(now time.Time) {
+	switch {
+	case schemas.began.IsZero():
+		schemas.began = now
+	case now.Sub(schemas.began) < MetricFieldsWindow:
+	case len(schemas.current) == 0:
+		schemas.began = now
+	default:
+		schemas.previous, schemas.current, schemas.began = schemas.current, nil, now
+	}
+}
+
+// fields is the fields every schema of the two windows reads as a metric, sorted; false before a schema is read.
+func (schemas *metricSchemas) fields(now time.Time) ([]string, bool) {
+	schemas.mu.Lock()
+	defer schemas.mu.Unlock()
+	schemas.turn(now)
+	var common map[string]int
+	read := 0
+	for _, window := range []map[*realtimeinput.BasereportSchema]struct{}{schemas.previous, schemas.current} {
+		for schema := range window {
+			if common == nil {
+				common = make(map[string]int, len(schema.MetricFields))
+			}
+			read++
+			for _, field := range schema.MetricFields {
+				common[field]++
+			}
+		}
+	}
+	if read == 0 {
+		return nil, false
+	}
+	// A schema of both windows is counted twice: a field is every schema's where it is counted as often as they are.
+	fields := []string{}
+	for field, count := range common {
+		if count == read {
+			fields = append(fields, field)
+		}
+	}
+	sort.Strings(fields)
+	return fields, true
 }
 
 // TopicSalt is what the runtime read of a topic, for the Leader to split a group by salt on (016 section 4): the
@@ -431,6 +500,58 @@ type TopicSalt struct {
 	Partitions int32
 	Salted     uint64
 	Unsalted   uint64
+}
+
+// MetricFieldsWindow is the window a host basic topic's metric fields are read over: a field is one while every schema
+// seen in the last window and the one before reads it as a metric, so schemas that take turns on a topic leave out
+// what any of them cannot give, and a schema put right has a whole window clean before its field is one again. A
+// Leader reads the workers' registrations once a source round, a minute.
+const MetricFieldsWindow = time.Minute
+
+// MetricFieldsMax is the most metric fields a topic is reported with: more are not reported
+// (ownership.RealtimeMetricFieldsTooMany).
+const MetricFieldsMax = 512
+
+// TopicMetricFields is what the runtime read of a host basic topic's schemas (MetricFieldsWindow): the fields every one
+// reads as a metric, sorted, or why none are reported - Omitted, too many.
+type TopicMetricFields struct {
+	Cluster string
+	Topic   string
+	Fields  []string
+	Omitted string
+}
+
+// MetricFields is, for each host basic topic the runtime has read a message of, the fields its schemas read as a
+// metric (TopicMetricFields), by cluster and topic.
+func (runtime *Runtime) MetricFields() []TopicMetricFields {
+	runtime.mu.Lock()
+	reads := make([]*topic, 0, len(runtime.topics))
+	for _, read := range runtime.topics {
+		if read.kind == contract.RealtimeSourceBasereport {
+			reads = append(reads, read)
+		}
+	}
+	runtime.mu.Unlock()
+	now := runtime.config.Now()
+	var out []TopicMetricFields
+	for _, read := range reads {
+		fields, known := read.schemas.fields(now)
+		if !known {
+			continue
+		}
+		reading := TopicMetricFields{Cluster: read.key.cluster, Topic: read.key.topic, Fields: fields}
+		if len(fields) > MetricFieldsMax {
+			reading.Fields, reading.Omitted = nil, ownership.RealtimeMetricFieldsTooMany
+		}
+		out = append(out, reading)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Cluster != out[j].Cluster {
+			return out[i].Cluster < out[j].Cluster
+		}
+		return out[i].Topic < out[j].Topic
+	})
+	return out
 }
 
 // SaltReadings is what the runtime read of each topic it reads, by cluster and topic.
@@ -482,20 +603,25 @@ type dispatched struct {
 // decoderOf is how a topic of kind is decoded for the readers on gives at each message: a host basic table's by its
 // schema (realtimeinput.DecodeBasereport), for the fields those readers read, which is what most of its wide rows are
 // skipped by; every other kind's as inner messages.
-func decoderOf(kind string, on func() *readers) realtimeinput.Decoder {
+func decoderOf(kind string, on func() *readers, seen func(*realtimeinput.BasereportSchema)) realtimeinput.Decoder {
 	if kind != contract.RealtimeSourceBasereport {
 		return realtimeinput.InnerDecoder
 	}
 	return realtimeinput.Decoder{Name: realtimeinput.DecoderBasereport, Decode: func(value []byte) ([]realtimeinput.Row, error) {
 		readers := on()
-		return realtimeinput.DecodeBasereport(value, func(field string) bool {
+		return realtimeinput.DecodeBasereportSeen(value, func(field string) bool {
 			if readers == nil {
 				return false
 			}
 			_, referenced := readers.metrics[field]
 			return referenced
-		})
+		}, seen)
 	}}
+}
+
+// sawSchema is what a decoder of read tells the schema of each message it reads to (metricSchemas).
+func (runtime *Runtime) sawSchema(read *topic) func(*realtimeinput.BasereportSchema) {
+	return func(schema *realtimeinput.BasereportSchema) { read.schemas.saw(schema, runtime.config.Now()) }
 }
 
 // partitions is the partitions the groups read, for their topic's shared reader (TopicReader.SetPartitions): those of
@@ -995,19 +1121,20 @@ func (runtime *Runtime) DecodeFailing() []TopicDecodeFailing {
 
 // forgetDecodeGaps lets the shared reader of read go of its decode gaps that ended at or before the first period not
 // committed of the groups reading it, the earliest of them, and each group go of its carried ones that ended at or before
-// its own: none can be within a period still to be read. A group the buckets do not hold - being held, or let go of -
-// keeps the reader's gaps as they are.
+// its own: none can be within a period still to be read. A group the buckets do not hold - let go of there as it is let
+// go of here, the groups read before - counts from the period its holding read from, and keeps its carried gaps.
 func (runtime *Runtime) forgetDecodeGaps(read *topic, shared TopicReader) {
 	var earliest time.Time
-	known := true
 	for _, group := range read.groups.Load().groups {
 		from, held := runtime.config.Buckets.UncommittedFrom(group.queryGroup)
 		if !held {
-			known = false
-			continue
+			from = group.uncommittedFrom
 		}
 		if earliest.IsZero() || from.Before(earliest) {
 			earliest = from
+		}
+		if !held {
+			continue
 		}
 		group.mu.Lock()
 		for partition, gaps := range group.carriedDecode {
@@ -1019,7 +1146,7 @@ func (runtime *Runtime) forgetDecodeGaps(read *topic, shared TopicReader) {
 		}
 		group.mu.Unlock()
 	}
-	if known && !earliest.IsZero() {
+	if !earliest.IsZero() {
 		shared.ForgetDecodeGaps(earliest)
 	}
 }
@@ -1394,7 +1521,7 @@ func (runtime *Runtime) heldPlans(queryGroup execution.QueryGroupIdentity, froze
 		plans = append(plans, realtimeperiod.HeldPlan{Identity: due.Identity, Revision: revision, Metric: item.Metric,
 			Levels: compiled.Levels().Len(), Judge: realtimeperiod.DetectJudge{Evaluator: runtime.config.Detect, Prepared: prepared},
 			Compiled: compiled, Facts: facts})
-		group.byMetric[item.Metric] = append(group.byMetric[item.Metric], &heldPlan{identity: due.Identity, facts: facts,
+		group.byMetric[item.Field()] = append(group.byMetric[item.Field()], &heldPlan{identity: due.Identity, facts: facts,
 			conditions: conditions, target: targetContext(due)})
 	}
 	if len(frozen.DuePlans) > 0 {
@@ -1542,7 +1669,7 @@ func (runtime *Runtime) register(ctx context.Context, queryGroup execution.Query
 		} else {
 			publish()
 			if outcome == "published" {
-				reader, err := runtime.config.OpenReader(key.cluster, key.topic, read.from, decoderOf(read.kind, read.groups.Load),
+				reader, err := runtime.config.OpenReader(key.cluster, key.topic, read.from, decoderOf(read.kind, read.groups.Load, runtime.sawSchema(read)),
 					func(message realtimeinput.Message) { runtime.handle(read, message) })
 				if err != nil {
 					// Its reader never opened, so there is nothing to close: the topic is let go of with the group,

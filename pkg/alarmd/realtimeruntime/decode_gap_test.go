@@ -77,6 +77,24 @@ func TestARefreshLetsGoOfTheDecodeGapsEveryGroupOnTheTopicCommittedPast(t *testi
 	}
 }
 
+// A group on the topic its buckets do not hold - let go of there while the topic still hands it points, as a refresh
+// reading the topic's groups unlocked sees as the group is let go of - counts from where it was held from: the shared
+// reader still lets go of the decode gaps every group's first period not committed is past, the earliest of them. It
+// used to let go of none while one group was not held, keeping every gap closed since for as long.
+func TestARefreshLetsGoOfDecodeGapsWhileAGroupOnTheTopicIsNotHeld(t *testing.T) {
+	r := newRig(t, 0)
+	read := heldOn(t, r, "g36a", "t36", cpu)
+	if heldOn(t, r, "g36b", "t36", cpu) != read {
+		t.Fatal("a second group on the topic reads another reader")
+	}
+	r.buckets.Commit("g36a", start+60)
+	r.buckets.Release("g36b")
+	r.runtime.Refresh()
+	if got := read.forgot(); len(got) != 1 || !got[0].Equal(time.Unix(start, 0)) {
+		t.Fatalf("let go of before %v, want before the period the group not held was held from, %v", got, time.Unix(start, 0))
+	}
+}
+
 // The runtime's topics failing to decode are those whose shared reader says so past the bounds, by cluster and topic:
 // what the worker's registration names. A topic failing within the bounds is not among them.
 func TestTheRuntimesTopicsFailingToDecodeAreThoseItsReadersSaySoPastTheBounds(t *testing.T) {

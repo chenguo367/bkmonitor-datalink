@@ -336,6 +336,9 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	// applied them under an admitted realtime input; the records are read
 	// each round with the strategies (realtimeInputRound).
 	var realtimeInput *realtimeInputRound
+	// What the Leader reads of the tables' salt switchovers, for the fleet to name the ones open past an hour and the
+	// records refused (016 section 5.7): the same reader the salt the groups are split by is read on.
+	var saltSwitchovers func(context.Context, time.Time) saltswitch.Health
 	if controlClient != nil {
 		realtimeInput = newRealtimeInputRound(redisForCaller(controlClient, redisfailure.CallerStrategySource), cfg.PhaseTwo.Control.StrategyCachePrefix,
 			readyWorkers.realtimeInput, recorder.ObserveRealtimeChannelRead)
@@ -348,6 +351,7 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		// the confirmations written each round.
 		switchovers := saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
 			cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, now, nil)
+		saltSwitchovers = switchovers.Health
 		acksKey := cfg.PhaseTwo.Control.SaltModeAcksKey
 		salt := &saltInputs{windows: switchovers.Windows,
 			acks: func(ctx context.Context) bool { return acksKey != "" && switchovers.Acks(ctx) }}
@@ -490,7 +494,8 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		Observer: observer,
 		Recorder: recorder,
 		Now:      now, MaxReplayAge: cfg.PhaseTwo.Scheduler.MaxReplayAge.Duration(),
-		Close: closeControl,
+		SaltSwitchovers: saltSwitchovers,
+		Close:           closeControl,
 	})
 	if err != nil {
 		return nil, err

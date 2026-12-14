@@ -28,6 +28,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/progress"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/tracing"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/viewstream"
@@ -408,6 +409,9 @@ type productionPhaseTwoControlDependencies struct {
 	// Nil Now means the wall clock; zero MaxReplayAge never retires by age.
 	Now          func() time.Time
 	MaxReplayAge time.Duration
+	// SaltSwitchovers is what the Leader reads of the tables' salt switchovers each round, for the fleet to name the
+	// ones open past an hour and the records refused (016 section 5.7); nil reads none.
+	SaltSwitchovers func(ctx context.Context, now time.Time) saltswitch.Health
 
 	// ControlCandidate is a process without the control role that stands as
 	// a fallback Control Leader candidate: its rounds refresh and publish
@@ -571,6 +575,17 @@ func (runtime *productionPhaseTwoControl) refresh(
 		}
 		runtime.observeCurrentObjectRenewal(ctx, runtime.renewCurrentObjects(ctx))
 	}()
+	// What the Leader's read of the tables' salt switchovers says, whatever became of the round: it is the hash's,
+	// not the Catalog's (016 section 5.7). A round called off reads nothing.
+	if read := runtime.dependencies.SaltSwitchovers; read != nil {
+		defer func() {
+			if calledOff(ctx) {
+				return
+			}
+			health := read(ctx, runtime.dependencies.Now())
+			refreshResult.SaltSwitchovers = &health
+		}()
+	}
 	result, err := runtime.dependencies.Reconciler.Refresh(
 		ctx, runtime.dependencies.Source, runtime.dependencies.Planner,
 	)
@@ -1684,7 +1699,7 @@ func (runtime *productionPhaseTwoOwnership) readRealtimePlacement(ctx context.Co
 	runtime.dependencies.RealtimePlacement.replace(groups)
 	// The pieces of a re-split, read off this publication and the one read
 	// before it, are counted at their sources' peaks until they have run.
-	runtime.dependencies.Costs.Cut(runtime.pieceSources.next(term, groups.Plans))
+	runtime.dependencies.Costs.Cut(runtime.pieceSources.next(term, groups.Plans, groups.Salt))
 }
 
 // contentScopesFor is the round's content policy. Declaring needs the

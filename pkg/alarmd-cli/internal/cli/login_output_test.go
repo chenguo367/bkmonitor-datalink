@@ -48,7 +48,10 @@ func TestALoginSaysHowItKeptItsProfileAndShowsTheStartOfItsSessionAlone(t *testi
 }
 
 // Releases are ordered as semantic versions: by number, not by text; a pre-release below its release; pre-releases by
-// their identifiers, a numeric one by number and below an alphanumeric one, a shorter list below a longer it begins.
+// their identifiers, a numeric one by number and below an alphanumeric one, a shorter list below a longer it begins. A
+// commit a local build appends (7 to 40 lowercase hex digits after a last hyphen) is build metadata, not a pre-release:
+// a build of a release, or of a beta, is that release or that beta whatever its commit; six hex digits are an
+// identifier still.
 func TestReleasesAreOrderedAsSemanticVersions(t *testing.T) {
 	for _, c := range []struct {
 		left, right string
@@ -64,6 +67,13 @@ func TestReleasesAreOrderedAsSemanticVersions(t *testing.T) {
 		{"0.2.0-1", "0.2.0-alpha", -1},
 		{"0.2.0-alpha", "0.2.0-alpha.1", -1},
 		{"0.2.0-beta", "0.2.0-alpha.9", 1},
+		{"1.0.4952-a338ea1ab", "1.0.4952", 0},
+		{"1.0.4961-a338ea1ab", "1.0.4961-f2d833869", 0},
+		{"1.0.4952-a338ea1ab", "1.0.4961", -1},
+		{"1.0.4972-c8d2611eaa2b483964881d475bd47d4ab73dc9c6", "1.0.4972", 0},
+		{"1.0.4972-beta.1-c8d2611ea", "1.0.4972-beta.1", 0},
+		{"1.0.4972-beta.1-c8d2611ea", "1.0.4972", -1},
+		{"1.0.4972-abcdef", "1.0.4972", -1},
 	} {
 		if got := compareRelease(c.left, c.right); got != c.want {
 			t.Errorf("compareRelease(%s, %s) = %d, want %d", c.left, c.right, got, c.want)
