@@ -26,8 +26,13 @@ import (
 // list because the strategy was disabled or deleted.
 const departedMarksKey = "bkmonitor.cache.departed_strategies"
 
+// strategyRefreshedAtKey is where the writer leaves, after every incremental
+// round it completes - one that found nothing to do included - the integer
+// second that round began.
+const strategyRefreshedAtKey = "bkmonitor.cache.strategy_refreshed_at"
+
 // departedKeyCalls records every command a client sends that names the
-// marks key, pipelined or not.
+// marks key or the writer's round completion, pipelined or not.
 type departedKeyCalls struct {
 	mu       sync.Mutex
 	commands [][]string
@@ -39,7 +44,7 @@ func (calls *departedKeyCalls) record(cmd redis.Cmder) {
 	words := make([]string, 0, len(args))
 	for _, arg := range args {
 		word, _ := arg.(string)
-		named = named || word == departedMarksKey
+		named = named || word == departedMarksKey || word == strategyRefreshedAtKey
 		words = append(words, word)
 	}
 	if !named {
@@ -162,6 +167,32 @@ func (harness *departedHarness) drop(at time.Time, strategyIDs string) {
 	harness.signal(at)
 }
 
+// refreshed is the writer completing an incremental round begun at began,
+// whatever it found: <prefix>.strategy_refreshed_at, the second it began.
+func (harness *departedHarness) refreshed(began time.Time) {
+	harness.t.Helper()
+	if err := harness.client.Set(harness.ctx, strategyRefreshedAtKey, strconv.FormatInt(began.Unix(), 10), 0).Err(); err != nil {
+		harness.t.Fatal(err)
+	}
+}
+
+// unmark is the writer deleting a strategy's mark, as it does in the
+// transaction that lists the strategy again.
+func (harness *departedHarness) unmark(id string) {
+	harness.t.Helper()
+	if err := harness.client.HDel(harness.ctx, departedMarksKey, id).Err(); err != nil {
+		harness.t.Fatal(err)
+	}
+}
+
+// removedNone fails when any audit seen names a removal.
+func removedNone(t *testing.T, seen []controlplane.ObjectDisposition, what string) {
+	t.Helper()
+	if removed := dispositionsOf(seen, controlplane.DispositionRemoved); len(removed) != 0 {
+		t.Fatalf("audits %s = %+v, want no removal", what, seen)
+	}
+}
+
 func dispositionsOf(seen []controlplane.ObjectDisposition, disposition controlplane.Disposition) []controlplane.ObjectDisposition {
 	var found []controlplane.ObjectDisposition
 	for _, each := range seen {
@@ -177,10 +208,10 @@ func dispositionsOf(seen []controlplane.ObjectDisposition, disposition controlpl
 // AbsenceGracePeriod. A strategy the writer took out because it was disabled
 // or deleted is marked under <prefix>.departed_strategies, and a mark
 // written no earlier than the change signal of the last read that still
-// listed it is about this departure: the strategy leaves on the round that
-// finds it absent, named DEPARTED_MARK, with no time passed. A strategy an
-// operator disables to stop it is stopped on the next round, not ten minutes
-// later.
+// listed it is about this departure: once a round of the writer begun after
+// the mark has completed, the strategy leaves on the round that finds it
+// absent, named DEPARTED_MARK, with no grace served. A strategy an operator
+// disables to stop it is stopped about a minute later, not ten.
 func TestAStrategyTheWriterMarksAsDisabledLeavesOnTheRoundThatFindsItAbsent(t *testing.T) {
 	cases := []struct {
 		name, state string
@@ -206,6 +237,11 @@ func TestAStrategyTheWriterMarksAsDisabledLeavesOnTheRoundThatFindsItAbsent(t *t
 			}
 			harness.mark("1002", state, departed)
 			harness.drop(harness.clock, `[1001]`)
+			// The writer's next round, a minute on, completes before the
+			// reconciler's round reads the drop.
+			next := harness.clock.Add(time.Minute)
+			harness.refreshed(next)
+			harness.clock = next
 			removed, seen, rounds := harness.settleOn("1002")
 			if plans := harness.publishedPlans(removed.Publication); !reflect.DeepEqual(plans, []string{"1001"}) {
 				t.Fatalf("plans after the writer marked 1002 %s and dropped it = %v, want only 1001 with no time passed", state, plans)
@@ -217,7 +253,7 @@ func TestAStrategyTheWriterMarksAsDisabledLeavesOnTheRoundThatFindsItAbsent(t *t
 			want := controlplane.ObjectDisposition{SourceID: "1002", Scope: "STRATEGY", Disposition: controlplane.DispositionRemoved,
 				Reason: "DEPARTED_MARK", ListedUnder: listed,
 				Detail: "state=" + state + " departed_at=" + strconv.FormatInt(departed.Unix(), 10) + " listed_under=" + strconv.FormatInt(listed, 10) +
-					" changed_at=1725000300 listed_version=1725000001"}
+					" changed_at=1725000300 listed_version=1725000001 refreshed_at=" + strconv.FormatInt(next.Unix(), 10)}
 			if len(gone) == 0 || gone[0] != want {
 				t.Fatalf("audits after the drop = %+v, want %+v on the round that removed it", seen, want)
 			}
@@ -316,7 +352,8 @@ func TestAnAbsenceTheMarksDoNotVouchForServesTheGrace(t *testing.T) {
 // The writer may mark a strategy after the run that dropped it, and the
 // rounds in between stand still: nothing the Catalog is built from moved,
 // and the reconciler reuses the round before. A mark that comes while the
-// strategy serves its grace ends the grace on the next round all the same.
+// strategy serves its grace, a round of the writer begun after it completed,
+// ends the grace on the next round all the same.
 func TestAMarkWrittenDuringTheGraceEndsItOnTheNextRound(t *testing.T) {
 	harness := newDepartedHarness(t)
 	harness.settleOn("1002")
@@ -342,6 +379,7 @@ func TestAMarkWrittenDuringTheGraceEndsItOnTheNextRound(t *testing.T) {
 
 	harness.clock = harness.clock.Add(5 * time.Second)
 	harness.mark("1002", "disabled", dropped)
+	harness.refreshed(harness.clock)
 	removed, seen, rounds := harness.settleOn("1002")
 	if rounds[0].ReadMode != controlplane.SourceReadSkipped || rounds[0].Build != controlplane.SourceRefreshRebuilt ||
 		!reflect.DeepEqual(rounds[0].Removals, []controlplane.StrategyRemoval{{StrategyID: "1002", Cause: controlplane.RemovalCauseDepartedMark}}) {
@@ -560,5 +598,233 @@ func TestAMarkTheListedVersionCannotBeOrderedWithServesTheGrace(t *testing.T) {
 				t.Fatalf("audit = %+v, want PENDING_REMOVAL", got)
 			}
 		})
+	}
+}
+
+// lookupUnconfirmed is the lookup result, and the label value of
+// alarmd_source_departed_mark_lookups_total, of a mark no round of the writer
+// begun after it has completed yet.
+const lookupUnconfirmed = "unconfirmed"
+
+// markedAndDropped is the writer's round A, begun at began: it confirmed 1002
+// disabled, and three seconds in took it out of the list and marked it; it
+// finished with its change signal and its own completion, both the second it
+// began. The reconciler reads it two seconds after.
+func (harness *departedHarness) markedAndDropped(began time.Time) time.Time {
+	harness.t.Helper()
+	departed := began.Add(3 * time.Second)
+	harness.mark("1002", "disabled", departed)
+	harness.drop(began, `[1001]`)
+	harness.refreshed(began)
+	harness.clock = departed.Add(2 * time.Second)
+	return departed
+}
+
+// The writer's race the independent review reproduced, which needs no fault
+// anywhere: (1) round A of the writer reads the database and confirms 1002
+// disabled; (2) its owner enables it again; (3) A, still running, takes 1002
+// out of the list and marks it, the mark recording the disable of (1), and
+// finishes. Nothing that wrote the list or the mark has seen the enable of
+// (2) yet - every round of the writer that completed began before the mark -
+// so the mark is not taken, and the absence serves the grace. (4) Round B,
+// the next minute, finds the enable, lists 1002 again and deletes its mark:
+// 1002 never stopped.
+func TestAMarkNoLaterRoundOfTheWriterHasSeenServesTheGrace(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+
+	harness.clock = harness.clock.Add(time.Minute)
+	began := harness.clock
+	harness.markedAndDropped(began)
+	graced, seen, rounds := harness.settleOn("1002")
+	if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+		t.Fatalf("plans after round A marked 1002 = %v, want 1002 kept: no later round of the writer has seen it", plans)
+	}
+	removedNone(t, seen, "after round A marked 1002")
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{lookupUnconfirmed: 1}) {
+		t.Fatalf("lookups of the round that found 1002 absent = %v, want one that came to %s", lookups, lookupUnconfirmed)
+	}
+	if got := harness.strategyDisposition("1002"); got.Disposition != controlplane.DispositionPendingRemoval {
+		t.Fatalf("audit after round A marked 1002 = %+v, want PENDING_REMOVAL", got)
+	}
+
+	harness.clock = began.Add(time.Minute)
+	harness.unmark("1002")
+	harness.drop(harness.clock, harnessStrategyIDs)
+	harness.refreshed(harness.clock)
+	back, seen, _ := harness.settleOn("1002")
+	if plans := harness.publishedPlans(back.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+		t.Fatalf("plans after round B listed 1002 again = %v, want both", plans)
+	}
+	removedNone(t, seen, "after round B listed 1002 again")
+}
+
+// The writer's incremental round leaves its change signal alone when it
+// finds nothing saved, and most minutes it finds nothing: a strategy
+// disabled in a quiet hour leaves on its mark all the same, once a round of
+// the writer begun after the mark has completed - the round's completion,
+// which every round writes, quiet or not - about a minute later, long before
+// the grace ends. The round that reads it stands on nothing moved in the list
+// or the signal, and rebuilds for the mark.
+func TestADisableInAQuietHourLeavesOnceTheWritersNextRoundCompletes(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+	listed := harness.signalled()
+
+	harness.clock = harness.clock.Add(time.Minute)
+	began := harness.clock
+	departed := harness.markedAndDropped(began)
+	absentSince := harness.clock
+	graced, _, rounds := harness.settleOn("1002")
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{lookupUnconfirmed: 1}) {
+		t.Fatalf("lookups of the round that found 1002 absent = %v, want one that came to %s", lookups, lookupUnconfirmed)
+	}
+	harness.activate(graced.Publication)
+
+	// The writer's next round finds nothing saved: no signal, no list, only
+	// its completion.
+	next := began.Add(time.Minute)
+	harness.refreshed(next)
+	harness.clock = next.Add(5 * time.Second)
+	removed, seen, rounds := harness.settleOn("1002")
+	if rounds[0].ReadMode != controlplane.SourceReadSkipped || rounds[0].Build != controlplane.SourceRefreshRebuilt ||
+		!reflect.DeepEqual(rounds[0].Removals, []controlplane.StrategyRemoval{{StrategyID: "1002", Cause: controlplane.RemovalCauseDepartedMark}}) ||
+		!reflect.DeepEqual(rounds[0].DepartedMarkLookups, map[string]int{controlplane.DepartedMarkRemoved: 1}) {
+		t.Fatalf("the round after the writer's quiet round = %+v, want a skipped read that rebuilt, removing 1002 by its mark", rounds[0])
+	}
+	if plans := harness.publishedPlans(removed.Publication); !reflect.DeepEqual(plans, []string{"1001"}) {
+		t.Fatalf("plans after the writer's quiet round = %v, want only 1001", plans)
+	}
+	want := controlplane.ObjectDisposition{SourceID: "1002", Scope: "STRATEGY", Disposition: controlplane.DispositionRemoved,
+		Reason: "DEPARTED_MARK", AbsentSince: absentSince.Unix(), ListedUnder: listed,
+		Detail: "state=disabled departed_at=" + strconv.FormatInt(departed.Unix(), 10) + " listed_under=" + strconv.FormatInt(listed, 10) +
+			" changed_at=1725000300 listed_version=1725000001 refreshed_at=" + strconv.FormatInt(next.Unix(), 10)}
+	if gone := dispositionsOf(seen, controlplane.DispositionRemoved); len(gone) == 0 || gone[0] != want {
+		t.Fatalf("audits after the writer's quiet round = %+v, want %+v", seen, want)
+	}
+}
+
+// Round A writes its change signal and its own completion only after the
+// list and the mark, seconds later, once its other indexes are written. A
+// read between the two finds the mark under the round before's signal; A's
+// own signal and completion, coming after, are not a later round of the
+// writer - A began before it wrote the mark - and the mark waits on.
+func TestTheMarkingRoundsOwnCompletionDoesNotConfirmItsMark(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+	harness.refreshed(time.Unix(harness.signalled(), 0))
+
+	harness.clock = harness.clock.Add(time.Minute)
+	began := harness.clock
+	harness.mark("1002", "disabled", began.Add(3*time.Second))
+	harness.setActiveSet(`[1001]`)
+	harness.clock = began.Add(4 * time.Second)
+	_, seen, first := harness.settleOn("1002")
+	removedNone(t, seen, "between round A's mark and its signal")
+	if lookups := first[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{lookupUnconfirmed: 1}) {
+		t.Fatalf("lookups between round A's mark and its signal = %v, want one that came to %s", lookups, lookupUnconfirmed)
+	}
+
+	harness.signal(began)
+	harness.refreshed(began)
+	harness.clock = began.Add(10 * time.Second)
+	graced, seen, rounds := harness.settleOn("1002")
+	if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+		t.Fatalf("plans after round A's own signal and completion = %v, want 1002 kept", plans)
+	}
+	removedNone(t, seen, "after round A's own signal and completion")
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{lookupUnconfirmed: 1}) {
+		t.Fatalf("lookups after round A's own signal and completion = %v, want one that came to %s", lookups, lookupUnconfirmed)
+	}
+}
+
+// A writer that leaves no completion of its rounds - bk-monitor before it
+// did - says nothing of a round begun after its mark, however its change
+// signal moves: every mark it writes waits, and the absence leaves when the
+// grace ends, as it did before marks were read.
+func TestAMarkFromAWriterThatLeavesNoRoundCompletionServesTheGrace(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+
+	harness.clock = harness.clock.Add(time.Minute)
+	began := harness.clock
+	harness.mark("1002", "disabled", began.Add(3*time.Second))
+	harness.drop(began, `[1001]`)
+	harness.clock = began.Add(5 * time.Second)
+	absentSince := harness.clock
+	_, seen, rounds := harness.settleOn("1002")
+	removedNone(t, seen, "after a mark from a writer that leaves no completion")
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{lookupUnconfirmed: 1}) {
+		t.Fatalf("lookups of the round that found 1002 absent = %v, want one that came to %s", lookups, lookupUnconfirmed)
+	}
+	for minute := 1; minute <= 3; minute++ {
+		harness.clock = began.Add(time.Duration(minute) * time.Minute)
+		harness.signal(harness.clock)
+		_, seen, _ := harness.settleOn("1002")
+		removedNone(t, seen, "as the writer's signal moves without a completion")
+	}
+
+	harness.clock = absentSince.Add(controlplane.AbsenceGracePeriod)
+	gone, _, endRounds := harness.settleOn("1002")
+	if plans := harness.publishedPlans(gone.Publication); !reflect.DeepEqual(plans, []string{"1001"}) {
+		t.Fatalf("plans at the grace's end = %v, want only 1001", plans)
+	}
+	if !reflect.DeepEqual(endRounds[0].Removals, []controlplane.StrategyRemoval{{StrategyID: "1002", Cause: controlplane.RemovalCauseGraceExpired}}) {
+		t.Fatalf("removals at the grace's end = %+v, want 1002 for its grace", endRounds[0].Removals)
+	}
+}
+
+// The mark's departed_at and the start of the writer's next round can be
+// read off two of the writer's processes, two clocks. A completion less than
+// two seconds after the mark is not taken for a later round; one two seconds
+// after is.
+func TestARoundWithinTheClockMarginOfTheMarkDoesNotConfirmIt(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		after  time.Duration
+		lookup string
+		plans  []string
+	}{
+		{name: "one second after the mark", after: time.Second, lookup: lookupUnconfirmed, plans: []string{"1001", "1002"}},
+		{name: "two seconds after the mark", after: 2 * time.Second, lookup: controlplane.DepartedMarkRemoved, plans: []string{"1001"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newDepartedHarness(t)
+			harness.settleOn("1002")
+			harness.clock = harness.clock.Add(time.Minute)
+			departed := harness.markedAndDropped(harness.clock)
+			harness.refreshed(departed.Add(tc.after))
+			settled, _, rounds := harness.settleOn("1002")
+			if plans := harness.publishedPlans(settled.Publication); !reflect.DeepEqual(plans, tc.plans) {
+				t.Fatalf("plans = %v, want %v", plans, tc.plans)
+			}
+			if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{tc.lookup: 1}) {
+				t.Fatalf("lookups = %v, want one that came to %s", lookups, tc.lookup)
+			}
+		})
+	}
+}
+
+// A read of the writer's round completion that fails tells nothing of a
+// round after the mark: the marks that waited on it wait on, counted
+// read_failed, and their absences serve the grace.
+func TestAFailedReadOfTheWritersRoundCompletionLeavesTheMarkToTheGrace(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+	harness.clock = harness.clock.Add(time.Minute)
+	harness.markedAndDropped(harness.clock)
+	if err := harness.client.Del(harness.ctx, strategyRefreshedAtKey).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := harness.client.HSet(harness.ctx, strategyRefreshedAtKey, "not", "a second").Err(); err != nil {
+		t.Fatal(err)
+	}
+	graced, seen, rounds := harness.settleOn("1002")
+	if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+		t.Fatalf("plans with the writer's round completion unreadable = %v, want 1002 kept under the grace", plans)
+	}
+	removedNone(t, seen, "with the writer's round completion unreadable")
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{controlplane.DepartedMarkReadFailed: 1}) {
+		t.Fatalf("lookups with the writer's round completion unreadable = %v, want one that came to read_failed", lookups)
 	}
 }

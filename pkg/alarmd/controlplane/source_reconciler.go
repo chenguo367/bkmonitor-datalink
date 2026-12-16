@@ -662,7 +662,7 @@ func (reconciler *SourceReconciler) Refresh(
 	catalog, err := BuildCatalog(ctx, BuildRequest{
 		Strategies: cycle.strategies, Planner: planner, LastGood: current, PreviousDispositions: previousDispositions,
 		Now: reconciler.now(), WriterHoldsLastGood: holdsLastGood,
-		DepartedMarks: marks.marks, ListedUnder: reconciler.listedUnder,
+		DepartedMarks: marks.marks, StrategyRefreshedAt: marks.refreshedAt, ListedUnder: reconciler.listedUnder,
 		OutputProtocol: reconciler.outputProtocol, TargetSources: reconciler.targetSources, Cache: reconciler.candidates,
 		NoDataPolicy: policy, MultiDetect: multiDetect, Realtime: realtime,
 	})
