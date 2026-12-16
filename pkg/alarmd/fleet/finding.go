@@ -754,6 +754,9 @@ var codeChecks = map[string]verdict{
 	"INPUT_SLICE_VALUE_CONCENTRATED": lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_LEAVES_EXHAUSTED":   lands(CheckPlanUnevaluable),
 	"INPUT_SLICE_QUERY_TOO_LONG":     lands(CheckPlanUnevaluable),
+	// Not a defect: the strategy reads its source's raw series under an agg_dimension that does not name them - a
+	// REAL_TIME item grouped by pod, a pod of 26 series - and its owner chooses the dimension (016 B12 section 8).
+	"UNAGGREGATED_IDENTITY_NOT_UNIQUE": lands(CheckPlanUnevaluable),
 	// A supplement whose kept read did not hold the Slot's planned query.
 	// Supplements never reach the tracker, so this records the decision:
 	// a defect until why the planned digest differed from the kept one is

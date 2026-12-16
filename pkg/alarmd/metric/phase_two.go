@@ -235,6 +235,8 @@ type phaseTwoMetrics struct {
 	realtimePieceCrossBehind        prometheus.Counter
 	saltSwitchoverReads             *prometheus.CounterVec
 	saltSwitchoverRounds            *prometheus.CounterVec
+	sourceStrategiesRemoved         *prometheus.CounterVec
+	sourceDepartedMarkLookups       *prometheus.CounterVec
 	realtimePieceCrossConfirmations *prometheus.CounterVec
 	realtimePieceConsumedReads      *prometheus.CounterVec
 	multiDetectUndecided            *prometheus.CounterVec
@@ -2170,6 +2172,20 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, result := range saltswitch.RoundResults() {
 		metrics.saltSwitchoverRounds.WithLabelValues(result)
 	}
+	metrics.sourceStrategiesRemoved = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "source_strategies_removed_total",
+		Help: "Strategies the control Leader's publications took out of the Catalog for being absent from the strategy list, by what took each out: cause=departed_mark (the list's writer marked it disabled or deleted under <prefix>.departed_strategies, no earlier than the change signal of the last read that listed it: out on the round that read the mark, REMOVED with reason DEPARTED_MARK), grace_expired (absent for the whole removal grace, ten minutes, under a writer that makes no publication statement) or writer_statement (absent from a list its writer states it holds the last good document for: out at once). Counted on the round that published the removal; the source_withheld line names each strategy with its reason.",
+	}, []string{"cause"})
+	for _, cause := range controlplane.StrategyRemovalCauses() {
+		metrics.sourceStrategiesRemoved.WithLabelValues(cause)
+	}
+	metrics.sourceDepartedMarkLookups = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "source_departed_mark_lookups_total",
+		Help: "Lookups of an absent strategy's departure mark by the control Leader's source rounds, one per absent strategy per round that asked, by what each came to: result=removed (a mark that ends its removal grace), none (no mark), stale (a mark written before the last listing the strategy left: an earlier departure it came back from), unlisted (a mark, but the listing it left is not known - first found absent on a term's first read), invalid (a mark that does not decode) or read_failed (the read of the marks failed). All but removed leave the strategy to the grace. Asked only for strategies absent from the list, field by field, and never under a writer's publication statement: a round with nothing absent asks nothing.",
+	}, []string{"result"})
+	for _, result := range controlplane.DepartedMarkLookupResults() {
+		metrics.sourceDepartedMarkLookups.WithLabelValues(result)
+	}
 	metrics.realtimePieceCrossBehind = prometheus.NewCounter(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_piece_cross_behind_total",
 		Help: "Rounds of piece 0 of a split no-data Plan that judged a period two or more periods behind the latest round some piece of its split had written (016 B9 section 6.2): such a piece may have lost a group twice since the period, and keeps the latest gap alone, so a group away in both gaps is read as seen in the period - an absence missed, never one said falsely. Counted where piece 0 read the pieces' memories by name; the rounds are judged as any other.",
@@ -2970,7 +2986,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.sourceStrategiesRemoved, m.sourceDepartedMarkLookups, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
 		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
@@ -4312,6 +4328,25 @@ func (r *Recorder) ObserveSaltSwitchoverRound(result string) {
 		return
 	}
 	r.phaseTwo.saltSwitchoverRounds.WithLabelValues(result).Inc()
+}
+
+// ObserveSourceStrategyRemoved counts a strategy a publication took out for being absent, by what took it out
+// (controlplane.StrategyRemovalCauses); a cause outside them is not counted.
+func (r *Recorder) ObserveSourceStrategyRemoved(cause string) {
+	if r == nil || r.phaseTwo.sourceStrategiesRemoved == nil || !slices.Contains(controlplane.StrategyRemovalCauses(), cause) {
+		return
+	}
+	r.phaseTwo.sourceStrategiesRemoved.WithLabelValues(cause).Inc()
+}
+
+// ObserveSourceDepartedMarkLookups adds a round's lookups of absent strategies' departure marks that came to result
+// (controlplane.DepartedMarkLookupResults); a result outside them, or a count below one, is not counted.
+func (r *Recorder) ObserveSourceDepartedMarkLookups(result string, count int) {
+	if r == nil || r.phaseTwo.sourceDepartedMarkLookups == nil || count < 1 ||
+		!slices.Contains(controlplane.DepartedMarkLookupResults(), result) {
+		return
+	}
+	r.phaseTwo.sourceDepartedMarkLookups.WithLabelValues(result).Add(float64(count))
 }
 
 // ObserveCrossPieceBehind counts a round of piece 0 that judged a period two or more behind the latest round some piece

@@ -335,6 +335,13 @@ const (
 	ReasonInputSliceValueConcentrated = "INPUT_SLICE_VALUE_CONCENTRATED"
 	ReasonInputSliceLeavesExhausted   = "INPUT_SLICE_LEAVES_EXHAUSTED"
 	ReasonInputSliceQueryTooLong      = "INPUT_SLICE_QUERY_TOO_LONG"
+	// ReasonUnaggregatedIdentityNotUnique names a Slot whose raw read met two
+	// raw series of one identity (execution.UnaggregatedIdentity): a
+	// REAL_TIME item, or one of no agg_method, grouped by an agg_dimension
+	// that does not name its series - a pod of 26 series. The strategy's
+	// shape: refused every round until its agg_dimension changes, the
+	// identity and the counts in the failure's detail (016 B12 section 8).
+	ReasonUnaggregatedIdentityNotUnique = "UNAGGREGATED_IDENTITY_NOT_UNIQUE"
 	// ReasonReadAheadContextEnded names a Slot that took on a slice read
 	// ahead whose read then ended with its context ended: its series were
 	// the Slot's already, and what came after them may be missing, so the

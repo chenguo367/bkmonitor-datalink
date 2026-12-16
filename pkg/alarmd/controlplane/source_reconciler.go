@@ -153,6 +153,16 @@ type SourceRefreshResult struct {
 	// series hash and why (RealtimeSaltMode, 016 section 4): set as
 	// PieceSplits is.
 	SaltModes []RealtimeSaltMode
+	// Removals are the strategies this round's publication took out, each
+	// with what took it out (StrategyRemoval): set on a round that published,
+	// the only round a removal happens on. A round that publishes nothing
+	// new removed nothing.
+	Removals []StrategyRemoval
+	// DepartedMarkLookups is how many lookups of an absent strategy's
+	// departure mark this round made, by what each came to
+	// (DepartedMarkLookupResults): set on every round that returned. A round
+	// with no absence, and one under the writer's statement, makes none.
+	DepartedMarkLookups map[string]int
 }
 
 // sourceRoundMemory is what this reconciler last read from the source, kept
@@ -314,6 +324,13 @@ type SourceReconciler struct {
 	// can supply that identity once the strategy is gone; see
 	// DepartedStrategy.
 	departed *departedMemory
+	// listedUnder is, for each strategy an observation of this term listed
+	// and a later one did not, the change signal of the last observation
+	// that listed it (noteUnlisted): what a newly absent strategy's
+	// PENDING_REMOVAL carries as ObjectDisposition.ListedUnder. Round-owned.
+	// A round that returns clears it, the Catalog it stood on carrying the
+	// entries on, and a new term starts it over.
+	listedUnder map[string]int64
 }
 
 // ConfigureClock sets the clock the reconciler paces its periodic full reads
@@ -482,7 +499,11 @@ func (reconciler *SourceReconciler) Refresh(
 	if reconciler.steppedDown.Swap(false) {
 		reconciler.reusable = nil
 		reconciler.realtimeRoutes = nil
+		reconciler.listedUnder = nil
 	}
+	// The observation before this round's, for the listing a strategy this
+	// round finds newly absent left (noteUnlisted).
+	previous := reconciler.memory.Load()
 	// Every outcome of a round that built a Catalog reports how it was built
 	// and how its source was read; both are filled at the end rather than
 	// copied into each return. A round that fails leaves its observation
@@ -497,12 +518,23 @@ func (reconciler *SourceReconciler) Refresh(
 	var reuseNext *reusableRound
 	// latest is the publication that was latest when the round began.
 	var latest *PublishedSnapshot
+	// What the round asked of the writer's departure marks, and the
+	// strategies the Catalog it built took out.
+	var marks departedMarkRound
+	var removals []StrategyRemoval
 	defer func() {
 		if err != nil {
 			reconciler.unsettle()
 			reconciler.reusable = nil
 			return
 		}
+		result.DepartedMarkLookups = marks.lookups
+		if result.Status == SourceRefreshPublished {
+			result.Removals = removals
+		}
+		// The Catalog this round stood on carries the listings on its
+		// PENDING_REMOVAL dispositions from here on.
+		reconciler.listedUnder = nil
 		if latest != nil {
 			result.Latest = latest.Publication
 		}
@@ -531,6 +563,12 @@ func (reconciler *SourceReconciler) Refresh(
 	if err != nil {
 		return SourceRefreshResult{}, err
 	}
+	if read.mode == SourceReadFull {
+		reconciler.noteUnlisted(previous, cycle)
+	}
+	// The writer's statement, made for this observation: under it an absence
+	// is a removal already, and no departure mark is read.
+	holdsLastGood := reconciler.memory.Load().holdsLastGood
 	policy := reconciler.effectiveNoDataPolicy()
 	multiDetect := reconciler.effectiveMultiDetect(ctx)
 	roundKey, err := catalogRoundKey(planner, reconciler.outputProtocol, reconciler.targetSources, policy)
@@ -564,7 +602,21 @@ func (reconciler *SourceReconciler) Refresh(
 	// the same one. The publication step is the one an UNCHANGED round always
 	// takes - the activation's objects renewed, the audit written - so the
 	// round does everything but rebuild. See reusableFor.
-	if reuse := reconciler.reusableFor(read, roundKey, reconciler.now()); reuse != nil {
+	//
+	// Except that the writer's departure mark is read as well, and the
+	// previous round may have kept a strategy under the grace that a mark
+	// written since ends: then the round builds. Only a round standing on
+	// absences reads a mark, and only theirs.
+	reuse := reconciler.reusableFor(read, roundKey, reconciler.now())
+	if reuse != nil && !holdsLastGood {
+		if pending := pendingRemovals(reuse.catalog.Dispositions); len(pending) > 0 {
+			marks.read(ctx, source, pending)
+			if marks.endsAnyGrace(pending) {
+				reuse = nil
+			}
+		}
+	}
+	if reuse != nil {
 		activation, activationErr := reconciler.repository.LoadActivationHead(ctx)
 		if activationErr == nil && activation.Current.SnapshotRevision == reuse.catalog.SnapshotRevision {
 			build, reuseNext, latest = SourceRefreshReused, reuse, reuse.current
@@ -599,18 +651,25 @@ func (reconciler *SourceReconciler) Refresh(
 	if audit != nil {
 		previousDispositions = audit.Dispositions
 	}
+	// The marks of the strategies this round finds absent, those not asked
+	// for above: none when nothing is absent.
+	if !holdsLastGood {
+		marks.read(ctx, source, absences(current, cycle, previousDispositions, reconciler.listedUnder))
+	}
 	// The observation is never nil here: observe stored this round's or
 	// returned the stored one, and ForgetTerm, the only other writer that
 	// clears it, runs on this same loop, never inside a round.
 	catalog, err := BuildCatalog(ctx, BuildRequest{
 		Strategies: cycle.strategies, Planner: planner, LastGood: current, PreviousDispositions: previousDispositions,
-		Now: reconciler.now(), WriterHoldsLastGood: reconciler.memory.Load().holdsLastGood,
+		Now: reconciler.now(), WriterHoldsLastGood: holdsLastGood,
+		DepartedMarks: marks.marks, ListedUnder: reconciler.listedUnder,
 		OutputProtocol: reconciler.outputProtocol, TargetSources: reconciler.targetSources, Cache: reconciler.candidates,
 		NoDataPolicy: policy, MultiDetect: multiDetect, Realtime: realtime,
 	})
 	if err != nil {
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
 	}
+	removals = catalog.removals
 	retainedStaleRevisions = catalog.RetainedStaleRevisions
 	catalog, err = retainRuntimeExecutableCatalog(ctx, catalog, current, reconciler.compiler, reconciler.stateSemantics)
 	if err != nil {

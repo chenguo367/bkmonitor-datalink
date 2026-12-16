@@ -510,6 +510,60 @@ func (source *LegacyRedisStrategySource) DepartedMark(ctx context.Context, id st
 	return mark, true, nil
 }
 
+// departedMarkHMGetChunk bounds one HMGET of DepartedMarksOf, for the same
+// reason legacyStrategyMGetChunk bounds an MGET: a writer that lost
+// thousands of strategies at once is asked in pieces, not in one reply.
+const departedMarkHMGetChunk = 500
+
+type legacyRedisHashFieldsReader interface {
+	HMGet(context.Context, string, ...string) *redis.SliceCmd
+}
+
+// DepartedMarksOf reads the marks of the given strategies and of no other:
+// one HMGET of their fields per departedMarkHMGetChunk ids, and no command at
+// all for no ids. It returns the marks found, by id, and the ids whose field
+// holds a value that does not decode under the contract (decodeDepartedMark):
+// those are no mark, and said so rather than guessed. An id without a field
+// is in neither. A failed read is an error, and the caller decides on no
+// marks; a reply that does not answer field for field is one.
+func (source *LegacyRedisStrategySource) DepartedMarksOf(ctx context.Context, ids []string) (map[string]DepartedMark, []string, error) {
+	if source == nil || source.client == nil {
+		return nil, nil, errors.New("alarmd controlplane: legacy Redis strategy source is required")
+	}
+	marks := map[string]DepartedMark{}
+	if len(ids) == 0 {
+		return marks, nil, nil
+	}
+	reader, ok := source.client.(legacyRedisHashFieldsReader)
+	if !ok {
+		return nil, nil, ErrDepartedMarksUnsupported
+	}
+	var invalid []string
+	for start := 0; start < len(ids); start += departedMarkHMGetChunk {
+		chunk := ids[start:min(start+departedMarkHMGetChunk, len(ids))]
+		values, err := reader.HMGet(ctx, source.departedStrategiesKey, chunk...).Result()
+		if err != nil {
+			return nil, nil, fmt.Errorf("alarmd controlplane: read departed strategy marks: %w", err)
+		}
+		if len(values) != len(chunk) {
+			return nil, nil, fmt.Errorf("alarmd controlplane: read departed strategy marks: %d values for %d fields", len(values), len(chunk))
+		}
+		for offset, value := range values {
+			if value == nil {
+				continue
+			}
+			text, isText := value.(string)
+			mark, decoded := decodeDepartedMark(chunk[offset], text)
+			if !isText || !decoded {
+				invalid = append(invalid, chunk[offset])
+				continue
+			}
+			marks[chunk[offset]] = mark
+		}
+	}
+	return marks, invalid, nil
+}
+
 func decodeDepartedMark(id, value string) (DepartedMark, bool) {
 	if !CanonicalStrategyID(id) {
 		return DepartedMark{}, false

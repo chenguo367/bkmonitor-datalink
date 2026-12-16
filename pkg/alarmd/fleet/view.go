@@ -2465,6 +2465,13 @@ type RebalanceFacts struct {
 	// polled, detected as ever, and counted
 	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}.
 	RealtimeInput *RealtimeInputFacts `json:"realtime_input,omitempty"`
+	// SaltPieces is the same round's salt pieces gate (016 section 4): open
+	// while every ready worker declares salt-pieces.v1, the ready workers
+	// that do not by id. The source round, which splits a realtime group by
+	// salt, reads the same gate on its own read of the ready set, so the
+	// two may be a round apart; turning salt on for a table waits on it
+	// (rollout order, step 5).
+	SaltPieces *SaltPiecesFacts `json:"salt_pieces,omitempty"`
 	// SegmentSkip is the Leader's segment skip word for the page (014 B3
 	// stage 3), as the round's log line carries it.
 	SegmentSkip *observability.SegmentSkipFacts `json:"segment_skip,omitempty"`
@@ -2479,6 +2486,13 @@ type RealtimeInputFacts struct {
 	// to decode, or has let back after their hold to be read in process
 	// again (016 section 5.6, REALTIME_DECODE_FAILING), by cluster and topic.
 	DecodeFailing []RealtimeDecodeFailingFacts `json:"decode_failing,omitempty"`
+}
+
+// SaltPiecesFacts is the Leader's salt pieces gate for the page.
+type SaltPiecesFacts struct {
+	Admitted bool     `json:"admitted"`
+	Ready    int      `json:"ready"`
+	Unaware  []string `json:"unaware,omitempty"`
 }
 
 // RealtimeDecodeFailingFacts is a topic held to polling as failing to

@@ -691,6 +691,12 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		if facts.Field != "" {
 			attributes = append(attributes, slog.String("withheld_field", facts.Field))
 		}
+		if facts.Detail != "" {
+			attributes = append(attributes, slog.String("withheld_detail", facts.Detail))
+		}
+		if facts.AbsentSince > 0 {
+			attributes = append(attributes, slog.Int64("withheld_absent_since", facts.AbsentSince))
+		}
 		if facts.Dropped > 0 {
 			attributes = append(attributes, slog.Int("withheld_dropped", facts.Dropped))
 		}

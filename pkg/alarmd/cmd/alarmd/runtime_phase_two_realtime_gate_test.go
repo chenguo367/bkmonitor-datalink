@@ -89,7 +89,7 @@ func TestTheRealtimeInputGateIsOnTheFleetPage(t *testing.T) {
 	gate := ownership.RealtimeInputAdmission([]ownership.WorkerRegistration{
 		{WorkerID: "worker-new", Capabilities: []string{ownership.CapabilityRealtimeInput}}, {WorkerID: "worker-old"}})
 	runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{},
-		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, gate, observability.SegmentSkipFacts{},
+		scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, gate, ownership.CapabilityGate{}, observability.SegmentSkipFacts{},
 		scheduler.RoundSettlement{}, time.Now())
 	runtime.mu.Lock()
 	published := runtime.lastRebalance
@@ -98,6 +98,37 @@ func TestTheRealtimeInputGateIsOnTheFleetPage(t *testing.T) {
 	if published == nil || published.RealtimeInput == nil || published.RealtimeInput.Admitted != want.Admitted ||
 		published.RealtimeInput.Ready != want.Ready || !slices.Equal(published.RealtimeInput.Unaware, want.Unaware) {
 		t.Fatalf("published %+v, want the realtime input gate %+v", published, want)
+	}
+}
+
+// The round's salt pieces gate is on the fleet page beside the realtime input gate: open or not, the ready workers,
+// and the ones that do not declare salt-pieces.v1 by id - what turning salt on for a table waits on (016 section 4,
+// rollout order step 5). It is its own gate: a worker reading realtime input is not taken for one splitting by salt.
+func TestTheSaltPiecesGateIsOnTheFleetPage(t *testing.T) {
+	runtime := &productionPhaseTwoOwnership{dependencies: productionPhaseTwoOwnershipDependencies{Observer: observability.NopObserver{}}}
+	workers := []ownership.WorkerRegistration{
+		{WorkerID: "worker-new", Capabilities: []string{ownership.CapabilityRealtimeInput, ownership.CapabilitySaltPieces}},
+		{WorkerID: "worker-old", Capabilities: []string{ownership.CapabilityRealtimeInput}}}
+	publish := func(workers []ownership.WorkerRegistration) *fleet.RebalanceFacts {
+		runtime.observeRebalance(context.Background(), scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{},
+			scheduler.BytePlan{}, rebalanceOutcome{}, ownership.ShardSplitGate{}, ownership.RealtimeInputAdmission(workers),
+			ownership.SaltPiecesAdmission(workers), observability.SegmentSkipFacts{}, scheduler.RoundSettlement{}, time.Now())
+		runtime.mu.Lock()
+		defer runtime.mu.Unlock()
+		return runtime.lastRebalance
+	}
+	published := publish(workers)
+	if published == nil || published.SaltPieces == nil || published.SaltPieces.Admitted || published.SaltPieces.Ready != 2 ||
+		!slices.Equal(published.SaltPieces.Unaware, []string{"worker-old"}) {
+		t.Fatalf("published %+v, want the salt pieces gate closed on 2 ready, naming worker-old", published)
+	}
+	if !published.RealtimeInput.Admitted {
+		t.Fatalf("realtime input gate %+v, want it open: both workers read realtime input", published.RealtimeInput)
+	}
+	published = publish(workers[:1])
+	if published.SaltPieces == nil || !published.SaltPieces.Admitted || published.SaltPieces.Ready != 1 ||
+		len(published.SaltPieces.Unaware) != 0 {
+		t.Fatalf("a ready set that all declares it: %+v, want the gate open naming none", published.SaltPieces)
 	}
 }
 

@@ -2553,6 +2553,12 @@ Labels: `result`
 
 Strategies a source refresh round asked the compiler about, by whether they were compiled or taken from an earlier round's compilation of the same document; the two add up to the strategies of the round, and a round whose source did not change is all reused.
 
+## alarmd_source_departed_mark_lookups_total
+
+Labels: `result`
+
+Lookups of an absent strategy's departure mark by the control Leader's source rounds, one per absent strategy per round that asked, by what each came to: result=removed (a mark that ends its removal grace), none (no mark), stale (a mark written before the last listing the strategy left: an earlier departure it came back from), unlisted (a mark, but the listing it left is not known - first found absent on a term's first read), invalid (a mark that does not decode) or read_failed (the read of the marks failed). All but removed leave the strategy to the grace. Asked only for strategies absent from the list, field by field, and never under a writer's publication statement: a round with nothing absent asks nothing.
+
 ## alarmd_source_liveness_answers_evicted_total
 
 Source liveness answers dropped from the process's cache to keep a newer source's, the cache holding its bound of them (sourceliveness.MaxAnswers, 4096 sources): the oldest goes, the one whose window ends first. Its source is probed again when next asked. Above zero is more sources due at once than the cache holds.
@@ -2604,6 +2610,12 @@ Phase-two source refresh outcomes by fixed status.
 ## alarmd_source_strategies_read_total
 
 Strategy documents source refresh rounds asked the source for. A skipped round adds nothing; a full read adds the whole active set.
+
+## alarmd_source_strategies_removed_total
+
+Labels: `cause`
+
+Strategies the control Leader's publications took out of the Catalog for being absent from the strategy list, by what took each out: cause=departed_mark (the list's writer marked it disabled or deleted under <prefix>.departed_strategies, no earlier than the change signal of the last read that listed it: out on the round that read the mark, REMOVED with reason DEPARTED_MARK), grace_expired (absent for the whole removal grace, ten minutes, under a writer that makes no publication statement) or writer_statement (absent from a list its writer states it holds the last good document for: out at once). Counted on the round that published the removal; the source_withheld line names each strategy with its reason.
 
 ## alarmd_sre_actions_total
 

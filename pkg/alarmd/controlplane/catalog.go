@@ -132,6 +132,20 @@ type BuildRequest struct {
 	// round that finds it absent. Without it the strategy serves
 	// AbsenceGracePeriod first.
 	WriterHoldsLastGood bool
+	// DepartedMarks are the writer's marks (DepartedMark) of strategies this
+	// round found absent from the observed set, read for those alone; nil
+	// when none was read. Without the writer's statement, an absent strategy
+	// whose mark was written no earlier than the change signal of the last
+	// observation that listed it (ObjectDisposition.ListedUnder) leaves on
+	// this round, DEPARTED_MARK, instead of serving AbsenceGracePeriod: the
+	// mark is the writer's word that it took the strategy out because the
+	// strategy was disabled or deleted, and not by mistake.
+	DepartedMarks map[string]DepartedMark
+	// ListedUnder is, for a strategy the observation before this one listed
+	// and this one does not, that observation's change signal: the writer's
+	// last_updated, in Unix seconds. A strategy already under the grace
+	// carries its own on its PENDING_REMOVAL.
+	ListedUnder map[string]int64
 	// MultiDetect is whether this round admits the Plans of items detected
 	// over several inputs. The zero value admits none.
 	MultiDetect MultiDetectAdmission
@@ -517,6 +531,19 @@ type ObjectDisposition struct {
 	// was a period - which the next build reads as absent since now, so a
 	// rollout can only lengthen a grace, never cut one short.
 	AbsentSince int64 `json:",omitempty"`
+	// ListedUnder is, on a PENDING_REMOVAL and on the REMOVED a departure
+	// mark ends it with (DEPARTED_MARK), the writer's change signal - its
+	// <prefix>.last_updated, Unix seconds on the writer's clock - of the last
+	// observation that still listed the strategy. A mark written no earlier
+	// is about this departure; one written before is left over from an
+	// earlier one the strategy came back from, and does not end the grace
+	// (departedMarkEndsGrace, which says why the writer's own invariant is
+	// the first guard and this the second, and what a skew between the
+	// writer's processes costs). Zero when it is not known - a strategy first found absent on a term's
+	// first observation, under a writer without a change signal, or by a
+	// build before the field - and then no mark ends the grace. Omitted when
+	// zero, so an audit without it keeps its bytes.
+	ListedUnder int64 `json:",omitempty"`
 }
 
 type Catalog struct {
@@ -524,6 +551,9 @@ type Catalog struct {
 	SnapshotRevision execution.SnapshotRevision
 	QueryGroups      []QueryGroup
 	Dispositions     []ObjectDisposition
+	// removals are the strategies this build took out of the Catalog, each
+	// with what took it out (StrategyRemoval).
+	removals []StrategyRemoval
 	// realtimeMissingAt is the earliest a REAL_TIME item polled as pending
 	// turns missing, zero when none is pending: a round that would reuse
 	// this Catalog past it builds instead, so the note moves on time.
@@ -878,7 +908,10 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// moment it was first found absent travels on the disposition, so every
 	// round of the grace publishes the same audit and the rounds inside it
 	// are UNCHANGED; a removal that served no grace carries no moment.
+	// Without the statement, the writer's departure mark ends the grace on
+	// the round it is read (departedMarkEndsGrace).
 	absentSince := indexAbsentSince(request.PreviousDispositions)
+	listedUnder := indexListedUnder(request.PreviousDispositions)
 	// An active set read whole and empty is a list like any other, and every
 	// strategy is absent from it. It used to be held without a time bound as
 	// a source that had lost its content; a store that lost the list answers
@@ -897,14 +930,27 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 				removed.AbsentSince = since
 			}
 			catalog.Dispositions = append(catalog.Dispositions, removed)
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseWriterStatement})
 			continue
 		}
+		listed := listedUnder[sourceID]
 		if !graced {
-			since = now.Unix()
+			since, listed = now.Unix(), request.ListedUnder[sourceID]
+		}
+		if mark, found := request.DepartedMarks[sourceID]; found && departedMarkEndsGrace(mark, listed) {
+			removed := ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY", Disposition: DispositionRemoved,
+				Reason: ReasonDepartedMark, Detail: departedMarkDetail(mark, listed), ListedUnder: listed}
+			if graced {
+				removed.AbsentSince = since
+			}
+			catalog.Dispositions = append(catalog.Dispositions, removed)
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseDepartedMark})
+			continue
 		}
 		if now.Unix()-since >= int64(AbsenceGracePeriod/time.Second) {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY",
 				Disposition: DispositionRemoved, Reason: "ABSENT_FROM_ACTIVE_SET", AbsentSince: since})
+			catalog.removals = append(catalog.removals, StrategyRemoval{StrategyID: sourceID, Cause: RemovalCauseGraceExpired})
 			continue
 		}
 		retained, err := retainLastGood(sourceID, nil)
@@ -913,9 +959,10 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		}
 		if retained {
 			catalog.Dispositions = append(catalog.Dispositions, ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY",
-				Disposition: DispositionPendingRemoval, Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: since})
+				Disposition: DispositionPendingRemoval, Reason: "REMOVED_FROM_ACTIVE_SET", AbsentSince: since, ListedUnder: listed})
 		}
 	}
+	sort.Slice(catalog.removals, func(i, j int) bool { return catalog.removals[i].StrategyID < catalog.removals[j].StrategyID })
 
 	for _, group := range groups {
 		sort.Slice(group.Plans, func(i, j int) bool { return lessPlanIdentity(group.Plans[i].Identity, group.Plans[j].Identity) })

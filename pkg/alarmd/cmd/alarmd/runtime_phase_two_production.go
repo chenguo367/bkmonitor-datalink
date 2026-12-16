@@ -620,6 +620,7 @@ func (runtime *productionPhaseTwoControl) refresh(
 	}
 	runtime.observeRealtimeSwitches(ctx, result.RealtimeSwitches)
 	runtime.observeRealtimePieceSplits(ctx, result.PieceSplits)
+	observeSourceDepartures(runtime.dependencies.Recorder, result)
 	if result.Status == controlplane.SourceRefreshPublished {
 		runtime.observeRealtimeSaltModes(result.SaltModes)
 	}
@@ -1835,6 +1836,9 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	shardGate := ownership.ShardSplitAdmission(workers)
 	// The realtime input gate on the same ready set, for the page (016 B7).
 	realtimeGate := ownership.RealtimeInputAdmission(workers)
+	// The salt pieces gate on the same ready set, for the page (016 section 4):
+	// turning salt on for a table waits until it is open.
+	saltGate := ownership.SaltPiecesAdmission(workers)
 	// The segment skip word, restated on the records the round settled
 	// before any move: a move leaves the word as it is.
 	// A record the round restates after reading it - its segment skip word -
@@ -1862,7 +1866,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 		owners[move.QueryGroup] = move.To
 	}
 	if err != nil {
-		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
+		runtime.observeRebalance(ctx, scheduler.RebalancePlan{Owned: map[string]int{}}, rebalanceOutcome{}, bytePlan, byteOutcome, shardGate, realtimeGate, saltGate, skip, settlement, at)
 		return err
 	}
 	round.done(fleet.LeaderRoundStageByteMoves)
@@ -1877,7 +1881,7 @@ func (runtime *productionPhaseTwoOwnership) PublishAssignments(
 	for _, move := range outcome.applied {
 		owners[move.QueryGroup] = move.To
 	}
-	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, realtimeGate, skip, settlement, at)
+	runtime.observeRebalance(ctx, plan, outcome, bytePlan, byteOutcome, shardGate, realtimeGate, saltGate, skip, settlement, at)
 	if err != nil {
 		return err
 	}
@@ -2248,6 +2252,7 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	byteOutcome rebalanceOutcome,
 	shardGate ownership.ShardSplitGate,
 	realtimeGate ownership.CapabilityGate,
+	saltGate ownership.CapabilityGate,
 	skip observability.SegmentSkipFacts,
 	settlement scheduler.RoundSettlement,
 	at time.Time,
@@ -2313,6 +2318,8 @@ func (runtime *productionPhaseTwoOwnership) observeRebalance(
 	published.ShardAware = &fleet.ShardAwareFacts{Ready: shardGate.Ready, Unaware: shardGate.Unaware}
 	published.RealtimeInput = &fleet.RealtimeInputFacts{Admitted: realtimeGate.Admitted, Ready: realtimeGate.Ready,
 		Unaware: append([]string(nil), realtimeGate.Unaware...), DecodeFailing: runtime.dependencies.ReadyWorkers.decodeFailingFacts()}
+	published.SaltPieces = &fleet.SaltPiecesFacts{Admitted: saltGate.Admitted, Ready: saltGate.Ready,
+		Unaware: append([]string(nil), saltGate.Unaware...)}
 	published.SegmentSkip = facts.SegmentSkip
 	runtime.mu.Lock()
 	runtime.lastRebalance = published

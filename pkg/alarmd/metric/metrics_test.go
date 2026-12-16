@@ -232,8 +232,8 @@ func TestEverySlotCompletedReasonIsACellFromTheStart(t *testing.T) {
 			t.Errorf("scrape lacks %s", line)
 		}
 	}
-	if len(want) != 136 || len(slotReasonCells()) != len(want) {
-		t.Fatalf("slot_completed reason cells = %d (built %d), want 136: three words and the catalogue's 133",
+	if len(want) != 137 || len(slotReasonCells()) != len(want) {
+		t.Fatalf("slot_completed reason cells = %d (built %d), want 137: three words and the catalogue's 134",
 			len(want), len(slotReasonCells()))
 	}
 }
@@ -981,6 +981,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_piece_cross_behind_total"):        1,
 		fqName("salt_switchover_reads_total"):              len(saltswitch.ReadResults()),
 		fqName("salt_switchover_rounds_total"):             len(saltswitch.RoundResults()),
+		fqName("source_strategies_removed_total"):          len(controlplane.StrategyRemovalCauses()),
+		fqName("source_departed_mark_lookups_total"):       len(controlplane.DepartedMarkLookupResults()),
 		fqName("rebalance_byte_unread_groups"):             1,
 		fqName("placement_unfit_total"):                    1,
 		fqName("state_series_held"):                        1,

@@ -226,6 +226,8 @@ var failureFacets = map[string]facets{
 	"INPUT_SLICE_VALUE_CONCENTRATED": {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_LEAVES_EXHAUSTED":   {StageEvaluate, ClassCapacity, DependencyNone},
 	"INPUT_SLICE_QUERY_TOO_LONG":     {StageEvaluate, ClassCapacity, DependencyNone},
+	// The strategy's shape, read where the worker met it: a raw read's two series of one identity (016 B12 section 8).
+	"UNAGGREGATED_IDENTITY_NOT_UNIQUE": {StageEvaluate, ClassConfig, DependencyNone},
 	// A supplement planned a query its kept read did not hold: the query
 	// stage, as this deployment's own contract between plan and read.
 	"SUPPLEMENT_KEPT_READ_ABSENT": {StageQuery, ClassContract, DependencyNone},
