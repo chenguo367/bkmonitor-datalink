@@ -48,6 +48,9 @@ const (
 	codeStreamedNamedInputFoldInvalid     = "STREAMED_NAMED_INPUT_FOLD_INVALID"
 	codeEvaluationFailed                  = "EVALUATION_FAILED"
 	codeEvaluationResultInvalid           = "EVALUATION_RESULT_INVALID"
+	// codeUnaggregatedIdentityNotUnique is a raw read (DataRequirement.UnaggregatedIdentity) that met two raw series of
+	// one identity: the strategy's agg_dimension does not name its series (016 B12 section 8).
+	codeUnaggregatedIdentityNotUnique = "UNAGGREGATED_IDENTITY_NOT_UNIQUE"
 )
 
 // contractCodes are the codes above: a query refused by one of them takes it
@@ -62,7 +65,7 @@ var contractCodes = []string{
 	codeRequirementQueryAmbiguous, codeRequirementQueryMissing, codeSeriesBeforeBegin, codeSeriesBatchInvalid,
 	codeSeriesBatchNotSingleSeries, codeSeriesBindingOutsideRequirements, codeSeriesBindingDuplicate, codeSeriesBindingMismatch,
 	codeSeriesRecordOutsideWindow, codeStreamedNamedInputDuplicate, codeStreamedNamedInputFoldInvalid, codeEvaluationFailed,
-	codeEvaluationResultInvalid,
+	codeEvaluationResultInvalid, codeUnaggregatedIdentityNotUnique,
 }
 
 var contractCodeSet = func() map[string]bool {
@@ -96,6 +99,19 @@ func wrapCompletionContractError(code string, err error) error {
 
 func namedInputError(code, text string) error {
 	return &queryContractError{category: observability.QueryFailureCategoryNamedInput, code: code, err: errors.New(text)}
+}
+
+// detailedQueryContractError is a contract refusal that says more than its code in the bounded detail grammar, which
+// the query_completed line keeps when its free text is gone.
+type detailedQueryContractError struct {
+	*queryContractError
+	detail string
+}
+
+func (e *detailedQueryContractError) QueryFailureDetail() string { return e.detail }
+
+func namedInputDetailError(code, detail, text string) error {
+	return &detailedQueryContractError{queryContractError: namedInputError(code, text).(*queryContractError), detail: detail}
 }
 
 func wrapNamedInputError(code string, err error) error {

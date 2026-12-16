@@ -2911,6 +2911,9 @@ func eventCountProviderLeads(query execution.QueryPlanFacts, duePlans []executio
 func countPrimary(requirement *execution.DataRequirement, facts execution.QueryPlanFacts, duePlans []execution.DuePlan) {
 	requirement.UnfilledCounts = execution.ReadsUnfilledCounts(facts)
 	requirement.ZeroIsNoObservation = execution.ZeroCountIsNoObservation(facts)
+	// Not a count word, read off the same query here for the same reason: a template-bound primary is the threshold's
+	// in what it reads (016 B12 section 8).
+	requirement.UnaggregatedIdentity = execution.UnaggregatedIdentity(facts)
 	requirement.ValueFiltered = readsValueFilter(facts)
 	if !execution.ReadsEventCountOnly(facts) || requirement.StepMillis <= 0 {
 		return
@@ -3082,10 +3085,11 @@ func (runtime *RedisCatalogRuntime) primaryRequirements(
 				return nil, err
 			}
 			requirement = &execution.DataRequirement{RequirementID: execution.RequirementID(identity), ProviderLeadSeconds: lead,
-				UnfilledCounts:      execution.ReadsUnfilledCounts(group.QueryPlan),
-				ZeroIsNoObservation: execution.ZeroCountIsNoObservation(group.QueryPlan),
-				ValueFiltered:       readsValueFilter(group.QueryPlan),
-				DatasetName:         execution.DatasetName("primary:" + identity), Role: execution.InputRolePrimary,
+				UnfilledCounts:       execution.ReadsUnfilledCounts(group.QueryPlan),
+				ZeroIsNoObservation:  execution.ZeroCountIsNoObservation(group.QueryPlan),
+				UnaggregatedIdentity: execution.UnaggregatedIdentity(group.QueryPlan),
+				ValueFiltered:        readsValueFilter(group.QueryPlan),
+				DatasetName:          execution.DatasetName("primary:" + identity), Role: execution.InputRolePrimary,
 				LogicalQueryRef: execution.LogicalQueryRef(group.QueryPlan.QueryRevision),
 				RelativeWindow:  execution.RelativeQueryWindow{StartOffsetSeconds: -group.QueryPlan.QueryDelaySeconds - window, EndOffsetSeconds: -group.QueryPlan.QueryDelaySeconds, HalfOpen: true},
 				StepMillis:      group.QueryPlan.StepMillis, AlignmentMillis: group.QueryPlan.AlignmentMillis,

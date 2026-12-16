@@ -67,6 +67,17 @@ type ActiveSetDigestSource interface {
 	ActiveStrategyIDsWithDigest(context.Context) ([]string, string, error)
 }
 
+// DepartedMarkSource is a StrategySource whose writer marks a strategy it
+// took out of the active set because the strategy was disabled or deleted
+// (DepartedMark). A reconciler asks for the marks of a round's absences only,
+// and only when the writer makes no statement that it holds the last good
+// document (SourceChangeSignal.HoldsLastGoodFor): under the statement an
+// absence is a removal already. DepartedMarksOf returns the marks found, by
+// id, the ids whose mark does not decode, and an error when the read fails.
+type DepartedMarkSource interface {
+	DepartedMarksOf(context.Context, []string) (map[string]DepartedMark, []string, error)
+}
+
 type StableObservation struct {
 	ObservationID string
 	Strategies    []SourceStrategy

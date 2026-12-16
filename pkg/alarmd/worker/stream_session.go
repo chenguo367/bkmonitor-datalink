@@ -32,6 +32,16 @@ type streamedExecution struct {
 	*slotStream
 
 	streamed map[streamedInputKey]streamedInput
+	// unaggregatedSeen is, per identity, how many raw series this read of a
+	// primary reading its source's raw series under an identity of its own
+	// (DataRequirement.UnaggregatedIdentity) met, counted from the second:
+	// the read goes to its end and is refused at its completion
+	// UNAGGREGATED_IDENTITY_NOT_UNIQUE (016 B12 section 8). One entry per
+	// identity, each already a series of the read, so the series budget
+	// bounds it. unaggregatedFields are the identity's fields, as the first
+	// such requirement names them.
+	unaggregatedSeen   map[execution.SeriesIdentityDigest]int
+	unaggregatedFields []string
 	// shared is what the streamed bindings share with every series of their
 	// query, each kept once (streamedInput).
 	shared sharedBindings
@@ -1069,6 +1079,14 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if err != nil {
 		return fmt.Errorf("alarmd worker: invalid series batch: %w", err)
 	}
+	// Another raw series of an identity already read, for a primary reading its
+	// source's raw series under an identity of its own: counted and let go
+	// before it is charged, held or kept, the read's delivery still its own.
+	// The read is refused at its completion (016 B12 section 8).
+	if identity, again := stream.unaggregatedAgain(series, batch); again {
+		stream.countUnaggregated(series, identity)
+		return stream.accumulateDelivery(batch)
+	}
 	retained := streamedRetainedSize(batch)
 	// An overlay is kept until the series is evaluated, and charged as it is
 	// kept; a series without one is charged nothing more.
@@ -1144,21 +1162,101 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 			seriesByPlan[series] = struct{}{}
 		}
 	}
-	merged := false
+	return stream.accumulateDelivery(batch)
+}
+
+// accumulateDelivery adds a batch's delivery to its physical query's, which
+// the completion is validated against.
+func (stream *streamedExecution) accumulateDelivery(batch execution.SeriesExecutionBatch) error {
 	for index := range stream.delivered {
 		if stream.delivered[index].PhysicalQuery == batch.PhysicalQuery {
+			var err error
 			stream.delivered[index], err = execution.AccumulateSeriesDelivery(stream.delivered[index], batch.Delivery)
 			if err != nil {
 				return fmt.Errorf("alarmd worker: accumulate series delivery: %w", err)
 			}
-			merged = true
-			break
+			return nil
 		}
 	}
-	if !merged {
-		stream.delivered = append(stream.delivered, batch.Delivery)
-	}
+	stream.delivered = append(stream.delivered, batch.Delivery)
 	return nil
+}
+
+// unaggregatedAgain is whether the batch is another raw series of an identity
+// a primary reading its source's raw series under an identity of its own
+// (DataRequirement.UnaggregatedIdentity) already read, and that identity's
+// fields: every binding of it that primary's, a series already kept, with no
+// fold policy to merge it. A Plan reads its primary through a physical query
+// of its own, so a batch of one is that primary's alone; a batch whose
+// bindings are partly new, or partly another requirement's, is none, and is
+// refused by the duplicate as ever: the provider delivers a series' bindings
+// together.
+func (stream *streamedExecution) unaggregatedAgain(series execution.SeriesIdentityDigest, batch execution.SeriesExecutionBatch) ([]string, bool) {
+	var identity []string
+	for _, binding := range batch.Inputs {
+		key := struct {
+			consumer    execution.ConsumerRef
+			requirement execution.RequirementID
+		}{consumer: binding.Consumer, requirement: binding.RequirementID}
+		if _, kept := stream.streamed[streamedInputKey{consumer: binding.Consumer, series: series, requirement: binding.RequirementID}]; !kept {
+			return nil, false
+		}
+		if _, folds := stream.prepared.foldPolicies[key]; folds {
+			return nil, false
+		}
+		marked := stream.prepared.requirementByKey[key].UnaggregatedIdentity
+		if len(marked) == 0 {
+			return nil, false
+		}
+		identity = marked
+	}
+	return identity, identity != nil
+}
+
+// countUnaggregated counts another raw series of one identity: the first was
+// kept, so the count starts at two.
+func (stream *streamedExecution) countUnaggregated(series execution.SeriesIdentityDigest, identity []string) {
+	if stream.unaggregatedSeen == nil {
+		stream.unaggregatedSeen = make(map[execution.SeriesIdentityDigest]int)
+		stream.unaggregatedFields = identity
+	}
+	if stream.unaggregatedSeen[series] == 0 {
+		stream.unaggregatedSeen[series] = 1
+	}
+	stream.unaggregatedSeen[series]++
+}
+
+// unaggregatedDetail says what a refused raw read met in the failure detail
+// grammar: the identity's fields joined by dots, or how many where they do
+// not fit it, the identities met more than once, and the most raw series one
+// of them carried - dims=pod-identities=3-max_series=26.
+func unaggregatedDetail(fields []string, seen map[execution.SeriesIdentityDigest]int) string {
+	most := 0
+	for _, count := range seen {
+		most = max(most, count)
+	}
+	counts := fmt.Sprintf("-identities=%d-max_series=%d", len(seen), most)
+	dims := "dims=" + strings.Join(fields, ".")
+	if !detailWords(dims) || len(dims)+len(counts) > maxFailureDetailBytes {
+		dims = fmt.Sprintf("dims_n=%d", len(fields))
+	}
+	return dims + counts
+}
+
+// maxFailureDetailBytes is the failure detail's bound (observability's
+// validQueryFailureDetail).
+const maxFailureDetailBytes = 96
+
+// detailWords is whether text is of the failure detail grammar's characters
+// ([a-z0-9_=.-]); a field name of any other is counted, not named.
+func detailWords(text string) bool {
+	for index := 0; index < len(text); index++ {
+		char := text[index]
+		if !(char >= 'a' && char <= 'z' || char >= '0' && char <= '9' || char == '_' || char == '=' || char == '.' || char == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // discardDependenciesWithoutPrimary lets go, at the completion, of every
@@ -1766,6 +1864,14 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	}
 	if err := completion.Validate(stream.header, stream.delivered); err != nil {
 		return wrapCompletionContractError(codeCompletionInvalid, err)
+	}
+	// A raw read that met two raw series of one identity: nothing of it is
+	// evaluated or written (016 B12 section 8). Each slice of a sliced read
+	// judges its own: an identity falls in one slice.
+	if len(stream.unaggregatedSeen) > 0 {
+		return namedInputDetailError(codeUnaggregatedIdentityNotUnique,
+			unaggregatedDetail(stream.unaggregatedFields, stream.unaggregatedSeen),
+			"alarmd worker: a raw read met two raw series of one identity: its agg_dimension does not name its series")
 	}
 	if err := stream.retainNamedOutputs(ctx, completion); err != nil {
 		return err

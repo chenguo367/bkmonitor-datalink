@@ -1021,6 +1021,15 @@ type SourceWithheldFacts struct {
 	// was is the difference between a line an operator can act on and one they
 	// have to reproduce offline. Empty when the refusal is not about a field.
 	Field string
+	// Detail is what the record said beyond its reason and field, bounded:
+	// the compiler's words for a refusal, or for a strategy a departure mark
+	// took out (DEPARTED_MARK) the mark's state, when it was written and the
+	// change signal of the last listing the strategy left. Empty when none.
+	Detail string
+	// AbsentSince is when a strategy under or out of the removal grace was
+	// first found absent from the strategy list, in Unix seconds; zero on
+	// every other record and on a removal that served no grace.
+	AbsentSince int64
 	// Dropped is how many further objects the round could not fit into its
 	// line budget, reported on the last line of the round. A report that was
 	// cut without saying so reads as a complete one.
