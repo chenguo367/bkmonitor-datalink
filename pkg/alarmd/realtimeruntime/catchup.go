@@ -198,7 +198,7 @@ func (runtime *Runtime) runCatchUp(read *topic, caught *catchUp) {
 	}
 	on := readersOf([]*heldGroup{caught.group})
 	reader, err := runtime.config.OpenCatchUp(read.key.cluster, read.key.topic, caught.from, caught.stops,
-		decoderOf(read.kind, func() *readers { return on }), func(message realtimeinput.Message) { runtime.handleOn(read.kind, on, message) })
+		decoderOf(read.kind, func() *readers { return on }, runtime.sawSchema(read)), func(message realtimeinput.Message) { runtime.handleOn(read.kind, on, message) })
 	if err != nil {
 		// Not opened: nothing of any partition read, each from the catch-up's start.
 		failed := map[int32]realtimeinput.CatchUpResult{}

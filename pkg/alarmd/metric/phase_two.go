@@ -228,6 +228,7 @@ type phaseTwoMetrics struct {
 	realtimeSaltEntered             prometheus.Counter
 	realtimeSaltLeft                *prometheus.CounterVec
 	realtimeSaltAcksWrites          *prometheus.CounterVec
+	realtimeMetricFieldsOmitted     *prometheus.CounterVec
 	realtimeSeriesPlanReads         *prometheus.CounterVec
 	realtimePieceInherited          *prometheus.CounterVec
 	realtimePieceNoDataCross        *prometheus.CounterVec
@@ -2115,6 +2116,11 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, result := range controlplane.RealtimeSaltAcksWriteResults() {
 		metrics.realtimeSaltAcksWrites.WithLabelValues(result)
 	}
+	metrics.realtimeMetricFieldsOmitted = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_metric_fields_omitted_total", Help: "A worker's host basic topics whose metric fields - those every schema of their messages over the last window reads as a number every row has (016 section 5.6) - its registration leaves out, at each renewal, by why: too_many_fields, more than 512; registration_bytes, the registration's room for them spent on the topics before. A topic left out holds no strategy of it to polling (REALTIME_FIELD_UNSUPPORTED): its messages are refused for a metric they cannot give, as before."}, []string{"reason"})
+	for _, reason := range ownership.RealtimeMetricFieldsOmittedReasons() {
+		metrics.realtimeMetricFieldsOmitted.WithLabelValues(reason)
+	}
 	metrics.realtimeSeriesPlanReads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_series_plan_reads_total",
 		Help: "A Control Leader's source rounds' reads of the realtime Query Groups' (series, Plan) readings, by how each " +
@@ -2159,7 +2165,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}
 	metrics.saltSwitchoverRounds = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "salt_switchover_rounds_total",
-		Help: "Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.",
+		Help: "Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label the switchovers' publisher does not resolve (__data_labels__) - and it was skipped for a switchover of its tenant's; a resolved label is judged as a table, by its own field), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.",
 	}, []string{"result"})
 	for _, result := range saltswitch.RoundResults() {
 		metrics.saltSwitchoverRounds.WithLabelValues(result)
@@ -2964,7 +2970,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
 		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
@@ -4373,6 +4379,15 @@ func (r *Recorder) ObserveRealtimeSaltLeft(reason string) {
 		return
 	}
 	r.phaseTwo.realtimeSaltLeft.WithLabelValues(reason).Inc()
+}
+
+// ObserveRealtimeMetricFieldsOmitted counts a host basic topic's metric fields left out of a worker's registration, by
+// why; a reason outside ownership.RealtimeMetricFieldsOmittedReasons is not counted.
+func (r *Recorder) ObserveRealtimeMetricFieldsOmitted(reason string) {
+	if r == nil || r.phaseTwo.realtimeMetricFieldsOmitted == nil || !slices.Contains(ownership.RealtimeMetricFieldsOmittedReasons(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeMetricFieldsOmitted.WithLabelValues(reason).Inc()
 }
 
 // ObserveRealtimeSaltAcksWrite counts a write of the Leader's confirmations to metadata, by how it went; a result

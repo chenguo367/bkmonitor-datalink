@@ -2011,6 +2011,12 @@ Labels: `decoder`, `result`
 
 Messages the realtime input readers read from their topics, by the decoder each was read by (016 section 5.6): inner, an inner topic's, of either plugin source, or basereport, a host basic table's; and by what each came to (016 section 8): decoded, or decode_failed - why is alarmd_realtime_decode_failures_total. Every cell exists from the start on a worker reading realtime input.
 
+## alarmd_realtime_metric_fields_omitted_total
+
+Labels: `reason`
+
+A worker's host basic topics whose metric fields - those every schema of their messages over the last window reads as a number every row has (016 section 5.6) - its registration leaves out, at each renewal, by why: too_many_fields, more than 512; registration_bytes, the registration's room for them spent on the topics before. A topic left out holds no strategy of it to polling (REALTIME_FIELD_UNSUPPORTED): its messages are refused for a metric they cannot give, as before.
+
 ## alarmd_realtime_partial_periods_total
 
 Labels: `reason`
@@ -2299,7 +2305,7 @@ Reads of the strategy cache's record of the tables' salt switchovers (<prefix>.s
 
 Labels: `result`
 
-Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label - and it was skipped for a switchover of its tenant's), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
+Due Plans decided against the tables' salt switchovers a worker holds, at each attempt of a polled round (016 section 5.7): result=skipped (an input of it reads across a switchover of a table it reads: the round completes SALT_SWITCHOVER, its input unavailable, nothing judged and its state kept), skipped_tenant (an input of it reads tables not all known - a PromQL expression or a query clause naming a data label the switchovers' publisher does not resolve (__data_labels__) - and it was skipped for a switchover of its tenant's; a resolved label is judged as a table, by its own field), or unresolved (such a Plan whose tenant has switchovers none of which it reads across: judged). A Plan nothing is held against is not counted.
 
 ## alarmd_schedule_cursor_advance_total
 

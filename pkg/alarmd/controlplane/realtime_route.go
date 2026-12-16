@@ -10,6 +10,8 @@
 package controlplane
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -61,6 +63,13 @@ const (
 	// polling (RealtimeDecodeHolds); named in the note's detail with the
 	// reason and the workers.
 	ReasonRealtimeDecodeFailing = "REALTIME_DECODE_FAILING"
+	// ReasonRealtimeFieldUnsupported: the item's metric is not a field a
+	// ready worker reporting the host basic table's topic reads as a metric
+	// in every schema of its messages (RealtimeInputAdmission.MetricFields):
+	// absent, or not a number every row has. Read in process, every message
+	// of the topic would be refused for it; named in the note's detail with
+	// the field and the workers.
+	ReasonRealtimeFieldUnsupported = "REALTIME_FIELD_UNSUPPORTED"
 	// ReasonRealtimeRuleRefused: the channel's rules left the item out, for
 	// the writer's reason (its refused items).
 	ReasonRealtimeRuleRefused = "REALTIME_RULE_REFUSED"
@@ -79,8 +88,8 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending,
-		ReasonRealtimeChannelMissing}
+		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported, ReasonRealtimeRuleRefused,
+		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
 }
 
 // RealtimeChannelMissingAfter is how long after its strategy's update an item
@@ -110,6 +119,17 @@ type RealtimeInputAdmission struct {
 	// DecodeFailing are the topics held to polling as failing to decode, by
 	// cluster and topic (RealtimeDecodeHolds.Decide).
 	DecodeFailing map[RealtimeTopicKey]RealtimeDecodeHold
+	// MetricFields are the fields of each host basic topic the ready workers
+	// reporting it read as a metric, by cluster and topic, a report a worker
+	// (ownership.WorkerRegistration.RealtimeMetricFields).
+	MetricFields map[RealtimeTopicKey][]RealtimeMetricFieldsReport
+}
+
+// RealtimeMetricFieldsReport is the fields of a host basic topic a worker
+// reads as a metric, sorted.
+type RealtimeMetricFieldsReport struct {
+	Worker string
+	Fields []string
 }
 
 // key is the admission as the round key carries it.
@@ -123,8 +143,35 @@ func (admission RealtimeInputAdmission) key() string {
 		failing = append(failing, key.Cluster+"/"+key.Topic+"="+realtimeDecodeFailingDetail(hold))
 	}
 	sort.Strings(failing)
-	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s", admission.Admitted, admission.Known, strings.Join(unaware, ","),
-		admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"))
+	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s", admission.Admitted, admission.Known,
+		strings.Join(unaware, ","), admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"),
+		admission.metricFieldsKey())
+}
+
+// metricFieldsKey is the digest of the metric fields reported, every topic's in order: the fields of a topic may be
+// some hundreds, and the round key carries their digest, not them.
+func (admission RealtimeInputAdmission) metricFieldsKey() string {
+	if len(admission.MetricFields) == 0 {
+		return ""
+	}
+	topics := make([]RealtimeTopicKey, 0, len(admission.MetricFields))
+	for topic := range admission.MetricFields {
+		topics = append(topics, topic)
+	}
+	sort.Slice(topics, func(i, j int) bool {
+		if topics[i].Cluster != topics[j].Cluster {
+			return topics[i].Cluster < topics[j].Cluster
+		}
+		return topics[i].Topic < topics[j].Topic
+	})
+	digest := sha256.New()
+	for _, topic := range topics {
+		fmt.Fprintf(digest, "%q/%q\n", topic.Cluster, topic.Topic)
+		for _, report := range admission.MetricFields[topic] {
+			fmt.Fprintf(digest, "%q=%q\n", report.Worker, report.Fields)
+		}
+	}
+	return hex.EncodeToString(digest.Sum(nil))
 }
 
 // RealtimeInput is what a round is told of the realtime input: the admission,
@@ -393,6 +440,15 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		channel.Topic != "" {
 		return realtimeRoute{reason: ReasonRealtimeDecodeFailing, detail: realtimeDecodeFailingDetail(hold)}, nil
 	}
+	if channel.SourceKind == contract.RealtimeSourceBasereport && candidate.plan.Plan.Realtime != nil {
+		field := candidate.plan.Plan.Realtime.Field()
+		reports := input.Admission.MetricFields[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]
+		if lacking := realtimeFieldLacking(reports, field); len(lacking) > 0 {
+			return realtimeRoute{reason: ReasonRealtimeFieldUnsupported,
+				detail: dispositionDetail(fmt.Sprintf("field %s is no metric of the topic's schemas as %s read them", field,
+					strings.Join(lacking, ",")))}, nil
+		}
+	}
 	covered := RealtimeItemRef{StrategyID: candidate.key.StrategyID, ItemID: candidate.key.ItemID, QueryMD5: candidate.key.QueryMD5}
 	for _, refused := range channel.RefusedItems {
 		if refused.RealtimeItemRef == covered {
@@ -414,6 +470,19 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	// The Plan carries no query facts of its own: a threshold compiles no
 	// data requirement, so its Query Group's facts are the only input it has.
 	return realtimeRoute{realtime: true, plan: candidate.plan, facts: facts}, nil
+}
+
+// realtimeFieldLacking is the workers of reports whose topic's schemas do not read field as a metric: each worker
+// reporting the topic is judged, one whose schemas lack it lacking it however many others have it - its messages
+// would be refused for it. No report lacks nothing; a report of no field lacks every one.
+func realtimeFieldLacking(reports []RealtimeMetricFieldsReport, field string) []string {
+	var lacking []string
+	for _, report := range reports {
+		if _, found := slices.BinarySearch(report.Fields, field); !found {
+			lacking = append(lacking, report.Worker)
+		}
+	}
+	return lacking
 }
 
 // realtimeFacts are a REAL_TIME item's polled facts as its table's topic is

@@ -148,6 +148,32 @@ type WorkerRegistration struct {
 	// on (016 section 4): the partitions its shared reader lists, and how many rows it read with a salt and without,
 	// counted since it started. Absent from a binary that does not report: a Leader then splits no group by salt.
 	RealtimeSalt []RealtimeSaltReading `json:"realtime_salt,omitempty"`
+	// RealtimeMetricFields is, for each host basic topic this worker reads, the fields every schema its messages were
+	// written by over the last window reads as a metric (016 section 5.6): a Leader polls a strategy whose metric is
+	// not one of them rather than have every message of the topic refused. A topic it has read no message of, or one
+	// left out (RealtimeMetricFieldsOmittedReasons), is not listed; absent from a binary that does not report: either
+	// way the Leader holds no strategy for it.
+	RealtimeMetricFields []RealtimeMetricFields `json:"realtime_metric_fields,omitempty"`
+}
+
+// RealtimeMetricFields is the fields of a host basic topic's rows a strategy's metric may be read from, sorted.
+type RealtimeMetricFields struct {
+	Cluster string   `json:"cluster"`
+	Topic   string   `json:"topic"`
+	Fields  []string `json:"fields"`
+}
+
+// Why a topic's metric fields are left out of a registration, the closed set RealtimeMetricFieldsOmittedReasons lists:
+// too_many_fields, more than the worker reports of one topic; registration_bytes, the registration's room for them
+// spent on the topics before it.
+const (
+	RealtimeMetricFieldsTooMany           = "too_many_fields"
+	RealtimeMetricFieldsRegistrationBytes = "registration_bytes"
+)
+
+// RealtimeMetricFieldsOmittedReasons is the closed set of why a topic's metric fields are left out of a registration.
+func RealtimeMetricFieldsOmittedReasons() []string {
+	return []string{RealtimeMetricFieldsTooMany, RealtimeMetricFieldsRegistrationBytes}
 }
 
 // RealtimeSaltReading is what a worker read of a realtime topic: its cluster and name, the partitions its shared

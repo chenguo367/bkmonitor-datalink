@@ -39,6 +39,10 @@ import (
 // may be null, or a schema without a dtEventTimeStamp of long, is schema_unsupported, a compression other than snappy
 // or none is codec_unsupported, and the failures an inner message has are named as DecodeInner names them.
 func DecodeBasereport(value []byte, referenced func(field string) bool) ([]Row, error) {
+	return decodeBasereport(value, referenced, nil)
+}
+
+func decodeBasereport(value []byte, referenced func(field string) bool, seen func(*BasereportSchema)) ([]Row, error) {
 	body, err := latin1Bytes(value)
 	if err != nil {
 		return nil, &DecodeFailure{Reason: DecodeNotLatin1Text, Err: err}
@@ -56,6 +60,9 @@ func DecodeBasereport(value []byte, referenced func(field string) bool) ([]Row, 
 	plan, err := basereportPlanOf(header.schema)
 	if err != nil {
 		return nil, &DecodeFailure{Reason: DecodeSchemaUnsupported, Err: err}
+	}
+	if seen != nil {
+		seen(plan.schema)
 	}
 	actions, err := plan.actions(referenced)
 	if err != nil {
@@ -94,6 +101,19 @@ func DecodeBasereport(value []byte, referenced func(field string) bool) ([]Row, 
 		}
 	}
 	return rows, nil
+}
+
+// BasereportSchema is what the schema of a host basic table's message says of its wide rows: MetricFields, the fields
+// a row has a number in whatever it reports, sorted - those a strategy's metric may be read from.
+type BasereportSchema struct {
+	MetricFields []string
+}
+
+// DecodeBasereportSeen is DecodeBasereport telling seen, nil for none, what the message's schema says of its rows once
+// it is read, whether the message then is or not: a schema of one text is told as one BasereportSchema while its
+// compiled form is held. A message whose schema is not read tells nothing.
+func DecodeBasereportSeen(value []byte, referenced func(field string) bool, seen func(*BasereportSchema)) ([]Row, error) {
+	return decodeBasereport(value, referenced, seen)
 }
 
 const (
@@ -214,6 +234,8 @@ type basereportPlan struct {
 	saltIndex int
 	// labelOrder is the row's text fields that may be labels, by name.
 	labelOrder []int
+	// schema is what the schema says of its rows, one for the plan's life.
+	schema *BasereportSchema
 }
 
 // The action a row field is read with.
@@ -324,7 +346,19 @@ func compileBasereportPlan(schema []byte) (*basereportPlan, error) {
 	sort.Slice(plan.labelOrder, func(left, right int) bool {
 		return plan.row[plan.labelOrder[left]].name < plan.row[plan.labelOrder[right]].name
 	})
+	plan.schema = &BasereportSchema{MetricFields: []string{}}
+	for _, field := range plan.row {
+		if field.readsAsMetric() {
+			plan.schema.MetricFields = append(plan.schema.MetricFields, field.name)
+		}
+	}
+	sort.Strings(plan.schema.MetricFields)
 	return plan, nil
+}
+
+// readsAsMetric is whether a row's field is a number every row has: what a referenced field is read as a metric from.
+func (field basereportField) readsAsMetric() bool {
+	return (field.kind == avroDouble || field.kind == avroFloat) && field.branches == nil
 }
 
 // compileField is a field of a primitive type, or of a union of one with null.
@@ -377,7 +411,7 @@ func (plan *basereportPlan) actions(referenced func(string) bool) ([]int, error)
 		if index == plan.timeIndex || index == plan.saltIndex || referenced == nil || !referenced(field.name) {
 			continue
 		}
-		if (field.kind != avroDouble && field.kind != avroFloat) || field.branches != nil {
+		if !field.readsAsMetric() {
 			return nil, fmt.Errorf("referenced field %s is not a number every row has", field.name)
 		}
 		actions[index] = actionMetric

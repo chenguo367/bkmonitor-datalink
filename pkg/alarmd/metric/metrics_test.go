@@ -1059,6 +1059,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("realtime_salt_entered_total")] = 1
 	bounds[fqName("realtime_salt_left_total")] = len(controlplane.RealtimeSaltHeldReasons())
 	bounds[fqName("realtime_salt_acks_writes_total")] = len(controlplane.RealtimeSaltAcksWriteResults())
+	bounds[fqName("realtime_metric_fields_omitted_total")] = len(ownership.RealtimeMetricFieldsOmittedReasons())
 	bounds[fqName("realtime_decode_failures_total")] = len(realtimeinput.DecoderNames()) * len(realtimeinput.DecodeFailureReasons())
 	bounds[fqName("realtime_bad_points_total")] = len(realtimeinput.BadPointReasons())
 	bounds[fqName("realtime_seeks_total")] = len(realtimeinput.SeekResults())

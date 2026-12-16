@@ -33,6 +33,12 @@ import (
 // development build is not compared.
 var releaseVersion = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$`)
 
+// commitSuffix is the commit a local build appends to the version it is
+// built as (1.0.4952-a338ea1ab): build metadata, not a pre-release, so it is
+// set aside before two versions are compared. Six hex digits or fewer are an
+// identifier of a pre-release still.
+var commitSuffix = regexp.MustCompile(`-[0-9a-f]{7,40}$`)
+
 // versionCheckTimeout bounds the read: the check never holds a command up
 // for longer than this.
 const versionCheckTimeout = 3 * time.Second
@@ -66,8 +72,10 @@ func (a *App) versionCheck(p Profile) {
 // major, minor and patch by number; a pre-release below its release; two
 // pre-releases by their dot-separated identifiers, a numeric one by number
 // and below an alphanumeric one, which is ordered by its bytes, a shorter list
-// below a longer one it begins. -1, 0 or 1.
+// below a longer one it begins. A commit appended to either (commitSuffix)
+// is set aside first: a local build of a release is that release. -1, 0 or 1.
 func compareRelease(left, right string) int {
+	left, right = commitSuffix.ReplaceAllString(left, ""), commitSuffix.ReplaceAllString(right, "")
 	l, r := releaseVersion.FindStringSubmatch(left), releaseVersion.FindStringSubmatch(right)
 	for index := 1; index <= 3; index++ {
 		if order := compareNumeric(l[index], r[index]); order != 0 {

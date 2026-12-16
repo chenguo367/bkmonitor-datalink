@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -18,6 +19,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/saltswitch"
 )
 
 // controlSourceState is what this process knows about the control plane's
@@ -59,6 +61,8 @@ type controlSourceState struct {
 	// and saltModesOmitted how many past the bound it did not list.
 	saltModes        []fleet.RealtimeSaltModeFacts
 	saltModesOmitted int
+	// saltSwitchovers is what the Leader's last read of the tables' salt switchovers named, as the source facts list it.
+	saltSwitchovers fleet.SourceFacts
 	// composition is what the Catalog this process last saw built is made
 	// of. Kept from the last round that built one: a degraded round and an
 	// activation load compose nothing, and reporting empty then would read
@@ -135,6 +139,9 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 	if result.Published {
 		state.saltModes, state.saltModesOmitted = saltModeFactsOf(result.SaltModes)
 	}
+	if result.SaltSwitchovers != nil {
+		state.saltSwitchovers = saltSwitchoverFactsOf(*result.SaltSwitchovers)
+	}
 	if result.Composition != nil {
 		state.composition = result.Composition
 		at := bundle.dependencies.Now()
@@ -148,6 +155,12 @@ func (bundle *phaseTwoWorkerBundle) noteControlRoundLocked(result phaseTwoContro
 		state.source.Set = state.set.Facts(at)
 		state.source.PieceSplits = state.splits.Facts()
 		state.source.SaltModes, state.source.SaltModesOmitted = state.saltModes, state.saltModesOmitted
+		state.source.SaltSwitchoversOpenLong = state.saltSwitchovers.SaltSwitchoversOpenLong
+		state.source.SaltSwitchoversOpenLongOmitted = state.saltSwitchovers.SaltSwitchoversOpenLongOmitted
+		state.source.SaltSwitchoversMalformed = state.saltSwitchovers.SaltSwitchoversMalformed
+		state.source.SaltSwitchoversMalformedOmitted = state.saltSwitchovers.SaltSwitchoversMalformedOmitted
+		state.source.SaltSwitchoversReadAt = state.saltSwitchovers.SaltSwitchoversReadAt
+		state.source.SaltSwitchoversLastRead = state.saltSwitchovers.SaltSwitchoversLastRead
 	}
 	bundle.noteActivationLocked(result.Activation)
 }
@@ -327,6 +340,30 @@ func sourceSetRoundOf(composition *controlplane.CatalogComposition, at time.Time
 }
 
 // pieceSplitFactsOf is a round's splits as the fleet keeps them, made at at.
+// saltSwitchoverFactsOf is what a read of the tables' salt switchovers named as the source facts list it: the
+// switchovers open past an hour and the fields refused, each at most fleet.MaxSaltSwitchoverTables, with how many past
+// it are not listed, none of either nil; when the read they come from was, and what the latest read came to.
+func saltSwitchoverFactsOf(health saltswitch.Health) fleet.SourceFacts {
+	var facts fleet.SourceFacts
+	listed := health.OpenLong[:min(len(health.OpenLong), fleet.MaxSaltSwitchoverTables)]
+	for _, open := range listed {
+		facts.SaltSwitchoversOpenLong = append(facts.SaltSwitchoversOpenLong,
+			fleet.SaltSwitchoverOpenFacts{Table: open.Table, Kind: open.Kind, From: open.From})
+	}
+	facts.SaltSwitchoversOpenLongOmitted = len(health.OpenLong) - len(listed)
+	refused := health.Malformed[:min(len(health.Malformed), fleet.MaxSaltSwitchoverTables)]
+	if len(refused) > 0 {
+		facts.SaltSwitchoversMalformed = slices.Clone(refused)
+	}
+	facts.SaltSwitchoversMalformedOmitted = len(health.Malformed) - len(refused)
+	if !health.ReadAt.IsZero() {
+		at := health.ReadAt.UTC()
+		facts.SaltSwitchoversReadAt = &at
+	}
+	facts.SaltSwitchoversLastRead = health.LastRead
+	return facts
+}
+
 // saltModeFactsOf is the publication's salt modes as the page lists them, at most fleet.MaxRealtimeSaltModes, and how
 // many past it are not listed.
 func saltModeFactsOf(modes []controlplane.RealtimeSaltMode) ([]fleet.RealtimeSaltModeFacts, int) {

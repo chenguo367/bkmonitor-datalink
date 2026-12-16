@@ -13,6 +13,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -153,6 +154,22 @@ func (gate *readyWorkersGate) realtimeInput(ctx context.Context) controlplane.Re
 			reports[key] = append(reports[key], controlplane.RealtimeDecodeReport{Worker: worker.WorkerID, Reason: failing.Reason,
 				Since: failing.Since})
 		}
+	}
+	fields := map[controlplane.RealtimeTopicKey][]controlplane.RealtimeMetricFieldsReport{}
+	for _, worker := range workers {
+		for _, topic := range worker.RealtimeMetricFields {
+			key := controlplane.RealtimeTopicKey{Cluster: topic.Cluster, Topic: topic.Topic}
+			fields[key] = append(fields[key], controlplane.RealtimeMetricFieldsReport{Worker: worker.WorkerID,
+				Fields: slices.Sorted(slices.Values(topic.Fields))})
+		}
+	}
+	for _, reports := range fields {
+		slices.SortFunc(reports, func(left, right controlplane.RealtimeMetricFieldsReport) int {
+			return strings.Compare(left.Worker, right.Worker)
+		})
+	}
+	if len(fields) > 0 {
+		admission.MetricFields = fields
 	}
 	held, begun := gate.decodeHolds.Decide(gate.clock(), reports)
 	if len(held) > 0 {

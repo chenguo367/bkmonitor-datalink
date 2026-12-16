@@ -19,6 +19,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeperiod"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 )
@@ -66,6 +67,11 @@ func TestTheRealtimeRuntimesHoldsAndPointsAreCountedByName(t *testing.T) {
 				return testutil.ToFloat64(recorder.phaseTwo.realtimeSaltAcksWrites.WithLabelValues(word))
 			},
 			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeSaltAcksWrites) }},
+		{"realtime_metric_fields_omitted_total", ownership.RealtimeMetricFieldsOmittedReasons(), recorder.ObserveRealtimeMetricFieldsOmitted,
+			func(word string) float64 {
+				return testutil.ToFloat64(recorder.phaseTwo.realtimeMetricFieldsOmitted.WithLabelValues(word))
+			},
+			func() int { return testutil.CollectAndCount(recorder.phaseTwo.realtimeMetricFieldsOmitted) }},
 		{"realtime_salt_widened_total", realtimeruntime.SaltWidenReasons(), recorder.ObserveRealtimeSaltWiden,
 			func(word string) float64 {
 				return testutil.ToFloat64(recorder.phaseTwo.realtimeSaltWidened.WithLabelValues(word))
