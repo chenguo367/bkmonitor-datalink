@@ -120,12 +120,29 @@ func (harness *departedHarness) settleOn(sourceID string) (
 	return controlplane.SourceRefreshResult{}, nil, nil
 }
 
+// fixtureChangedAt is when, on the writer's database clock, the departures
+// these tests mark were saved: after the fixture documents' update_time
+// (1725000000 and 1725000001), as a disable of the version listed is.
+const fixtureChangedAt = 1725000300
+
 // mark writes the writer's mark for id as the writer's contract encodes it
 // (encode_departed_strategy): version 1, the state, the record's revision,
-// when it departed in whole seconds, and the tenant.
+// when it departed in whole seconds, the tenant, and when the change it
+// records was saved (changed_at), after the version the fixture lists.
 func (harness *departedHarness) mark(id, state string, departedAt time.Time) {
 	harness.t.Helper()
-	value := `{"bk_tenant_id":"system","departed_at":` + strconv.FormatInt(departedAt.Unix(), 10) +
+	changedAt := int64(fixtureChangedAt)
+	harness.markChanged(id, state, departedAt, &changedAt)
+}
+
+// markChanged is mark with the change's moment given, or left out (nil).
+func (harness *departedHarness) markChanged(id, state string, departedAt time.Time, changedAt *int64) {
+	harness.t.Helper()
+	changed := ""
+	if changedAt != nil {
+		changed = `"changed_at":` + strconv.FormatInt(*changedAt, 10) + `,`
+	}
+	value := `{"bk_tenant_id":"system",` + changed + `"departed_at":` + strconv.FormatInt(departedAt.Unix(), 10) +
 		`,"record_revision":3,"state":"` + state + `","version":1}`
 	harness.markRaw(id, value)
 }
@@ -199,7 +216,8 @@ func TestAStrategyTheWriterMarksAsDisabledLeavesOnTheRoundThatFindsItAbsent(t *t
 			gone := dispositionsOf(seen, controlplane.DispositionRemoved)
 			want := controlplane.ObjectDisposition{SourceID: "1002", Scope: "STRATEGY", Disposition: controlplane.DispositionRemoved,
 				Reason: "DEPARTED_MARK", ListedUnder: listed,
-				Detail: "state=" + state + " departed_at=" + strconv.FormatInt(departed.Unix(), 10) + " listed_under=" + strconv.FormatInt(listed, 10)}
+				Detail: "state=" + state + " departed_at=" + strconv.FormatInt(departed.Unix(), 10) + " listed_under=" + strconv.FormatInt(listed, 10) +
+					" changed_at=1725000300 listed_version=1725000001"}
 			if len(gone) == 0 || gone[0] != want {
 				t.Fatalf("audits after the drop = %+v, want %+v on the round that removed it", seen, want)
 			}
@@ -237,6 +255,10 @@ func TestAnAbsenceTheMarksDoNotVouchForServesTheGrace(t *testing.T) {
 		{name: "a mark that does not decode", lookup: controlplane.DepartedMarkInvalid, write: func(harness *departedHarness, _, dropped time.Time) {
 			harness.markRaw("1002", `{"bk_tenant_id":"system","departed_at":`+strconv.FormatInt(dropped.Unix(), 10)+
 				`,"record_revision":3,"state":"paused","version":1}`)
+		}},
+		{name: "a mark whose changed_at is not positive", lookup: controlplane.DepartedMarkInvalid, write: func(harness *departedHarness, _, dropped time.Time) {
+			harness.markRaw("1002", `{"bk_tenant_id":"system","changed_at":0,"departed_at":`+strconv.FormatInt(dropped.Unix(), 10)+
+				`,"record_revision":3,"state":"disabled","version":1}`)
 		}},
 		{name: "a mark, the listing it left not known: the first read of a term", lookup: controlplane.DepartedMarkUnlisted,
 			unlisted: true, write: func(harness *departedHarness, _, dropped time.Time) {
@@ -454,7 +476,8 @@ func TestDepartedMarksOfAsksOnlyForTheGivenStrategies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]controlplane.DepartedMark{"7": {TenantID: "system", State: "deleted", Revision: 3, DepartedAt: harness.clock.UTC()}}
+	want := map[string]controlplane.DepartedMark{"7": {TenantID: "system", State: "deleted", Revision: 3, DepartedAt: harness.clock.UTC(),
+		ChangedAt: time.Unix(fixtureChangedAt, 0).UTC()}}
 	if !reflect.DeepEqual(marks, want) || !reflect.DeepEqual(invalid, []string{"8"}) {
 		t.Fatalf("DepartedMarksOf(1..501) = (%+v, %v), want %+v and 8 named as not decoding", marks, invalid, want)
 	}
@@ -466,5 +489,76 @@ func TestDepartedMarksOfAsksOnlyForTheGivenStrategies(t *testing.T) {
 		if call[0] != "hmget" || call[1] != departedMarksKey {
 			t.Fatalf("command %v, want HMGET of the marks", call[:2])
 		}
+	}
+}
+
+// The writer's race the review names, in its four steps: (1) round A of the
+// writer confirms strategy 1002 disabled; (2) its owner enables it again;
+// (3) round B publishes it back into the list, its document the enabled
+// version - saved later, a later update_time - under B's last_updated; (4)
+// round A, still running, takes 1002 out of the list and marks it, the mark
+// written after B began and recording the disable of step 1. The listing
+// does not tell this mark from a fresh one: it was written after the last
+// read that listed 1002. The version does: the document last listed was
+// saved after the change the mark records, so the mark is about a version
+// the list had already moved past, and the absence serves the grace.
+func TestAMarkForAChangeTheListedVersionCameAfterServesTheGrace(t *testing.T) {
+	harness := newDepartedHarness(t)
+	harness.settleOn("1002")
+
+	// (3) B publishes the enabled version: saved at 1725000600, after the
+	// disable (1725000300) that (1) confirmed.
+	harness.clock = harness.clock.Add(time.Minute)
+	harness.edit("1002", 1, `"update_time":1725000001`, `"update_time":1725000600`)
+	harness.signal(harness.clock)
+	harness.settleOn("1002")
+
+	// (4) A takes 1002 out and marks it disabled, after B began; A's own
+	// last_updated, which is older than B's, it writes only later.
+	harness.clock = harness.clock.Add(10 * time.Second)
+	harness.mark("1002", "disabled", harness.clock)
+	harness.setActiveSet(`[1001]`)
+	graced, _, rounds := harness.settleOn("1002")
+	if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+		t.Fatalf("plans after a mark for a version the list had moved past = %v, want 1002 kept under the grace", plans)
+	}
+	if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{controlplane.DepartedMarkSuperseded: 1}) {
+		t.Fatalf("lookups of the round that found 1002 absent = %v, want one that came to superseded", lookups)
+	}
+	if got := harness.strategyDisposition("1002"); got.Disposition != controlplane.DispositionPendingRemoval {
+		t.Fatalf("audit after a mark for a version the list had moved past = %+v, want PENDING_REMOVAL", got)
+	}
+}
+
+// What the version check cannot order it does not take: a mark whose change
+// was saved in the very second the listed version was, and a mark that does
+// not say when its change was saved, both leave the absence to the grace.
+func TestAMarkTheListedVersionCannotBeOrderedWithServesTheGrace(t *testing.T) {
+	sameSecond := int64(1725000001)
+	for _, tc := range []struct {
+		name      string
+		changedAt *int64
+		lookup    string
+	}{
+		{name: "saved in the second of the listed version", changedAt: &sameSecond, lookup: controlplane.DepartedMarkSuperseded},
+		{name: "no changed_at", changedAt: nil, lookup: controlplane.DepartedMarkUnversioned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			harness := newDepartedHarness(t)
+			harness.settleOn("1002")
+			harness.clock = harness.clock.Add(time.Minute)
+			harness.markChanged("1002", "disabled", harness.clock, tc.changedAt)
+			harness.drop(harness.clock, `[1001]`)
+			graced, _, rounds := harness.settleOn("1002")
+			if plans := harness.publishedPlans(graced.Publication); !reflect.DeepEqual(plans, []string{"1001", "1002"}) {
+				t.Fatalf("plans = %v, want 1002 kept under the grace", plans)
+			}
+			if lookups := rounds[0].DepartedMarkLookups; !reflect.DeepEqual(lookups, map[string]int{tc.lookup: 1}) {
+				t.Fatalf("lookups of the round that found 1002 absent = %v, want one that came to %s", lookups, tc.lookup)
+			}
+			if got := harness.strategyDisposition("1002"); got.Disposition != controlplane.DispositionPendingRemoval {
+				t.Fatalf("audit = %+v, want PENDING_REMOVAL", got)
+			}
+		})
 	}
 }

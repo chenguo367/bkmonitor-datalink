@@ -918,7 +918,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 	// with no list at all, which the source refuses (active_set_missing)
 	// before a Catalog is built, so an empty list here is one the writer
 	// wrote.
-	for sourceID := range lastGood {
+	for sourceID, entries := range lastGood {
 		if _, found := observed[sourceID]; found {
 			continue
 		}
@@ -937,9 +937,14 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		if !graced {
 			since, listed = now.Unix(), request.ListedUnder[sourceID]
 		}
-		if mark, found := request.DepartedMarks[sourceID]; found && departedMarkEndsGrace(mark, listed) {
+		// The version the strategy was last listed at: its last good Plan's.
+		at := absence{listedUnder: listed}
+		if len(entries) > 0 {
+			at.listedVersion = planSavedAt(entries[0].plan)
+		}
+		if mark, found := request.DepartedMarks[sourceID]; found && departedMarkEndsGrace(mark, at) {
 			removed := ObjectDisposition{SourceID: sourceID, Scope: "STRATEGY", Disposition: DispositionRemoved,
-				Reason: ReasonDepartedMark, Detail: departedMarkDetail(mark, listed), ListedUnder: listed}
+				Reason: ReasonDepartedMark, Detail: departedMarkDetail(mark, at), ListedUnder: listed}
 			if graced {
 				removed.AbsentSince = since
 			}
