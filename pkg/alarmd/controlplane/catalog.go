@@ -136,11 +136,17 @@ type BuildRequest struct {
 	// round found absent from the observed set, read for those alone; nil
 	// when none was read. Without the writer's statement, an absent strategy
 	// whose mark was written no earlier than the change signal of the last
-	// observation that listed it (ObjectDisposition.ListedUnder) leaves on
-	// this round, DEPARTED_MARK, instead of serving AbsenceGracePeriod: the
-	// mark is the writer's word that it took the strategy out because the
-	// strategy was disabled or deleted, and not by mistake.
+	// observation that listed it (ObjectDisposition.ListedUnder), for a
+	// change saved after the version last listed, and confirmed by a round of
+	// the writer begun after it (StrategyRefreshedAt) leaves on this round,
+	// DEPARTED_MARK, instead of serving AbsenceGracePeriod: the mark is the
+	// writer's word that it took the strategy out because the strategy was
+	// disabled or deleted, and not by mistake (departedMarkEndsGrace).
 	DepartedMarks map[string]DepartedMark
+	// StrategyRefreshedAt is when the writer's latest completed incremental
+	// round began, in Unix seconds, as this round read it: zero when it was
+	// not read - no mark waited on it - or the writer leaves none.
+	StrategyRefreshedAt int64
 	// ListedUnder is, for a strategy the observation before this one listed
 	// and this one does not, that observation's change signal: the writer's
 	// last_updated, in Unix seconds. A strategy already under the grace
@@ -938,7 +944,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			since, listed = now.Unix(), request.ListedUnder[sourceID]
 		}
 		// The version the strategy was last listed at: its last good Plan's.
-		at := absence{listedUnder: listed}
+		at := absence{listedUnder: listed, refreshedAt: request.StrategyRefreshedAt}
 		if len(entries) > 0 {
 			at.listedVersion = planSavedAt(entries[0].plan)
 		}

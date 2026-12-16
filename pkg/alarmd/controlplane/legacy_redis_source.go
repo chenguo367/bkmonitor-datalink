@@ -62,6 +62,7 @@ type LegacyRedisStrategySource struct {
 	lastUpdatedKey          string
 	publicationSemanticsKey string
 	departedStrategiesKey   string
+	strategyRefreshedAtKey  string
 }
 
 // publicationSemantics is the writer's statement under
@@ -90,6 +91,7 @@ func NewLegacyRedisStrategySource(client redis.Cmdable, cachePrefix string) (*Le
 		lastUpdatedKey:          cachePrefix + ".last_updated",
 		publicationSemanticsKey: cachePrefix + ".publication_semantics",
 		departedStrategiesKey:   cachePrefix + ".departed_strategies",
+		strategyRefreshedAtKey:  cachePrefix + ".strategy_refreshed_at",
 	}, nil
 }
 
@@ -532,6 +534,32 @@ type legacyRedisHashFieldsReader interface {
 // those are no mark, and said so rather than guessed. An id without a field
 // is in neither. A failed read is an error, and the caller decides on no
 // marks; a reply that does not answer field for field is one.
+// StrategyRefreshedAt reads <prefix>.strategy_refreshed_at: the integer
+// second the writer's latest completed incremental round began. The cache
+// manager writes it at the end of every round that completes - one that found
+// nothing saved included - and in no round that gave up or failed; it is not
+// the change signal, which only a round that found changes moves. Zero when
+// it is absent or not a positive integer: a writer that leaves none says
+// nothing of a round completed after a mark, and every mark waits. A read
+// that fails returns its error.
+func (source *LegacyRedisStrategySource) StrategyRefreshedAt(ctx context.Context) (int64, error) {
+	if source == nil || source.client == nil {
+		return 0, errors.New("alarmd controlplane: legacy Redis strategy source is required")
+	}
+	payload, err := source.client.Get(ctx, source.strategyRefreshedAtKey).Result()
+	if errors.Is(err, redis.Nil) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("alarmd controlplane: read legacy strategy round completion: %w", err)
+	}
+	seconds, parseErr := strconv.ParseInt(strings.TrimSpace(payload), 10, 64)
+	if parseErr != nil || seconds <= 0 {
+		return 0, nil
+	}
+	return seconds, nil
+}
+
 func (source *LegacyRedisStrategySource) DepartedMarksOf(ctx context.Context, ids []string) (map[string]DepartedMark, []string, error) {
 	if source == nil || source.client == nil {
 		return nil, nil, errors.New("alarmd controlplane: legacy Redis strategy source is required")

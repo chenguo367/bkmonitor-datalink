@@ -74,8 +74,13 @@ type ActiveSetDigestSource interface {
 // document (SourceChangeSignal.HoldsLastGoodFor): under the statement an
 // absence is a removal already. DepartedMarksOf returns the marks found, by
 // id, the ids whose mark does not decode, and an error when the read fails.
+// StrategyRefreshedAt returns the second the writer's latest completed round
+// began, zero when the writer leaves none: a mark is taken only once a round
+// begun after it has completed (departedMarkResult), and the round asks for
+// it only when a mark waits on it.
 type DepartedMarkSource interface {
 	DepartedMarksOf(context.Context, []string) (map[string]DepartedMark, []string, error)
+	StrategyRefreshedAt(context.Context) (int64, error)
 }
 
 type StableObservation struct {

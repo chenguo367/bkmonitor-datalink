@@ -62,9 +62,15 @@ const (
 	// last listed - it says nothing of when its change was saved, or the
 	// version's own saving time is not known.
 	DepartedMarkUnversioned = "unversioned"
+	// DepartedMarkUnconfirmed: a mark no round of the writer begun after it
+	// has completed yet - or a writer that leaves no completion of its rounds
+	// - so nothing that writes the list has looked at the strategy since the
+	// round that marked it.
+	DepartedMarkUnconfirmed = "unconfirmed"
 	// DepartedMarkInvalid: a mark that does not decode under the contract.
 	DepartedMarkInvalid = "invalid"
-	// DepartedMarkReadFailed: the read of the marks failed.
+	// DepartedMarkReadFailed: the read of the marks, or of the writer's round
+	// completion a mark waits on, failed.
 	DepartedMarkReadFailed = "read_failed"
 )
 
@@ -73,18 +79,34 @@ const (
 // its grace.
 func DepartedMarkLookupResults() []string {
 	return []string{DepartedMarkRemoved, DepartedMarkNone, DepartedMarkStale, DepartedMarkUnlisted,
-		DepartedMarkSuperseded, DepartedMarkUnversioned, DepartedMarkInvalid, DepartedMarkReadFailed}
+		DepartedMarkSuperseded, DepartedMarkUnversioned, DepartedMarkUnconfirmed, DepartedMarkInvalid,
+		DepartedMarkReadFailed}
 }
 
+// departedMarkClockMargin is how many seconds past a mark's departed_at the
+// writer's round must have begun to count as begun after the mark. The two
+// are read off the writer's processes' clocks - the mark off the one whose
+// round wrote it, the round's start possibly off another worker's. On one
+// clock no margin is needed: departed_at is rounded up and the round's start
+// down, so a start no earlier than departed_at began after the mark. A clock
+// running ahead of the mark's by d makes a round begun up to d before the
+// mark look begun after it; requiring two seconds past departed_at holds for
+// any d under two seconds, and clocks kept by NTP differ by milliseconds. A
+// clock running behind only delays the confirmation. The writer's rounds are
+// a minute apart, so the margin delays no removal.
+const departedMarkClockMargin = 2
+
 // absence is what an absent strategy is judged against: the change signal of
-// the last observation that listed it (ObjectDisposition.ListedUnder) and
-// when the version that observation listed was saved, on the writer's
-// database clock - the update_time of its document, which is the revision of
-// its Plan in the last good publication (listedVersion). Zero for either
+// the last observation that listed it (ObjectDisposition.ListedUnder); when
+// the version that observation listed was saved, on the writer's database
+// clock - the update_time of its document, which is the revision of its Plan
+// in the last good publication (listedVersion); and when the writer's latest
+// completed round began, as this round read it (refreshedAt). Zero for any
 // when it is not known.
 type absence struct {
 	listedUnder   int64
 	listedVersion int64
+	refreshedAt   int64
 }
 
 // departedMarkEndsGrace is the rule. A mark ends the grace when it says the
@@ -93,10 +115,12 @@ type absence struct {
 //   - it was written no earlier than the change signal of the last
 //     observation that listed the strategy (listedUnder), and
 //   - the change it records was saved after the version that observation
-//     listed (changed_at later than listedVersion).
+//     listed (changed_at later than listedVersion), and
+//   - a round of the writer begun after it has completed (refreshedAt at
+//     least departedMarkClockMargin past departed_at).
 //
-// Not knowing either is not knowing which departure the mark is about, and
-// the grace runs.
+// Not knowing any of them is not knowing which departure the mark is about,
+// or whether the writer still holds it, and the grace runs.
 //
 // The listing is the second guard against a mark left over from an earlier
 // departure the strategy came back from, not the first. The first is the
@@ -123,6 +147,21 @@ type absence struct {
 // update_time - a bulk update of the strategy rows skips it - and the first
 // guard against that race is the writer's again: a round that finds the list
 // published by another since it began gives up rather than writes.
+//
+// The writer's round completion guards the same race with no later round in
+// it: a round that confirms the strategy disabled, sees its owner enable it
+// again before it writes, and marks it; nothing has published the enabled
+// version, so neither the listing nor the version can tell. The mark is taken
+// only once a round of the writer begun after it - departedMarkClockMargin
+// past departed_at - has completed (<prefix>.strategy_refreshed_at, which
+// every completed incremental round writes, one that found nothing saved
+// included). Such a round reads the saved changes after the mark: an enable
+// it finds lists the strategy again and deletes the mark in one transaction,
+// so a mark still there, its strategy still absent, is about a strategy that
+// round found not enabled. The marking round's own completion began before
+// its mark and never confirms it, and a writer that leaves no completion
+// confirms nothing: every mark waits, and the grace runs. Waiting for the
+// next round costs about a minute.
 func departedMarkEndsGrace(mark DepartedMark, at absence) bool {
 	return departedMarkResult(mark, true, at) == DepartedMarkRemoved
 }
@@ -142,9 +181,18 @@ func departedMarkResult(mark DepartedMark, found bool, at absence) string {
 		return DepartedMarkUnversioned
 	case at.listedVersion >= mark.ChangedAt.Unix():
 		return DepartedMarkSuperseded
+	case at.refreshedAt < mark.DepartedAt.Unix()+departedMarkClockMargin:
+		return DepartedMarkUnconfirmed
 	default:
 		return DepartedMarkRemoved
 	}
+}
+
+// awaitsRound is whether a mark ends the grace once a round of the writer
+// begun after it has completed: whether this round needs to know when the
+// writer's latest completed round began.
+func awaitsRound(mark DepartedMark, at absence) bool {
+	return departedMarkResult(mark, true, at) == DepartedMarkUnconfirmed
 }
 
 // departedMarkDetail is the evidence a DEPARTED_MARK removal carries, in the
@@ -153,7 +201,8 @@ func departedMarkDetail(mark DepartedMark, at absence) string {
 	return "state=" + mark.State + " departed_at=" + strconv.FormatInt(mark.DepartedAt.Unix(), 10) +
 		" listed_under=" + strconv.FormatInt(at.listedUnder, 10) +
 		" changed_at=" + strconv.FormatInt(mark.ChangedAt.Unix(), 10) +
-		" listed_version=" + strconv.FormatInt(at.listedVersion, 10)
+		" listed_version=" + strconv.FormatInt(at.listedVersion, 10) +
+		" refreshed_at=" + strconv.FormatInt(at.refreshedAt, 10)
 }
 
 // planSavedAt is when the version a Plan was compiled from was saved: its
@@ -241,18 +290,30 @@ func absences(lastGood *PublishedSnapshot, cycle observedCycle, previous []Objec
 }
 
 // departedMarkRound is what one round asked of the writer's marks: which
-// strategies, what it found, and what each lookup came to.
+// strategies, what it found, what each lookup came to, and - asked at most
+// once, and only when a mark waits on it - when the writer's latest
+// completed round began (refreshedAt; refreshedRead once asked, and
+// refreshedFailed when that read failed).
 type departedMarkRound struct {
-	asked   map[string]bool
-	marks   map[string]DepartedMark
-	lookups map[string]int
+	asked           map[string]bool
+	marks           map[string]DepartedMark
+	lookups         map[string]int
+	refreshedAt     int64
+	refreshedRead   bool
+	refreshedFailed bool
+}
+
+// judged is an absence with what this round read of the writer's rounds.
+func (round *departedMarkRound) judged(at absence) absence {
+	at.refreshedAt = round.refreshedAt
+	return at
 }
 
 // endsAnyGrace is whether a mark this round read ends the grace of one of
 // these strategies.
 func (round *departedMarkRound) endsAnyGrace(absent map[string]absence) bool {
 	for sourceID, at := range absent {
-		if mark, found := round.marks[sourceID]; found && departedMarkEndsGrace(mark, at) {
+		if mark, found := round.marks[sourceID]; found && departedMarkEndsGrace(mark, round.judged(at)) {
 			return true
 		}
 	}
@@ -261,8 +322,11 @@ func (round *departedMarkRound) endsAnyGrace(absent map[string]absence) bool {
 
 // read asks the source for the marks of the absent strategies not asked
 // for yet this round: one call for all of them, none when there are none or
-// the source keeps no marks. A failed read leaves them without marks - the
-// grace - and is counted, as is a mark that does not decode.
+// the source keeps no marks; and, when a mark it found waits on the writer's
+// next round, when the writer's latest completed round began - one more call,
+// once a round. A failed read leaves them without marks - the grace - and is
+// counted, as is a mark that does not decode; a failed read of the writer's
+// round counts the marks that waited on it, which wait on.
 func (round *departedMarkRound) read(ctx context.Context, source StrategySource, absent map[string]absence) {
 	marker, ok := source.(DepartedMarkSource)
 	if !ok {
@@ -293,13 +357,27 @@ func (round *departedMarkRound) read(ctx context.Context, source StrategySource,
 	for _, sourceID := range invalid {
 		refused[sourceID] = true
 	}
+	if !round.refreshedRead {
+		for _, sourceID := range ids {
+			if mark, found := marks[sourceID]; found && !refused[sourceID] && awaitsRound(mark, round.judged(absent[sourceID])) {
+				round.refreshedRead = true
+				round.refreshedAt, err = marker.StrategyRefreshedAt(ctx)
+				round.refreshedFailed = err != nil
+				break
+			}
+		}
+	}
 	for _, sourceID := range ids {
 		mark, found := marks[sourceID]
 		if refused[sourceID] {
 			round.lookups[DepartedMarkInvalid]++
 			continue
 		}
-		round.lookups[departedMarkResult(mark, found, absent[sourceID])]++
+		result := departedMarkResult(mark, found, round.judged(absent[sourceID]))
+		if result == DepartedMarkUnconfirmed && round.refreshedFailed {
+			result = DepartedMarkReadFailed
+		}
+		round.lookups[result]++
 		if found {
 			round.marks[sourceID] = mark
 		}
