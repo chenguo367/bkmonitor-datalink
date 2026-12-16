@@ -417,6 +417,12 @@ type DepartedMark struct {
 	State      string
 	Revision   int64
 	DepartedAt time.Time
+	// ChangedAt is when the change the mark records - the disable or the
+	// delete - was saved, on the writer's database clock (changed_at, whole
+	// seconds): what the removal orders the mark against the version of the
+	// strategy last listed with (departedMarkEndsGrace). Zero when the mark
+	// does not say, and then it ends no grace.
+	ChangedAt time.Time
 }
 
 // MaxDepartedMarks bounds one read of the marks: a writer holding more is
@@ -444,8 +450,8 @@ func (source *LegacyRedisStrategySource) DepartedMarksKey() string {
 
 // DepartedMarks reads every mark, by strategy id, and how many fields did
 // not decode under the contract (version 1, a canonical strategy id, a
-// known state, a non-negative record_revision, a positive departed_at and a
-// tenant): those are skipped and counted, not guessed. No key is no marks,
+// known state, a non-negative record_revision, a positive departed_at, a
+// tenant, and a positive changed_at when there is one): those are skipped and counted, not guessed. No key is no marks,
 // which is what a writer that does not keep them leaves. A failed read is an
 // error, and the caller decides on no marks.
 func (source *LegacyRedisStrategySource) DepartedMarks(ctx context.Context) (map[string]DepartedMark, int, error) {
@@ -570,6 +576,7 @@ func decodeDepartedMark(id, value string) (DepartedMark, bool) {
 	}
 	var payload struct {
 		TenantID   *string `json:"bk_tenant_id"`
+		ChangedAt  *int64  `json:"changed_at"`
 		DepartedAt *int64  `json:"departed_at"`
 		Revision   *int64  `json:"record_revision"`
 		State      *string `json:"state"`
@@ -578,11 +585,16 @@ func decodeDepartedMark(id, value string) (DepartedMark, bool) {
 	decoder := json.NewDecoder(strings.NewReader(value))
 	if decoder.Decode(&payload) != nil || payload.Version == nil || *payload.Version != 1 || payload.State == nil ||
 		(*payload.State != "disabled" && *payload.State != "deleted") || payload.Revision == nil || *payload.Revision < 0 ||
-		payload.DepartedAt == nil || *payload.DepartedAt <= 0 || payload.TenantID == nil || *payload.TenantID == "" {
+		payload.DepartedAt == nil || *payload.DepartedAt <= 0 || payload.TenantID == nil || *payload.TenantID == "" ||
+		(payload.ChangedAt != nil && *payload.ChangedAt <= 0) {
 		return DepartedMark{}, false
 	}
-	return DepartedMark{TenantID: *payload.TenantID, State: *payload.State, Revision: *payload.Revision,
-		DepartedAt: time.Unix(*payload.DepartedAt, 0).UTC()}, true
+	mark := DepartedMark{TenantID: *payload.TenantID, State: *payload.State, Revision: *payload.Revision,
+		DepartedAt: time.Unix(*payload.DepartedAt, 0).UTC()}
+	if payload.ChangedAt != nil {
+		mark.ChangedAt = time.Unix(*payload.ChangedAt, 0).UTC()
+	}
+	return mark, true
 }
 
 // missingIdentityFieldPath names the identity field or fields a document did

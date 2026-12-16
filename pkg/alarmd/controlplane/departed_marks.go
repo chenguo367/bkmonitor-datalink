@@ -55,6 +55,13 @@ const (
 	// known (ObjectDisposition.ListedUnder is zero), so nothing tells this
 	// departure from an earlier one.
 	DepartedMarkUnlisted = "unlisted"
+	// DepartedMarkSuperseded: a mark for a change the version last listed was
+	// saved at or after - the list had moved past the departure it records.
+	DepartedMarkSuperseded = "superseded"
+	// DepartedMarkUnversioned: a mark that cannot be ordered with the version
+	// last listed - it says nothing of when its change was saved, or the
+	// version's own saving time is not known.
+	DepartedMarkUnversioned = "unversioned"
 	// DepartedMarkInvalid: a mark that does not decode under the contract.
 	DepartedMarkInvalid = "invalid"
 	// DepartedMarkReadFailed: the read of the marks failed.
@@ -66,52 +73,111 @@ const (
 // its grace.
 func DepartedMarkLookupResults() []string {
 	return []string{DepartedMarkRemoved, DepartedMarkNone, DepartedMarkStale, DepartedMarkUnlisted,
-		DepartedMarkInvalid, DepartedMarkReadFailed}
+		DepartedMarkSuperseded, DepartedMarkUnversioned, DepartedMarkInvalid, DepartedMarkReadFailed}
 }
 
-// departedMarkEndsGrace is the rule: a mark that the strategy was disabled
-// or deleted, written no earlier than the change signal of the last
-// observation that listed it. Not knowing the listing is not knowing which
-// departure the mark is about, and the grace runs.
+// absence is what an absent strategy is judged against: the change signal of
+// the last observation that listed it (ObjectDisposition.ListedUnder) and
+// when the version that observation listed was saved, on the writer's
+// database clock - the update_time of its document, which is the revision of
+// its Plan in the last good publication (listedVersion). Zero for either
+// when it is not known.
+type absence struct {
+	listedUnder   int64
+	listedVersion int64
+}
+
+// departedMarkEndsGrace is the rule. A mark ends the grace when it says the
+// strategy was disabled or deleted, and
 //
-// The comparison is the second guard against a mark left over from an
-// earlier departure the strategy came back from, not the first. The first
-// is the writer's: bk-monitor's cache manager deletes the mark of every
-// strategy it lists, in the same transaction as the list, on its
-// incremental and full refreshes alike, so a listed strategy holds no mark
-// to be left over. The comparison catches what that misses only when the
-// change signal moved between the departure and the listing again, and the
-// full refresh lists strategies without moving it.
+//   - it was written no earlier than the change signal of the last
+//     observation that listed the strategy (listedUnder), and
+//   - the change it records was saved after the version that observation
+//     listed (changed_at later than listedVersion).
 //
-// Both moments are written by the writer, possibly by two of its processes
-// and so read off two clocks. They are compared across neighbouring
-// refresh rounds, a minute or more apart: a skew wider than that reads a
-// fresh mark as stale, which is the grace, the side that removes nothing
+// Not knowing either is not knowing which departure the mark is about, and
+// the grace runs.
+//
+// The listing is the second guard against a mark left over from an earlier
+// departure the strategy came back from, not the first. The first is the
+// writer's: bk-monitor's cache manager deletes the mark of every strategy it
+// lists, in the same transaction as the list, on its incremental and full
+// refreshes alike, so a listed strategy holds no mark to be left over. The
+// listing catches what that misses only when the change signal moved between
+// the departure and the listing again, and the full refresh lists strategies
+// without moving it. Both moments are written by the writer, possibly by two
+// of its processes and so read off two clocks; they are compared across
+// neighbouring refresh rounds, a minute or more apart, and a skew wider than
+// that reads a fresh mark as stale: the grace, the side that removes nothing
 // early.
-func departedMarkEndsGrace(mark DepartedMark, listedUnder int64) bool {
-	return listedUnder > 0 && (mark.State == "disabled" || mark.State == "deleted") && mark.DepartedAt.Unix() >= listedUnder
+//
+// The version guards the writer's race the listing cannot see: a round that
+// confirmed the strategy disabled, then - after its owner enabled it again
+// and a later round published it back - took it out of the list and marked
+// it. That mark is written after the last listing, but the version last
+// listed is the enabled one, saved after the disable the mark records, and
+// the mark is not taken. Both times are the writer's database clock: the
+// document's update_time and the change's saving time. A change saved in the
+// same second as the listed version cannot be ordered with it, and is not
+// taken. What the version cannot see is a re-enable that does not move
+// update_time - a bulk update of the strategy rows skips it - and the first
+// guard against that race is the writer's again: a round that finds the list
+// published by another since it began gives up rather than writes.
+func departedMarkEndsGrace(mark DepartedMark, at absence) bool {
+	return departedMarkResult(mark, true, at) == DepartedMarkRemoved
 }
 
-// departedMarkResult is what a lookup of one absent strategy came to, by
-// departedMarkEndsGrace.
-func departedMarkResult(mark DepartedMark, found bool, listedUnder int64) string {
+// departedMarkResult is what a lookup of one absent strategy came to.
+func departedMarkResult(mark DepartedMark, found bool, at absence) string {
 	switch {
 	case !found:
 		return DepartedMarkNone
-	case listedUnder <= 0:
+	case mark.State != "disabled" && mark.State != "deleted":
+		return DepartedMarkInvalid
+	case at.listedUnder <= 0:
 		return DepartedMarkUnlisted
-	case departedMarkEndsGrace(mark, listedUnder):
-		return DepartedMarkRemoved
-	default:
+	case mark.DepartedAt.Unix() < at.listedUnder:
 		return DepartedMarkStale
+	case mark.ChangedAt.IsZero() || at.listedVersion <= 0:
+		return DepartedMarkUnversioned
+	case at.listedVersion >= mark.ChangedAt.Unix():
+		return DepartedMarkSuperseded
+	default:
+		return DepartedMarkRemoved
 	}
 }
 
 // departedMarkDetail is the evidence a DEPARTED_MARK removal carries, in the
 // audit and on the line that names the removal.
-func departedMarkDetail(mark DepartedMark, listedUnder int64) string {
+func departedMarkDetail(mark DepartedMark, at absence) string {
 	return "state=" + mark.State + " departed_at=" + strconv.FormatInt(mark.DepartedAt.Unix(), 10) +
-		" listed_under=" + strconv.FormatInt(listedUnder, 10)
+		" listed_under=" + strconv.FormatInt(at.listedUnder, 10) +
+		" changed_at=" + strconv.FormatInt(mark.ChangedAt.Unix(), 10) +
+		" listed_version=" + strconv.FormatInt(at.listedVersion, 10)
+}
+
+// planSavedAt is when the version a Plan was compiled from was saved: its
+// strategy revision, which for the Legacy source's documents is their
+// update_time in whole seconds. Zero when the revision is not such a number
+// (a digest, for a document without update_time).
+func planSavedAt(plan FrozenPlan) int64 {
+	saved, err := strconv.ParseInt(plan.Plan.StrategyRef.Revision, 10, 64)
+	if err != nil || saved <= 0 {
+		return 0
+	}
+	return saved
+}
+
+// listedVersions is when the version of each strategy these Query Groups run
+// was saved (planSavedAt): every piece of a strategy runs the same version.
+func listedVersions(groups []QueryGroup) map[string]int64 {
+	result := map[string]int64{}
+	for _, group := range groups {
+		for _, plan := range group.Plans {
+			result[plan.Identity.StrategyID] = planSavedAt(plan)
+		}
+	}
+	return result
 }
 
 // indexListedUnder is the listing each strategy under grace left, from the
@@ -129,23 +195,26 @@ func indexListedUnder(dispositions []ObjectDisposition) map[string]int64 {
 }
 
 // pendingRemovals is the strategies a Catalog keeps under the grace, with
-// the listing each left (zero when not known).
-func pendingRemovals(dispositions []ObjectDisposition) map[string]int64 {
-	result := map[string]int64{}
-	for _, disposition := range dispositions {
+// what each is judged against: the listing it left (zero when not known),
+// and the version its retained Plan runs.
+func pendingRemovals(catalog Catalog) map[string]absence {
+	versions := listedVersions(catalog.QueryGroups)
+	result := map[string]absence{}
+	for _, disposition := range catalog.Dispositions {
 		if disposition.Scope == "STRATEGY" && disposition.Disposition == DispositionPendingRemoval && disposition.SourceID != "" {
-			result[disposition.SourceID] = disposition.ListedUnder
+			result[disposition.SourceID] = absence{listedUnder: disposition.ListedUnder, listedVersion: versions[disposition.SourceID]}
 		}
 	}
 	return result
 }
 
 // absences is the strategies of the last good publication this observation
-// does not list, with the listing each left: the one its PENDING_REMOVAL
-// carries when it is under the grace already, the reconciler's own memory
-// of the observation before (listedUnder) when it is newly absent.
-func absences(lastGood *PublishedSnapshot, cycle observedCycle, previous []ObjectDisposition, listedUnder map[string]int64) map[string]int64 {
-	result := map[string]int64{}
+// does not list, with what each is judged against: the listing it left - the
+// one its PENDING_REMOVAL carries when it is under the grace already, the
+// reconciler's own memory of the observation before (listedUnder) when it is
+// newly absent - and the version its last good Plan runs.
+func absences(lastGood *PublishedSnapshot, cycle observedCycle, previous []ObjectDisposition, listedUnder map[string]int64) map[string]absence {
+	result := map[string]absence{}
 	if lastGood == nil {
 		return result
 	}
@@ -161,11 +230,11 @@ func absences(lastGood *PublishedSnapshot, cycle observedCycle, previous []Objec
 			if _, found := observed[sourceID]; found {
 				continue
 			}
+			at := absence{listedUnder: listedUnder[sourceID], listedVersion: planSavedAt(plan)}
 			if _, under := graced[sourceID]; under {
-				result[sourceID] = carried[sourceID]
-			} else {
-				result[sourceID] = listedUnder[sourceID]
+				at.listedUnder = carried[sourceID]
 			}
+			result[sourceID] = at
 		}
 	}
 	return result
@@ -180,10 +249,10 @@ type departedMarkRound struct {
 }
 
 // endsAnyGrace is whether a mark this round read ends the grace of one of
-// these strategies, by the listing each left.
-func (round *departedMarkRound) endsAnyGrace(listed map[string]int64) bool {
-	for sourceID, under := range listed {
-		if mark, found := round.marks[sourceID]; found && departedMarkEndsGrace(mark, under) {
+// these strategies.
+func (round *departedMarkRound) endsAnyGrace(absent map[string]absence) bool {
+	for sourceID, at := range absent {
+		if mark, found := round.marks[sourceID]; found && departedMarkEndsGrace(mark, at) {
 			return true
 		}
 	}
@@ -194,13 +263,13 @@ func (round *departedMarkRound) endsAnyGrace(listed map[string]int64) bool {
 // for yet this round: one call for all of them, none when there are none or
 // the source keeps no marks. A failed read leaves them without marks - the
 // grace - and is counted, as is a mark that does not decode.
-func (round *departedMarkRound) read(ctx context.Context, source StrategySource, listed map[string]int64) {
+func (round *departedMarkRound) read(ctx context.Context, source StrategySource, absent map[string]absence) {
 	marker, ok := source.(DepartedMarkSource)
 	if !ok {
 		return
 	}
-	ids := make([]string, 0, len(listed))
-	for sourceID := range listed {
+	ids := make([]string, 0, len(absent))
+	for sourceID := range absent {
 		if !round.asked[sourceID] {
 			ids = append(ids, sourceID)
 		}
@@ -230,7 +299,7 @@ func (round *departedMarkRound) read(ctx context.Context, source StrategySource,
 			round.lookups[DepartedMarkInvalid]++
 			continue
 		}
-		round.lookups[departedMarkResult(mark, found, listed[sourceID])]++
+		round.lookups[departedMarkResult(mark, found, absent[sourceID])]++
 		if found {
 			round.marks[sourceID] = mark
 		}

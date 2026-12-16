@@ -609,7 +609,7 @@ func (reconciler *SourceReconciler) Refresh(
 	// absences reads a mark, and only theirs.
 	reuse := reconciler.reusableFor(read, roundKey, reconciler.now())
 	if reuse != nil && !holdsLastGood {
-		if pending := pendingRemovals(reuse.catalog.Dispositions); len(pending) > 0 {
+		if pending := pendingRemovals(reuse.catalog); len(pending) > 0 {
 			marks.read(ctx, source, pending)
 			if marks.endsAnyGrace(pending) {
 				reuse = nil
