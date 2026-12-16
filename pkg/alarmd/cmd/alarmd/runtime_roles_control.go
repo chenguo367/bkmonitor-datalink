@@ -261,13 +261,8 @@ func openProductionControlRoleBundle(
 	if err != nil {
 		return nil, err
 	}
-	fleetStore.Meter(recorder)
-	operatorFleetLoads(fleetStore, observationMemory)
-	// The source round splits realtime groups by their current owners'
-	// readings (016 B9 section 11, 3c).
-	core.RealtimeInput.withSeriesPlans(fleetStore, core.ReadyWorkers.currentOwners, recorder.ObserveRealtimeSeriesPlanRead)
 	// A control process is the preferred candidate: it plans the lookback.
-	controlOwnership.WithLookbackPlanner(fleetStore, true, recorder)
+	wireLeaderFleetStore(core, controlOwnership, fleetStore, true, recorder, observationMemory)
 	service, err := fleet.NewService(controlPlaneExpectation{repository: core.Repository}, registryReplicas{store: core.Ownership},
 		fleetStore, 6*cfg.PhaseTwo.Control.ReconcileInterval.Duration(), external.Now)
 	if err != nil {

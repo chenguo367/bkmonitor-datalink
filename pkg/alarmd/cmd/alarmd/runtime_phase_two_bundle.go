@@ -1130,19 +1130,12 @@ func openProductionPhaseTwoBundleAssembly(
 	if err != nil {
 		return nil, err
 	}
-	// The fleet store's own meters. It shares the runtime client with
-	// everything else on this connection, so its traffic is invisible in the
-	// per-connection counters; these are written by it alone.
-	fleetStore.Meter(recorder)
-	// A whole view a reader asks for is an operator's read: the memory line
-	// counts what its snapshots decode to and reports a view read past it,
-	// never refuses it. A page holds it until its answer is written, and a
-	// view kept in the diagnoses' cache is counted as it is kept. The verdict
-	// scrape reads without asking.
-	operatorFleetLoads(fleetStore, observationMemory)
-	// The Leader's lookback planning reads the Workers' late lists and keeps
-	// its plan set in the same store; a fallback Leader pauses it.
-	productionOwnership.WithLookbackPlanner(fleetStore, phaseTwoControlCandidacy(cfg) == ownership.ControlCandidacyPreferred, recorder)
+	// The fleet store's own meters (it shares the runtime client with everything else on this connection, so its
+	// traffic is invisible in the per-connection counters), an operator's view reads, the series-plan readings the
+	// source round splits realtime groups by, and the lookback planning a fallback Leader pauses: all the Leader's
+	// rounds read from the store, installed as every assembly that may lead installs them (wireLeaderFleetStore).
+	wireLeaderFleetStore(core, productionOwnership, fleetStore, phaseTwoControlCandidacy(cfg) == ownership.ControlCandidacyPreferred,
+		recorder, observationMemory)
 	// Freshness has to be shorter than the snapshot TTL, or a replica that
 	// stops publishing goes straight from fresh to absent and the stale branch
 	// never fires. The two say different things: stale means alive but stuck,
