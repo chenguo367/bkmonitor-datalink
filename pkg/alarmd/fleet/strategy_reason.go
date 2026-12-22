@@ -94,6 +94,7 @@ type ReasonFacts struct {
 	Window        *WindowReason   `json:"window,omitempty"`
 	Refusal       *RefusalReason  `json:"refusal,omitempty"`
 	Withheld      *WithheldReason `json:"withheld,omitempty"`
+	PartialRead   *PartialRead    `json:"partial_read,omitempty"`
 }
 
 // ReadHoldReason is a held object's hold, in seconds: how late the data has
@@ -270,6 +271,10 @@ func factSentence(check Check, row Anomaly, at time.Time) (string, *ReasonFacts,
 			&ReasonFacts{Refusal: &RefusalReason{Code: row.Failure.Code}}, true
 	case (check == CheckQueryRefused || check == CheckQueryTargetMissing) && row.Failure != nil && row.Failure.Code != "":
 		return checkSentence(check) + "（查询服务答复 " + row.Failure.Code + "）", &ReasonFacts{Refusal: &RefusalReason{Code: row.Failure.Code}}, true
+	case check == CheckBackendNotAnswering && row.PartialRead != nil && row.PartialRead.ShortSlices < row.PartialRead.Slices:
+		partial := *row.PartialRead
+		return fmt.Sprintf("上一轮只读到一部分：分 %d 片查询，%d 片没有读全，没读到的序列没有判定，其余照常判定；由 alarmd 维护方查明是查询服务慢还是切得不够细",
+			partial.Slices, partial.ShortSlices), &ReasonFacts{PartialRead: &partial}, true
 	case windowChecks[check] && row.Coverage != nil && row.Coverage.Short > 0:
 		window := &WindowReason{WorstValid: row.Coverage.WorstValid, WorstRequired: row.Coverage.WorstRequired}
 		return checkSentence(check) + fmt.Sprintf("（最差的窗口只有 %d 个有效点，要 %d 个）", window.WorstValid, window.WorstRequired),

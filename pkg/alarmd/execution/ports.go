@@ -115,7 +115,12 @@ type HostBusiness interface {
 	// that cannot tell the two apart reads a cold index as a target that
 	// resolved to nobody. It is a method rather than a field on the answer so
 	// that a caller asking about a whole target asks once.
-	HostIndexResolved() bool
+	//
+	// hosts is how many the caller is asking about. An index that cannot be
+	// answered from is a dependency down for a caller with hosts to ask about,
+	// and nothing at all for one with none: a no-data Plan of a tenant without
+	// hosts asks this every round.
+	HostIndexResolved(hosts int) bool
 }
 
 // TenantHostBusiness is a HostBusiness that answers each tenant from its own

@@ -262,9 +262,11 @@ type phaseTwoMetrics struct {
 	activationHeader                *activationHeaderCollector
 	activationBlocked               *activationBlockedCollector
 	liveReserve                     *liveReserveCollector
+	slotDiverting                   *slotDivertingCollector
 	roundMemory                     *roundMemoryCollector
 	stateSeriesHeld                 *stateSeriesHeldCollector
 	targetGroup                     *targetGroupCollector
+	cmdbTenants                     *cmdbTenantCollector
 	effectiveClose                  *effectiveCloseCollector
 	logLines                        *logLinesCollector
 	observerPanics                  *observerPanicsCollector
@@ -350,6 +352,7 @@ type phaseTwoMetrics struct {
 	dueIndex                        dueIndexMetrics
 	handover                        handoverMetrics
 	slotProgress                    slotProgressMetrics
+	missedRounds                    missedRoundsMetrics
 	sreActions                      *sreActionMetrics
 	cliAuth                         *cliAuthMetrics
 	controlFacts                    controlFactsMetrics
@@ -440,11 +443,16 @@ var phaseTwoQueryInflightKinds = []string{"normal", "retry", "replay", "probe"}
 // both use, so the two cannot spell it differently.
 const QueryPermitKindLookback = "lookback"
 
+// QueryPermitKindMissed is the same of the reads of missed rounds, and their
+// queue's in the waiting reading.
+const QueryPermitKindMissed = "missed"
+
 // phaseTwoQueryPermitKinds are the holders of a query permit: every operation,
-// and the lookback, which borrows permits from the same pool without being an
-// operation or passing admission. The permit readings carry it so the pool's
-// occupancy adds up and a reader can tell how much of it re-reads take.
-var phaseTwoQueryPermitKinds = append(append([]string(nil), phaseTwoQueryInflightKinds...), QueryPermitKindLookback)
+// and the lookback and the reads of missed rounds, which borrow permits from
+// the same pool without being an operation or passing admission. The permit
+// readings carry them so the pool's occupancy adds up and a reader can tell
+// how much of it re-reads take.
+var phaseTwoQueryPermitKinds = append(append([]string(nil), phaseTwoQueryInflightKinds...), QueryPermitKindLookback, QueryPermitKindMissed)
 var phaseTwoQueryAdmissionResults = []observability.Result{
 	observability.ResultStarted,
 	observability.ResultSuccess,
@@ -1006,6 +1014,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	metrics.dueIndex = newDueIndexMetrics()
 	metrics.handover = newHandoverMetrics()
 	metrics.slotProgress = newSlotProgressMetrics()
+	metrics.missedRounds = newMissedRoundsMetrics()
 	metrics.sreActions = newSREActionMetrics()
 	metrics.cliAuth = newCLIAuthMetrics()
 	metrics.controlFacts = newControlFactsMetrics()
@@ -1071,7 +1080,8 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	// Group is the control API's.
 	metrics.inputSlices = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem,
 		Name: "worker_input_slices_total", Help: "Slices the input of completed Slots read in slices was read in, by outcome: landed, read and " +
-			"evaluated, and discarded, let go past the slice limit while they streamed and split. A Slot read " +
+			"evaluated, and discarded, let go past the slice limit while they streamed and split. short counts those " +
+			"of landed answered short of whole: their Slot completed degraded, what they did not read not judged. A Slot read " +
 			"whole counts nothing. Read beside worker_sliced_slots_total: their ratio is the slices a sliced Slot " +
 			"reads."}, []string{"outcome"})
 	// The window pipeline's parts of the Slots' clock, which the completion
@@ -1129,7 +1139,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, family := range observability.SeriesNotEvaluatedFamilies {
 		metrics.seriesNotEvaluated.WithLabelValues(family, "delivered_not_taken_up")
 	}
-	for _, outcome := range []string{"landed", "discarded"} {
+	for _, outcome := range []string{"landed", "discarded", "short"} {
 		metrics.inputSlices.WithLabelValues(outcome)
 	}
 	for _, verdict := range observability.FirstSeenVerdicts {
@@ -2338,9 +2348,11 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	metrics.activationHeader = newActivationHeaderCollector()
 	metrics.activationBlocked = newActivationBlockedCollector()
 	metrics.liveReserve = newLiveReserveCollector()
+	metrics.slotDiverting = newSlotDivertingCollector()
 	metrics.roundMemory = newRoundMemoryCollector()
 	metrics.stateSeriesHeld = newStateSeriesHeldCollector()
 	metrics.targetGroup = newTargetGroupCollector()
+	metrics.cmdbTenants = newCMDBTenantCollector()
 	metrics.effectiveClose = newEffectiveCloseCollector()
 	metrics.logLines = newLogLinesCollector()
 	metrics.observerPanics = newObserverPanicsCollector()
@@ -3054,8 +3066,8 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
 		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyBatches, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeVMReads, m.realtimeVMReadFailures, m.realtimeIdentityChecks, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.sourceStrategiesRemoved, m.sourceDepartedMarkLookups, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
-	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
-		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.openEpisodeGate, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
+	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.missedRounds.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
+		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.slotDiverting, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.cmdbTenants, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.openEpisodeGate, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
 		m.redisPool, m.renewalGate, m.stateCache, m.stateWitness, m.stateRedisReads, m.canonicalEncoding, m.datasetRecordIDs, m.legacyPodCache,
 		m.seriesAdmission, m.cmdbAddressDiffers, m.cmdbPlacedByHostID, m.cmdbIndexHosts, m.cmdbIndexServiceInstances, m.cmdbIndexBusinessMappings, m.cmdbIndexRecordsRefused, m.hostDisableMonitorStates, m.cmdbIndexAge, m.cmdbIndexPublish,
@@ -3211,6 +3223,7 @@ func (m phaseTwoMetrics) observe(observation observability.Observation) {
 		}
 	}
 	if facts := observation.CursorAdvance; facts != nil {
+		m.missedRounds.observeSkipped(*facts)
 		reason := string(observability.ReasonOther)
 		for _, known := range execution.ForwardSkipReasons {
 			if facts.Reason == string(known) {
@@ -4784,6 +4797,7 @@ func (m phaseTwoMetrics) observeSlicing(usage *observability.SlotBudgetUsageFact
 		m.slicedSlots.Inc()
 		m.inputSlices.WithLabelValues("landed").Add(float64(usage.InputSlices))
 		m.inputSlices.WithLabelValues("discarded").Add(float64(usage.InputSlicesDiscarded))
+		m.inputSlices.WithLabelValues("short").Add(float64(usage.InputSlicesShort))
 	}
 	for verdict, count := range [...]uint64{usage.FirstSeenJudged, usage.FirstSeenRanBefore, usage.FirstSeenSlicedRead} {
 		m.firstSeenCandidates.WithLabelValues(observability.FirstSeenVerdicts[verdict]).Add(float64(count))

@@ -635,6 +635,7 @@ var DEPENDENCY = {
   REDIS: 'Redis（控制面与状态存储）',
   QUERY_BACKEND: '查询后端',
   CONTROL_SOURCE: '策略源',
+  CMDB_CACHE: 'CMDB 缓存（主机、拓扑、动态分组，平台写）',
   KAFKA: 'Kafka（输出）',
   NONE: 'alarmd 自身（预算、截止、定义）',
   UNLOCATED: '依赖待定位'
@@ -917,6 +918,8 @@ var DEGRADATION = {
   REALTIME_HOLD_REFUSED: '副本上有实时 QG 的持有连续 3 次上报都被拒：这些 QG 的实时 Slot 按拒绝原因直接读成不可用（实时输入或其集群没配置、冻结的 Plan 持有不了）；是哪些 QG、什么原因见说明，配置补上或 QG 不再读实时后自行消失',
   REALTIME_STALLED: '副本上有实时 QG 的输入流现在缺数（整条断流或部分卡住）：这些周期改按汇聚链路（VM）判，VM 也答不全的周期读成 PARTIAL；是哪些 topic、几个 QG、从什么时候开始、最近 10 分钟按 VM 判了几个周期、几个没判见说明，输入恢复后自行消失',
   REALTIME_IDENTITY_MISMATCH: '副本确认有表的序列在实时输入和汇聚链路（VM）里身份不一样：一边多带了另一边没有的标签，同一条序列走轮询和走实时会是两个身份（换路由时告警换身份重开，断流按 VM 判时会多投一份）；是哪些表、哪一边多、多了哪些标签见说明，存储或清洗那边标签对齐后自行消失',
+  CMDB_INDEX_UNUSABLE: '有租户的 CMDB 主机缓存为空、过期或从没读到，而且有策略或序列正要用它：按主机、拓扑选目标的策略这期间一条序列都不进检测，按主机判的无数据不判，序列的主机状态不核；连接本身是通的，查写缓存的那一方。是哪些租户、从什么时候开始、多少条策略见说明，缓存重新写入后自行消失',
+  TARGET_GROUPS_UNREAD: '动态分组缓存连续 3 分钟读不出：先用上一份分组顶着，超过时限后引用这些分组的策略解析不出目标、不再检测；哪一份缓存、什么原因、多少条策略见说明，读到后自行消失',
 };
 
 // What each line owes past its sentence, per check and held to the Go list:
@@ -2461,6 +2464,7 @@ function objectRow(anomaly, check, group) {
       + (windowCoverage.short_rounds ? '，连续 ' + windowCoverage.short_rounds + ' 轮' : '')
       + windowProgress(windowCoverage)
       + (windowCoverage.unusable ? '，检测用不了 ' + windowCoverage.unusable + ' 个：' + windowCoverage.unusable_reason : '')
+      + (windowCoverage.unread_inputs ? '，其中 ' + windowCoverage.unread_inputs + ' 个是另一路输入没读到：' + windowCoverage.unread_reasons.join('、') : '')
       + (windowCoverage.abnormal_on_incomplete ? '，不完整窗口上报了 ' + windowCoverage.abnormal_on_incomplete + ' 个异常' : '')
     : '—', 'mono');
   if (windowCoverage && windowCoverage.guarded) {
@@ -3541,6 +3545,15 @@ function addressWords(dep) {
   return dep.address;
 }
 
+// The tenants whose host index cannot be decided on, and since when.
+function tenantIndexWords(w) {
+  var out = (w.tenants || []).filter(function (t) { return t.state !== 'usable'; }).slice(0, 5).map(function (t) {
+    return t.tenant_id + ' ' + t.state + (t.unusable_age_seconds != null ? ' 已 ' + elapsedLabel(t.unusable_age_seconds) : '')
+      + (t.unanswered_age_seconds != null ? '，' + elapsedLabel(t.unanswered_age_seconds) + '前有人要用' : '，没人要用');
+  });
+  return (w.tenants_total > 1 ? '；共 ' + w.tenants_total + ' 个租户' : '') + (out.length ? '；用不了的租户：' + out.join('；') : '');
+}
+
 // The writer column, per role: what was found and how old it is, or that
 // nothing was, or that the role has no writer to speak of.
 function writerWords(dep) {
@@ -3555,7 +3568,12 @@ function writerWords(dep) {
         + (w.state === 'marker_present' ? '；写入方标记 last_updated ' + (age ? '于 ' + age + '更新' : '存在') : '；没有 last_updated 标记');
     case 'cmdb_cache':
       return (w.present ? '有：' + w.count + ' 台主机' + (age ? '，来源刷新于 ' + age : '') : '没有：主机索引未加载')
-        + (w.state && w.state !== 'loaded' ? '（' + w.state + '）' : '');
+        + (w.state && w.state !== 'loaded' ? '（' + w.state + '）' : '')
+        + tenantIndexWords(w);
+    case 'target_group':
+      return (w.present ? '有：' + w.count + ' 个分组' : '没有分组')
+        + (w.state === 'refresh_failed' ? '，读取失败' + (w.failing_since_age_seconds != null ? '已 ' + elapsedLabel(w.failing_since_age_seconds) : '')
+          + (w.failing_reason ? '（' + w.failing_reason + '）' : '') : '');
     case 'dynamic_config':
       return (w.present ? '有：已加载' + (age ? '，' + age : '') : '没有') + (w.state ? '（' + w.state + '）' : '');
   }
@@ -3729,6 +3747,7 @@ var KIND_TEXT = {
   FILTERED_EMPTY: '过滤后为空（数据在，没有满足条件的对象）',
   ANSWER_TRUNCATED: '回答可能被分组上限截断',
   SOURCE_UNKNOWN_HELD: '无数据结束因数据源判不了被扣住',
+  TARGET_UNRESOLVED: '目标解析不了（CMDB 缓存答不出，没在检测）',
   NEW_ALERTS_BURST: '一小时内新开告警超过发现线',
   READ_BEFORE_COMPLETE: '首读早于数据到齐',
   READ_HELD: 'alarmd 推后首读',

@@ -200,6 +200,9 @@ type fleetPublisher struct {
 	// hold is then unknown. onOverdue hears an episode begin (began) and end.
 	holdOf    func(string) (int64, bool)
 	onOverdue func(episode fleet.OverdueEpisode, began bool)
+	// onTargetTransitions hears, at every publish, the strategies whose
+	// targets stopped or started being answered since the last.
+	onTargetTransitions func([]fleet.TargetTransition)
 	// onRestoreUnread hears an object whose record the restore read did not
 	// get, by why (restoreUnreadReason).
 	onRestoreUnread func(reason string)
@@ -439,6 +442,9 @@ func (publisher *fleetPublisher) restoreOwned(ctx context.Context, owned []execu
 
 func (publisher *fleetPublisher) publishOnce(ctx context.Context) {
 	snapshot := publisher.snapshot(ctx)
+	if publisher.onTargetTransitions != nil && publisher.tracker != nil {
+		publisher.onTargetTransitions(publisher.tracker.TakeTargetTransitions())
+	}
 	// The outcome is reported either way, including success. Reporting only
 	// failures would leave the observer unable to tell recovery from silence,
 	// and silence is exactly what a broken publisher produces.
@@ -891,6 +897,9 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 		// age: rounds completing whole, later than their time_delay says,
 		// and the time_delay that would need no hold for the owner to set.
 		snapshot.ReadHeld = publisher.tracker.ReadHeld(snapshot.ReadHolds)
+	}
+	if publisher.tracker != nil {
+		snapshot.TargetsUnresolved = publisher.tracker.TargetsUnresolved()
 	}
 	snapshot.OverdueEpisodes = append([]fleet.OverdueEpisode(nil), publisher.overdueEpisodes...)
 	// Which strategies evaluate on the objects this replica holds, for its

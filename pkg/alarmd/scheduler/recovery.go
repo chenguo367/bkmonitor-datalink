@@ -210,6 +210,9 @@ type recoveryAttempt struct {
 	nextAt    time.Time
 	failures  uint32
 	probeUsed bool
+	// queryFailed says an attempt ended for a reason a later read may answer
+	// (execution.TransientFailure).
+	queryFailed bool
 }
 
 func (runner *Runner) operationFor(
@@ -241,7 +244,7 @@ func (runner *Runner) operationFor(
 // the Query Group in its delayed queue instead of retrying on every tick.
 // There is deliberately no attempt-count cap here: the Slot is already time
 // bounded by recovery_until, after which the source finalizes it.
-func (runner *Runner) recordExecutionFailure(slot FrozenSlot, at time.Time) {
+func (runner *Runner) recordExecutionFailure(slot FrozenSlot, err error, at time.Time) {
 	if !runner.flights.recoveryEnabled {
 		return
 	}
@@ -249,6 +252,7 @@ func (runner *Runner) recordExecutionFailure(slot FrozenSlot, at time.Time) {
 		runner.attempt = &recoveryAttempt{contract: slot.Contract}
 	}
 	runner.attempt.failures++
+	runner.attempt.queryFailed = runner.attempt.queryFailed || execution.TransientFailure(err)
 	runner.attempt.next = execution.OperationRetry
 	runner.attempt.nextAt = at.Add(retryDelay(runner.flights.limits, runner.queryGroup, runner.attempt.failures))
 }
@@ -526,7 +530,10 @@ func (coordinator *FlightCoordinator) dispatchQueryPermitsLocked() {
 		canRecovery := len(coordinator.recoveryWaiters) > 0
 		canNormal := len(coordinator.normalWaiters) > 0
 		if !canRecovery && !canNormal {
-			return
+			if !coordinator.grantMissedReadLocked() {
+				return
+			}
+			continue
 		}
 		// Recovery takes every other permit only while no normal waiter is
 		// about to miss its deadline. A replay burst (a handover's takeovers)

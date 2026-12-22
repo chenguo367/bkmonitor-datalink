@@ -177,6 +177,14 @@ type WriterEvidence struct {
 	// them. Absent while it reads.
 	FailingSinceAgeSeconds *float64 `json:"failing_since_age_seconds,omitempty"`
 	FailingReason          string   `json:"failing_reason,omitempty"`
+	// Tenants is the host index the replica holds of each tenant, those it
+	// cannot decide on first and at most MaxCMDBTenantEvidence of the
+	// TenantsTotal: the facts above are the default tenant's alone. On the
+	// CMDB cache's entry only, as ScopeGroups is: the tenants whose dynamic
+	// groups, kept beside the host hash, are not being read, bounded alike.
+	Tenants      []TenantIndexEvidence `json:"tenants,omitempty"`
+	TenantsTotal int                   `json:"tenants_total,omitempty"`
+	ScopeGroups  []TenantGroupEvidence `json:"scope_groups,omitempty"`
 }
 
 // RefusedRecords is what the latest load of the CMDB caches read and could

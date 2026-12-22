@@ -17,37 +17,6 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 )
 
-// KeptRead is a later read of one Slot's frozen physical queries, kept for a
-// supplement of the Slot: the series of each query that the supplement is
-// to evaluate, as the provider delivered them.
-//
-// It is what a supplement runs on instead of a query. The supplement is
-// decided from the same read that found its series late, so the query
-// service is asked once for both, and the read is replayed through the same
-// series admission a first read goes through.
-type KeptRead interface {
-	// Replay delivers the kept series of one physical query, in the order
-	// they were read, and returns the query's completion restated for what
-	// it delivered: its delivery accumulated over those series alone, or
-	// empty when it kept none. An error means the query was not kept.
-	Replay(ctx context.Context, spec execution.PhysicalQuerySpec, sink execution.ProviderSeriesSink) (execution.ProviderCompletion, error)
-	// Keeps says whether the read holds the physical query of digest.
-	Keeps(digest execution.PhysicalQueryDigest) bool
-}
-
-type keptReadKey struct{}
-
-// WithKeptRead gives a supplement execution the read it runs on.
-func WithKeptRead(ctx context.Context, read KeptRead) context.Context {
-	return context.WithValue(ctx, keptReadKey{}, read)
-}
-
-// KeptReadOf is the read WithKeptRead gave ctx, if any.
-func KeptReadOf(ctx context.Context) (KeptRead, bool) {
-	read, found := ctx.Value(keptReadKey{}).(KeptRead)
-	return read, found && read != nil
-}
-
 // executeSupplement runs a supplement of a Slot on the read kept for it.
 //
 // Nothing here waits or queries: the Slot's data was ready when it was read,
@@ -94,7 +63,7 @@ func (source *Source) executeSupplement(
 	request execution.QueryExecutionRequest,
 	consumer execution.QueryExecutionConsumer,
 ) (execution.QueryExecutionCompletion, error) {
-	read, found := KeptReadOf(ctx)
+	read, found := execution.KeptReadOf(ctx)
 	if !found {
 		return execution.QueryExecutionCompletion{}, errors.New("alarmd access: a supplement runs on a kept read, and none was given")
 	}

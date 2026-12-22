@@ -101,6 +101,9 @@ func productionProgressStoreOptions(cfg config.Config, control progress.ControlS
 		// Each query-free completion of a Slot an earlier attempt applied
 		// whole: an attempt that ended between its apply and its commit.
 		AppliedWhole: recorder.RecordProgressQueryFreeApplied,
+		// Each range committed whose missed rounds went with the process that
+		// began it.
+		MissedRecordLost: recorder.RecordMissedRoundsRecordLost,
 	}
 }
 

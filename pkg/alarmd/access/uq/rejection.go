@@ -143,6 +143,11 @@ func bodyTraceID(body []byte) string {
 func rejectionClass(status int, body []byte) string {
 	text := bytes.ToLower(body)
 	switch {
+	case status == http.StatusBadRequest && bytes.Contains(text, []byte("[receive_timeout_transport_exception]")):
+		// Elasticsearch's name of the error, in brackets as the provider
+		// writes it ahead of its reason; a query that has the word in its
+		// conditions has it without.
+		return execution.RejectionClassStorageReadTimeout
 	case bytes.Contains(text, []byte("maxquerylen")) || bytes.Contains(text, []byte("too long query")):
 		// VictoriaMetrics' words for a query past -search.maxQueryLen.
 		return execution.RejectionClassQueryTooLong

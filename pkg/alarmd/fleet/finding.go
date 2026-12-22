@@ -182,6 +182,8 @@ func checkOnCounts(anomaly Anomaly, schedule Schedule) (check Check, under bool,
 		return CheckAnswerTruncated, true, false
 	case anomaly.Kind == KindSourceUnknownHeld:
 		return CheckSourceUnknownHeld, true, false
+	case anomaly.Kind == KindTargetUnresolved:
+		return CheckDependencyDown, true, false
 	case anomaly.Kind == KindNewAlertsBurst:
 		return CheckNewAlertsBurst, true, false
 	case anomaly.Kind == KindNoDataMemoryRefused:
@@ -788,8 +790,9 @@ var codeChecks = map[string]verdict{
 	"SNAPSHOT_UNAVAILABLE": storeDown(),
 	// A target read from the CMDB caches: in part is the caches as they
 	// stand - members dropped, nodes missing - and the round runs on what
-	// resolved; not at all is the caches unreadable. Target lines reach no
-	// round row, so these record the decision.
+	// resolved; not at all is the caches unreadable or not to be decided on,
+	// which a TARGET_UNRESOLVED row carries: its round completes like any
+	// other, having admitted nothing.
 	"TARGET_RESOLUTION_INCOMPLETE":  isNormal,
 	"TARGET_RESOLUTION_UNAVAILABLE": otherDown(),
 	"SNAPSHOT_RETRY_PENDING":        storeDown(),

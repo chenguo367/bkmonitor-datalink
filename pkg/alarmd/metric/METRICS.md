@@ -475,6 +475,30 @@ What the latest CMDB index load read and could not use, set on every refresh: ho
 
 Service instances in the in-memory CMDB index the target filter decides on; zero while a series names an instance is an instance cache nobody writes, and such series are admitted with the gap named.
 
+## alarmd_cmdb_tenant_index_degraded
+
+Labels: `bk_tenant_id`
+
+1 while a tenant's CMDB host index cannot be decided on, 0 while it can, by tenant: the default tenant's is also cmdb_host_index_degraded, by reason. At most 100 tenants, the default first, then those that cannot be decided on.
+
+## alarmd_cmdb_tenant_index_hosts
+
+Labels: `bk_tenant_id`
+
+Hosts in a tenant's in-memory CMDB index, by tenant; the tenants of cmdb_tenant_index_degraded.
+
+## alarmd_cmdb_tenant_index_published_age_seconds
+
+Labels: `bk_tenant_id`
+
+Since the writer published what is held of a tenant's CMDB index, by tenant; 0 where the writer does not say. The tenants of cmdb_tenant_index_degraded.
+
+## alarmd_cmdb_tenant_indexes
+
+Labels: `state`
+
+Tenants whose CMDB host index this process holds, by its state: usable, never_loaded, index_stale (past its bound) or index_empty. A tenant without hosts is index_empty and harms nothing while nothing asks for one; an index something needed - a target over hosts, a record that names a host, the hosts a no-data Plan tracks - is the CMDB_INDEX_UNUSABLE degradation, also when CMDB holds no host of that tenant while its data names some: an index that lost its hosts looks the same.
+
 ## alarmd_config_unknown_keys
 
 Keys in the configuration file that no field reads, retired keys and misspellings: ignored, named on stderr at startup, never a reason to refuse to start. Non-zero means the chart renders something this image no longer reads.
@@ -672,6 +696,10 @@ Record ids of columnar Dataset points derived outside a window: read from a run 
 ## alarmd_dataset_record_ids_kept_runs_total
 
 Columnar Dataset runs (one series' consecutive points) that keep their record ids, because at least one id is not the one derived from the series and the point's source time. A run whose every id is the derived one keeps none, 64 bytes a point less, and a window derives them when it reads the series. Every producer of Datasets builds its records from derived ids, so this stays zero; a rising count is a producer that does not, whose input is held at 64 bytes a point more than the share was measured at.
+
+## alarmd_dependency_failed_rounds_total
+
+Rounds whose own query was answered and a query for another input of theirs - the history a ring ratio compares with - was not, for a reason asking again may answer. Such a round is judged without the input and is not judged again.
 
 ## alarmd_diagnostic_redis_dial_retries_total
 
@@ -1464,6 +1492,28 @@ Seconds since a long-running loop last finished a turn, successful or not, by lo
 Labels: `loop`
 
 How long one turn of a long-running loop took, by loop, failed turns included. control is the refresh and reconcile loop; dispatch is the scheduler's queue loop, measured up to the wait. The liveness bound on a loop is judged against the longest turn this shows.
+
+## alarmd_missed_round_read_seconds_total
+
+Labels: `part`
+
+Seconds the reads of missed rounds took, by part: waiting for a permit, and reading, the slowest query of each. The answered round is judged that much later.
+
+## alarmd_missed_round_reads_total
+
+Labels: `result`
+
+Queries sent for missed rounds, by how the read they are of came back: answered, or failed when one of its queries did. One read sends as many as the round does, and one read is sent for each slice of a round read in slices. They are queries beyond the rounds' own.
+
+## alarmd_missed_rounds_record_lost_total
+
+Times the missed rounds of a Query Group were lost with the process that held them: it had begun to skip a range of expired rounds and ended before writing it. How many rounds is not known, and missed_rounds_total counts none of them.
+
+## alarmd_missed_rounds_total
+
+Labels: `outcome`
+
+Rounds whose query was not answered, once each as it is accounted for, by what became of it. A round missed is asked for again by the first round after it that is answered, before that one is judged. reasked: judged on the later answer, its alerts at their own time. Every other outcome is a round not judged, by why: too_many, older than the rounds one round asks for (its longest trigger window, 5 to 10); contract_expired, past what is kept of it; config_changed, of a strategy or query since changed; no_time, the answered round had no time left for it; busy, no permit of the query budget came in that time; ask_failed, the read was not answered or was refused; no_room, no memory for its answer; near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a part was answered; not_transient, it failed for a reason asking again does not answer; plan_failed, it could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds still waiting for an answered round are not here yet.
 
 ## alarmd_multi_detect_recovery_held_total
 
@@ -2527,6 +2577,10 @@ Labels: `reason`
 
 Slots of Query Groups this process holds that were sent to replay before their normal read started, by reason, counted once per Slot: readiness_late, the Slot's readiness - its settling wait and read hold - landed so near its query deadline that less time was left than its query takes (the group's own reading, the previous owner's as the group's read-hold record keeps it, or the configured floor), so a normal read would have been cut off at the deadline with no data; replay reads it late but whole under a deadline of its own. A Slot due before a takeover is counted under replay_takeover_slots_total{outcome="diverted"} instead. The group's own reading is its last whole first reads, a Slot sent here among them: its replay's whole read is timed as the normal round in its place, when it took no longer than that round's whole budget, readiness to the query deadline its read is cut at, the live one - longer, no normal round could read it, and the degraded pool, which only a normal round decides, judges the group instead of every round being sent here. Read with progress_completion_causes_total{cause="PRIMARY_INPUT_UNAVAILABLE",reason="QUERY_TIMEOUT"}: the rounds counted here are the ones that no longer appear there.
 
+## alarmd_slot_diverting_query_groups
+
+Query Groups this replica holds that had 3 rounds or more sent to replay for their lateness (slot_diversions_total, readiness_late) since the last round read in its own time. A round past its deadline replayed as backlog, or given up, is neither: the slowest Query Groups have them between their diversions and stay counted. Each replica counts only its own: the deployment's is the sum. slot_diversions_total adds up Slots and cannot tell a few Query Groups diverted every round from many diverted once; this can: its rate high and this near zero is rounds late here and there, this high is queries that stay too slow for their rounds. Which they are is on the slot_diverted line, one a Query Group an hour.
+
 ## alarmd_slot_execute_slow_total
 
 Labels: `operation`
@@ -2883,13 +2937,13 @@ A Plan's stable segments (014 B3: its mark and member pages) read once a Slot be
 
 ## alarmd_state_segment_renew_script_seconds
 
-How long each state_segment_renew script that renewed its keys ran, by the server's clock as the script measures it, from its first TIME to its last: the same reading over_budget counts past 2.5 ms (state_segment_renewal_total), with no Redis call of its own. A script a stale fence refused ran no renewal and is not counted, so the count is the scripts that ran less those refusals. The script's clock misses what the server spends before its first line and after its last: against the server's slow log for the same 11,200 scripts of 1 to 256 keys on Redis 5.0.9, the slow log was longer by 256 us at p99.99 and 262 us at most (delta_max). A script the slow log puts past 2.5 ms ran past 2.5 ms less delta_max, 2.238 ms, by its own clock, so the share of scripts past the 0.0022 bucket bounds from above the share past 2.5 ms the slow log would show. The 0.002 bucket is the conservative reading: it holds for a margin up to 500 us, twice the one measured on an idle host, for a server whose core is slower. Both shares within the bar is the bar met; the 0.0022 share alone within it is met per the calibration, with less than twofold headroom.
+How long each state_segment_renew script that renewed its keys ran, by the server's clock as the script measures it, from its first TIME to its last: the same reading over_budget counts past 2.5 ms (state_segment_renewal_total), with no Redis call of its own. A script a stale fence refused ran no renewal and is not counted, so the count is the scripts that ran less those refusals and less state_segment_renewal_total{result="script_unmeasured"}: a server that holds its clock still while a script runs (Redis 7.2.5; 5.0.9 does not) gives no reading here, and an empty histogram is not a fast one. There, redis_script_duration_seconds{script="state_segment_renew"} bounds each script from above by its pipeline's round trip, and the server's slow log times the script itself, once slowlog-log-slower-than is 2500 or less (its default, 10000, leaves 2.5 to 10 ms out); commandstats gives one mean over every script's evalsha. The script's clock misses what the server spends before its first line and after its last: against the server's slow log for the same 11,200 scripts of 1 to 256 keys on Redis 5.0.9, the slow log was longer by 256 us at p99.99 and 262 us at most (delta_max). A script the slow log puts past 2.5 ms ran past 2.5 ms less delta_max, 2.238 ms, by its own clock, so the share of scripts past the 0.0022 bucket bounds from above the share past 2.5 ms the slow log would show. The 0.002 bucket is the conservative reading: it holds for a margin up to 500 us, twice the one measured on an idle host, for a server whose core is slower. Both shares within the bar is the bar met; the 0.0022 share alone within it is met per the calibration, with less than twofold headroom.
 
 ## alarmd_state_segment_renewal_total
 
 Labels: `result`
 
-The renewals of a Plan's member pages due - a quarter of the shorter of the lifetime their last renewal gave and this round's since it (014 B3 3.5) - by result: renewed and failed, pages whose scripts all answered or not (a failed page's renewal time stays, and it is renewed whole next round); missing, member State keys a renewal found gone (not made again: they read MISSING_WARMING); over_budget, renewal scripts of at most 256 keys that ran past 2.5 ms by the server's clock; fallback_write, pages unrenewed for half their lifetime, whose members are written whole - in the second stage counted only, every State being written; fallback_unrenewable, the same of a page no earlier round could have renewed - unrenewed for less than its Plan's interval past the quarter lifetime it falls due by - by design: a lifetime of two intervals or less (a Plan keeping one point, or one its horizon cuts short), or a new page, made staggered, of a Plan whose keys live under four intervals; fallback_stalled, the same of a Plan whose rounds stopped - the Slot's evaluation time past its mark's round by more than its interval, or the round a retry or a replay late for its time (a replay short of time is the normal round in its place) - whatever its renewals did. missing and fallback_write zero, and over_budget at most 1e-4 of the state_segment_renew scripts that ran (redis_script_total{script="state_segment_renew",command=~"eval|evalsha",outcome="ok"}, one per script, pipeline members included, over the same window), over every lifetime tier is the third stage's bar: over_budget is the script's own clock and a lower bound, the server's slow log the reading of its tail; fallback_unrenewable and fallback_stalled are not read in it.
+The renewals of a Plan's member pages due - a quarter of the shorter of the lifetime their last renewal gave and this round's since it (014 B3 3.5) - by result: renewed and failed, pages whose scripts all answered or not (a failed page's renewal time stays, and it is renewed whole next round); missing, member State keys a renewal found gone (not made again: they read MISSING_WARMING); over_budget, renewal scripts of at most 256 keys that ran past 2.5 ms by the server's clock; script_unmeasured, renewal scripts that renewed their keys on a server whose clock stands still while a script runs (Redis 7.2.5; on 5.0.9 it moves): neither over_budget nor state_segment_renew_script_seconds says anything of them; fallback_write, pages unrenewed for half their lifetime, whose members are written whole - in the second stage counted only, every State being written; fallback_unrenewable, the same of a page no earlier round could have renewed - unrenewed for less than its Plan's interval past the quarter lifetime it falls due by - by design: a lifetime of two intervals or less (a Plan keeping one point, or one its horizon cuts short), or a new page, made staggered, of a Plan whose keys live under four intervals; fallback_stalled, the same of a Plan whose rounds stopped - the Slot's evaluation time past its mark's round by more than its interval, or the round a retry or a replay late for its time (a replay short of time is the normal round in its place) - whatever its renewals did. missing and fallback_write zero, and over_budget at most 1e-4 of the state_segment_renew scripts that ran (redis_script_total{script="state_segment_renew",command=~"eval|evalsha",outcome="ok"}, one per script, pipeline members included, over the same window), over every lifetime tier is the third stage's bar: over_budget is the script's own clock and a lower bound, the server's slow log the reading of its tail, and with script_unmeasured above zero the only one; fallback_unrenewable and fallback_stalled are not read in it.
 
 ## alarmd_state_segment_rounds_total
 
@@ -3341,7 +3395,7 @@ Listings of a Query Group's dimension values asked of the provider at its cold s
 
 Labels: `outcome`
 
-Slices the input of completed Slots read in slices was read in, by outcome: landed, read and evaluated, and discarded, let go past the slice limit while they streamed and split. A Slot read whole counts nothing. Read beside worker_sliced_slots_total: their ratio is the slices a sliced Slot reads.
+Slices the input of completed Slots read in slices was read in, by outcome: landed, read and evaluated, and discarded, let go past the slice limit while they streamed and split. short counts those of landed answered short of whole: their Slot completed degraded, what they did not read not judged. A Slot read whole counts nothing. Read beside worker_sliced_slots_total: their ratio is the slices a sliced Slot reads.
 
 ## alarmd_worker_no_data_absences_total
 
@@ -3443,13 +3497,13 @@ The configured permit ceiling, exported beside the occupancy so a reader does no
 
 Labels: `kind`
 
-Cumulative permit-hold time by holder - each operation, and the lookback - including permits still held. Its rate over a window is the mean number of permits occupied in that window, so rate divided by worker_query_permit_budget is the fraction of the budget in use. Permits that are never released keep raising it, which is the intended behaviour: a stuck query should look like permanent occupancy rather than disappear.
+Cumulative permit-hold time by holder - each operation, the lookback, and missed reads - including permits still held. Its rate over a window is the mean number of permits occupied in that window, so rate divided by worker_query_permit_budget is the fraction of the budget in use. Permits that are never released keep raising it, which is the intended behaviour: a stuck query should look like permanent occupancy rather than disappear.
 
 ## alarmd_worker_query_permits_held
 
 Labels: `kind`
 
-Query permits held at the moment of the scrape, by holder: each operation, and the lookback. This is an instant, not an average: a scrape that lands between two queries reports what is running then, which is why it must NOT be used to judge whether the budget is full. Use the rate of worker_query_permit_seconds_total for that.
+Query permits held at the moment of the scrape, by holder: each operation, the lookback, and missed reads. This is an instant, not an average: a scrape that lands between two queries reports what is running then, which is why it must NOT be used to judge whether the budget is full. Use the rate of worker_query_permit_seconds_total for that.
 
 ## alarmd_worker_query_permits_waiting
 

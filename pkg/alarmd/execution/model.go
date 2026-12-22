@@ -231,7 +231,12 @@ type SlotExecutionRequest struct {
 	// read: it is read whole, one request a query, never in the slices its
 	// memory holds.
 	QueryCooldownProbe bool
-	Operation          Operation
+	// QueryFailed is a non-identity scheduler fact, like ShareExceeded: an
+	// attempt at this Slot ended for a reason a later read may answer
+	// (TransientFailure). A Slot given up after it is a round to ask for
+	// again (MissedRounds).
+	QueryFailed bool
+	Operation   Operation
 	// ReplayDistance and ReplayAgeMillis are a replay's distance and its age
 	// past its deadline as the scheduler judged them (SlotRecoveryFacts),
 	// non-identity facts like ReplayExpired, zero for any other operation. A
@@ -269,9 +274,15 @@ type SlotExecutionRequest struct {
 	// 6.1); nil where the request was built without it, and then the Slot
 	// reads them itself. Never validated, digested or sent.
 	SourcesConsumed *PlansConsumed `json:"-"`
+	// Reask is the missed rounds to ask for again with this one; nil when
+	// the record has none, or this round sends no query.
+	Reask *Reask `json:"-"`
 }
 
 func (request SlotExecutionRequest) Validate() error {
+	if err := request.Reask.Validate(request.Contract); err != nil {
+		return err
+	}
 	if err := request.Contract.Validate(); err != nil {
 		return err
 	}
@@ -374,6 +385,14 @@ type QueryExecutionRequest struct {
 	// before it, not the schedule (the readiness of a Slot is its first
 	// read's).
 	FollowingRead bool
+	// AttemptStartedAt is when the window of the attempt a FollowingRead is
+	// of began, for an attempt whose window is counted from its own start - a
+	// retry, a replay or a probe. Its reads share one window, as long as one
+	// read of the whole Query Group has, begun again by each slice answered
+	// with series until one runs out of time: a backend that answers is read
+	// to the end, one that does not costs one window. Zero, a read's window
+	// is its own.
+	AttemptStartedAt time.Time
 }
 
 type followingSlotKey struct{}
@@ -2239,6 +2258,13 @@ type HistoryCoverage struct {
 	// data's.
 	Unusable       uint32
 	UnusableReason string
+	// UnreadInputs is how many of Unusable had an input of the round that was
+	// not read - the week back of a year-on-year strategy timed out - and
+	// UnreadReasons every reason they were not. Counted apart from the first
+	// reason, which one record of another kind can take: a hundred series, the
+	// first's value missing, would file ninety-nine unread inputs under it.
+	UnreadInputs  uint32
+	UnreadReasons contract.InputFailures
 	// Windows names the worst of the short windows: which series and Level,
 	// how full, and which positions are empty -- the minutes the counts
 	// above add up and lose. Worst shortfall first, at most
@@ -2474,6 +2500,10 @@ func (coverage *HistoryCoverage) ObserveUnusable(reason string) {
 	if coverage.UnusableReason == "" {
 		coverage.UnusableReason = reason
 	}
+	if unread := contract.InputFailureOf(reason); unread != 0 {
+		coverage.UnreadInputs++
+		coverage.UnreadReasons |= unread
+	}
 }
 
 // Observe folds one Level summary in. Zero required points means the window
@@ -2539,6 +2569,8 @@ func (coverage *HistoryCoverage) Merge(other HistoryCoverage) {
 	if coverage.UnusableReason == "" {
 		coverage.UnusableReason = other.UnusableReason
 	}
+	coverage.UnreadInputs += other.UnreadInputs
+	coverage.UnreadReasons |= other.UnreadReasons
 	if other.Short > 0 && other.WorstRequired-other.WorstValid > coverage.WorstRequired-coverage.WorstValid {
 		coverage.WorstValid, coverage.WorstRequired = other.WorstValid, other.WorstRequired
 	}
@@ -4322,9 +4354,17 @@ type ProgressCommitRequest struct {
 	// ContentScope is declared to the fence of this write; see
 	// SlotExecutionRequest.ContentScope.
 	ContentScope string
+	// Missed is what the round does to the record's missed rounds beside
+	// what its primary says (MovedMissedRounds).
+	Missed MissedRoundsMove
 }
 
 func (request ProgressCommitRequest) Validate() error {
+	if request.Missed.Summary != nil {
+		if err := request.Missed.Summary.Validate(); err != nil {
+			return err
+		}
+	}
 	if request.Identity.QueryGroup == "" {
 		return errors.New("alarmd execution: complete Progress identity is required")
 	}
@@ -4526,6 +4566,15 @@ type ScheduleProgress struct {
 	// it rejects it): after either, a Plan reads its sources again where its
 	// own records are gone or older than them, as before it consumed them.
 	SourcesConsumed []PlanSourcesFrom `json:",omitempty"`
+	// Missed is the rounds whose data a later round is still to ask for
+	// again, nil when there are none (MissedRounds), and LastReask how the
+	// last of them ended. A build without the fields ignores them and
+	// writes the record back without them, which is no missed round. A range
+	// record leaves both out, its decoder before them rejecting a field it
+	// does not know; the process that began the range puts Missed back when
+	// it commits it (progress.Store).
+	Missed    *MissedRounds `json:"missed,omitempty"`
+	LastReask *ReaskSummary `json:"last_reask,omitempty"`
 }
 
 // LastCompletionSummary is one committed round, as the commit already knew it.
@@ -4754,6 +4803,16 @@ func (progress ScheduleProgress) Validate() error {
 	}
 	if progress.LastFullSlot < 0 || progress.LastFullSlot >= progress.NextSlot {
 		return errors.New("alarmd execution: invalid last FULL Slot")
+	}
+	if progress.Missed != nil {
+		if err := progress.Missed.validateBefore(progress.NextSlot); err != nil {
+			return err
+		}
+	}
+	if progress.LastReask != nil {
+		if err := progress.LastReask.Validate(); err != nil {
+			return err
+		}
 	}
 	if progress.LastCompletionKind != "" && !validCompletionKind(progress.LastCompletionKind) {
 		return errors.New("alarmd execution: invalid last completion kind")
@@ -5127,6 +5186,10 @@ type SlotBudgetUsage struct {
 	// they streamed.
 	InputSlices          uint64
 	InputSlicesDiscarded uint64
+	// InputSlicesShort is those of InputSlices a query of answered short of
+	// whole - timed out, not asked for want of time, or partial: the Slot
+	// completes degraded, what they did not read not judged.
+	InputSlicesShort uint64
 	// FirstSeenJudged, FirstSeenRanBefore and FirstSeenSlicedRead are the
 	// Plans that could be first-seen - new to their activation, without a
 	// marker - the Slot judged first-seen, found to have run, and warmed up

@@ -197,6 +197,9 @@ type slicedSource struct {
 	// slice: a read it holds waits as a provider's does, ending with its
 	// context.
 	hold func(ctx context.Context, slice execution.InputSlice)
+	// ends, when set, is told each read as it is asked and may end it there:
+	// a read its attempt's window ended, or one asked past it.
+	ends func(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer) (execution.QueryExecutionCompletion, error, bool)
 	// afterRead, when set, runs as each read its answer completed without an
 	// error returns, given its slice: the read is back, not yet judged.
 	afterRead func(slice execution.InputSlice)
@@ -217,6 +220,12 @@ func (source *slicedSource) holding(slice execution.InputSlice) int {
 	return count
 }
 
+// holdsHost is whether slice holds the series of host.
+func (source *slicedSource) holdsHost(slice execution.InputSlice, host string) bool {
+	in, err := slice.Matches(map[string]string{"host": host, "cloud": "", "zone": ""})
+	return err == nil && in
+}
+
 func (source *slicedSource) Execute(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer) (execution.QueryExecutionCompletion, error) {
 	if source.beforeRead != nil {
 		source.beforeRead()
@@ -233,6 +242,11 @@ func (source *slicedSource) Execute(ctx context.Context, request execution.Query
 	}
 	source.started.Add(1)
 	source.ports.record("query")
+	if source.ends != nil {
+		if completion, err, ended := source.ends(ctx, request, consumer); ended {
+			return completion, err
+		}
+	}
 	call := slicedCall{slice: request.Slice, ctx: ctx, readAhead: fmt.Sprintf("%T", consumer) == "*worker.sliceReadAhead"}
 	if source.hold != nil {
 		if source.hold(ctx, request.Slice); ctx.Err() != nil {
@@ -400,6 +414,7 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 		completeness = source.completeness(reads, held)
 	}
 	physical := execution.PhysicalQueryCompletion{Ref: "provider-result-1", PhysicalQuery: "physical-query-1",
+		Range:         &execution.PhysicalQueryRange{Primary: true, AskedSeconds: 60, AcceptedSeconds: 60},
 		QueryRevision: queryRevision, Completeness: completeness, DataState: execution.DataStateData, Delivery: delivery,
 		Stats: execution.ProviderStats{QueryMillis: source.queryMillis,
 			SharedFrameWaitConsumerMicros: source.frameWait, SharedFrameWaitReaderMicros: 2 * source.frameWait}}
@@ -479,6 +494,8 @@ type slicedFixture struct {
 	// pool is the retained-byte pool build gives the coordinator, slicedPool
 	// when unset.
 	pool uint64
+	// now, when set, is the coordinator's clock.
+	now func() time.Time
 	// counts, when set, is told how each Slot began and why one that began
 	// was not committed, as the bundle tells the metric recorder.
 	counts *slotCounts
@@ -498,8 +515,14 @@ func newSlicedFixture(t *testing.T, series []slicedSeries, facts *execution.Quer
 	source := &slicedSource{t: t, ports: ports, series: series, facts: facts}
 	observations := make([]observability.Observation, 0)
 	fixture := &slicedFixture{ports: ports, state: state, source: source, observations: &observations}
-	fixture.coordinator = fixture.build(t, worker.Ports{Activation: ports, State: state, GapGuard: ports, Events: ports}, maxStates)
+	fixture.coordinator = fixture.build(t, workerPortsOf(fixture), maxStates)
 	return fixture
+}
+
+// workerPortsOf is the ports of the fixture's own a coordinator is built
+// with: another one built with them is another replica over the same store.
+func workerPortsOf(fixture *slicedFixture) worker.Ports {
+	return worker.Ports{Activation: fixture.ports, State: fixture.state, GapGuard: fixture.ports, Events: fixture.ports}
 }
 
 // build makes the coordinator with the fixture's ports, the ones a case may
@@ -521,7 +544,8 @@ func (fixture *slicedFixture) build(t *testing.T, replaced worker.Ports, maxStat
 	coordinator, err := worker.NewSlotExecutionCoordinator(worker.Ports{OpenAlerts: ports, Finalization: ports,
 		Activation: replaced.Activation, Query: query, Sequencer: ports, Evaluator: replaced.Evaluator, Admission: ports,
 		GapGuard: replaced.GapGuard, NoData: worker.SharedNoDataStore, Hosts: worker.SharedHostBusiness,
-		Events: replaced.Events, State: replaced.State, Progress: ports, ExecutionEvidence: newMemoryEvidenceStore(), SlotCounts: counts,
+		MissedRounds: replaced.MissedRounds,
+		Events:       replaced.Events, State: replaced.State, Progress: ports, ExecutionEvidence: newMemoryEvidenceStore(), SlotCounts: counts, Now: fixture.now,
 		Observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
 			// Said from every stream of a Slot consumed side by side.
 			slicedObservationsMu.Lock()

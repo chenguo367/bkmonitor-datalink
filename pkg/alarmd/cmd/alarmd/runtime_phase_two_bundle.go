@@ -323,6 +323,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// untouched: diagnostics must not change what the pipeline reports.
 	fleetTracker := fleet.NewTracker(baseObserver, cfg.PhaseTwo.Worker.ID, external.Now)
 	recorder.SetFleetTrackerSource(fleetTracker.Dropped)
+	recorder.SetSlotDivertingSource(fleetTracker.SlotsDiverting)
 	// How long a Query Group may wait for this Worker's view to carry it
 	// before the wait is listed: the old Leader's lease running out, a
 	// candidate taking the lead (and publishing) on a refresh tick, the
@@ -618,6 +619,7 @@ func openProductionPhaseTwoBundleAssembly(
 		}
 	}()
 	go maintainCMDBIndex(cmdbIndexCtx, cmdbIndex, recorder)
+	recorder.SetCMDBTenantSource(func() []metric.CMDBTenantReading { return cmdbTenantReadings(cmdbIndex.Healths()) })
 	// What a target plan's dynamic references resolve against, once per
 	// Plan per Slot (decision-017). The group store, when there is one,
 	// refreshes on the same cadence as the host index and stops with it.
@@ -697,6 +699,7 @@ func openProductionPhaseTwoBundleAssembly(
 		ObserveSeriesPulled:       seriesPullTally.Add,
 		Lookback:                  lookbackEngine,
 		LiveReserve:               liveReserve,
+		MissedReadPermit:          missedReadPermit(flights),
 		PlanSkips: &saltswitch.Skips{
 			Reader:  saltSwitchovers,
 			Observe: recorder.ObserveSaltSwitchoverRound,
@@ -779,7 +782,7 @@ func openProductionPhaseTwoBundleAssembly(
 	closeLegacyClients := func() error {
 		var errs []error
 		for index, client := range legacyClients {
-			errs = append(errs, shutdownStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
+			errs = append(errs, closeStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
 		}
 		return errors.Join(errs...)
 	}
@@ -934,6 +937,9 @@ func openProductionPhaseTwoBundleAssembly(
 		SlotCounts: recorder,
 		// Every wait of a read ahead for room, as it ends.
 		ReadAheadWaits: recorder,
+		// A round's missed rounds, read by the polled source - a realtime
+		// round reads none of the query service's - and what became of them.
+		MissedRounds: querySource, MissedRoundCounts: recorder, PostQueryTail: liveReserve.PostQueryTail,
 		// Linked only with the link's control plane: without it the copy is
 		// never refreshed and can never judge, and the worker keeps no
 		// no-data end index.
@@ -1475,19 +1481,19 @@ func openProductionPhaseTwoBundleAssembly(
 			closers := []error{shutdownStep("stop realtime", realtimeErr), shutdownStep("shut down events", events.Shutdown(shutdownCtx)),
 				shutdownStep("close cli", closeCLI()), shutdownStep("shut down traces", shutdownTraces(shutdownCtx, traces))}
 			if !runtimeClientIsSource {
-				closers = append(closers, shutdownStep("close runtime client", runtimeClient.Close()))
+				closers = append(closers, closeStep("close runtime client", runtimeClient.Close()))
 			}
 			if cmdbClientOwned {
-				closers = append(closers, shutdownStep("close cmdb client", cmdbClient.Close()))
+				closers = append(closers, closeStep("close cmdb client", cmdbClient.Close()))
 			}
 			if dynamicConfigClientOwned {
-				closers = append(closers, shutdownStep("close dynamic config client", dynamicConfigClient.Close()))
+				closers = append(closers, closeStep("close dynamic config client", dynamicConfigClient.Close()))
 			}
 			if closeSpaceRoute != nil {
-				closers = append(closers, shutdownStep("close space route client", closeSpaceRoute()))
+				closers = append(closers, closeStep("close space route client", closeSpaceRoute()))
 			}
 			if targetGroupClientOwned {
-				closers = append(closers, shutdownStep("close target group client", targetGroupClient.Close()))
+				closers = append(closers, closeStep("close target group client", targetGroupClient.Close()))
 			}
 			return errors.Join(append(closers, closeLegacyClients())...)
 		},
@@ -1520,7 +1526,7 @@ func openProductionPhaseTwoBundleAssembly(
 			resultErr = errors.Join(resultErr, realtime.stop())
 		}
 	}()
-	bundle.cmdbIndex = cmdbIndex
+	bundle.cmdbIndex, bundle.targetGroups = cmdbIndex, groupStore
 	// The link's close by filter, where its control plane is named: the
 	// inactive and scope closes send through it, and the control leader's
 	// absent and edit closes decide through it.
@@ -1657,8 +1663,9 @@ func openProductionPhaseTwoBundleAssembly(
 		leaderRound:         bundle.leaderRoundFleetFacts,
 		viewStream:          viewStreamFleetFacts(bundle.dependencies.ViewStreamStats, external.Now),
 		source:              bundle.sourceFleetFacts,
-		endpoints: withTargetGroups(endpointFactsSource(cfg, sharing, recorder, cmdbIndex.Default(), platformSettings,
-			bundle.sourceFleetFacts, events.State, external.Now), groupStore, external.Now),
+		endpoints: withCMDBTenants(withTargetGroups(endpointFactsSource(cfg, sharing, recorder, cmdbIndex.Default(), platformSettings,
+			bundle.sourceFleetFacts, events.State, external.Now), groupStore, external.Now), cmdbIndex, scopeGroups, external.Now),
+		onTargetTransitions: targetTransitionLines(logger, external.Now),
 		// The same snapshot the readiness endpoint serves, so the fleet and
 		// the probe cannot disagree about one replica.
 		readiness: readinessFactsSource(health),

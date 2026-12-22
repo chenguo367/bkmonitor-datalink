@@ -46,25 +46,7 @@ func TestAHistoryReadPastTheStoragesSampleLimitIsNamedAsThat(t *testing.T) {
 	fixture.serve(false, 5, lifecycleHostA)
 	var refused atomic.Int64
 	fixture.interceptQueries(func(writer http.ResponseWriter, request *http.Request) bool {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			t.Errorf("read a query: %v", err)
-		}
-		request.Body = io.NopCloser(bytes.NewReader(body))
-		var asked struct {
-			EndTime string `json:"end_time"`
-		}
-		if err := json.Unmarshal(body, &asked); err != nil {
-			t.Errorf("query %s: %v", body, err)
-		}
-		end, err := strconv.ParseInt(asked.EndTime, 10, 64)
-		if err != nil {
-			t.Errorf("end_time %q: %v", asked.EndTime, err)
-		}
-		if end > 1_000_000_000_000 {
-			end /= 1000
-		}
-		if end > fixture.clock.Load()/1000-week/2 {
+		if queryEnd(t, request) > fixture.clock.Load()/1000-week/2 {
 			return false
 		}
 		refused.Add(1)
@@ -126,4 +108,65 @@ func TestAHistoryReadPastTheStoragesSampleLimitIsNamedAsThat(t *testing.T) {
 		strings.Contains(failure.Text, "vmstorage") {
 		t.Fatalf("the row's failure = %+v, want the class and none of the provider's words", failure)
 	}
+}
+
+// A year-on-year strategy whose week back was refused for two rounds and is
+// read again. Its window is short of those two minutes until they slide out,
+// and they are told as minutes not read whole for the refusal: the primary
+// had the series in both, so its absence is no reading of them.
+func TestMinutesWhoseHistoryWasRefusedAreNotTheSeriesAbsence(t *testing.T) {
+	const week, firstRefused, lastRefused = 7 * 24 * 3600, 8, 9
+	fixture := startLifecycleFixture(t, lifecycleStrategy{revision: 7, noDataOff: true, checkWindow: 5, edit: func(item map[string]any) {
+		item["algorithms"] = []any{map[string]any{"level": 1, "type": "SimpleYearRound", "config": map[string]any{"floor": 50, "ceil": nil}}}
+	}}, nil)
+	fixture.serve(false, 5, lifecycleHostA)
+	var refusing atomic.Bool
+	fixture.interceptQueries(func(writer http.ResponseWriter, request *http.Request) bool {
+		if !refusing.Load() || queryEnd(t, request) > fixture.clock.Load()/1000-week/2 {
+			return false
+		}
+		writer.WriteHeader(http.StatusBadRequest)
+		_, _ = writer.Write([]byte(sampleLimitAnswer))
+		return true
+	})
+	for round := int64(1); round <= lastRefused+1; round++ {
+		refusing.Store(round >= firstRefused && round <= lastRefused)
+		fixture.mustAttempt(round)
+	}
+	rows := fixture.tracker.Anomalies()
+	if len(rows) != 1 || rows[0].Coverage == nil || len(rows[0].Coverage.Windows) != 1 {
+		t.Fatalf("rows = %+v, want the one Query Group with its one short window", rows)
+	}
+	window := rows[0].Coverage.Windows[0]
+	if len(window.Holes) != 2 || window.Verdict != fleet.VerdictInputIncomplete {
+		t.Fatalf("window = %+v, want the two refused minutes and the verdict %s", window, fleet.VerdictInputIncomplete)
+	}
+	for _, hole := range window.Holes {
+		if hole.Cause != fleet.HoleInputIncomplete || hole.Reason != "QUERY_REJECTED" {
+			t.Errorf("the refused minute %s is %s for %q, want %s for QUERY_REJECTED", hole.At, hole.Cause, hole.Reason, fleet.HoleInputIncomplete)
+		}
+	}
+}
+
+// queryEnd is a query's end_time in seconds, its body left to be read again.
+func queryEnd(t *testing.T, request *http.Request) int64 {
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		t.Errorf("read a query: %v", err)
+	}
+	request.Body = io.NopCloser(bytes.NewReader(body))
+	var asked struct {
+		EndTime string `json:"end_time"`
+	}
+	if err := json.Unmarshal(body, &asked); err != nil {
+		t.Errorf("query %s: %v", body, err)
+	}
+	end, err := strconv.ParseInt(asked.EndTime, 10, 64)
+	if err != nil {
+		t.Errorf("end_time %q: %v", asked.EndTime, err)
+	}
+	if end > 1_000_000_000_000 {
+		end /= 1000
+	}
+	return end
 }

@@ -472,8 +472,13 @@ func readinessBudgetInvalidBinding(binding NamedInputBinding) bool {
 		binding.Completeness == CompletenessUnavailable && binding.DataState == DataStateUnknown &&
 		binding.Disposition == AccessUnavailable &&
 		(binding.ReasonCode == ReasonCode(contract.ReasonReadinessBudgetInvalid) ||
-			binding.ReasonCode == ReasonCode(contract.ReasonSaltSwitchover)) &&
+			SkippedForSaltSwitchover(binding.ReasonCode)) &&
 		binding.ImpactScope == ImpactPlan
+}
+
+// SkippedForSaltSwitchover says reason is a Plan's round not read for a table's salt switchover (016 section 5.7).
+func SkippedForSaltSwitchover(reason ReasonCode) bool {
+	return reason == ReasonCode(contract.ReasonSaltSwitchover)
 }
 
 // emptyShareOfDataCompletion reports whether binding is the EMPTY consumer

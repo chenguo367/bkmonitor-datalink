@@ -19,7 +19,6 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
-	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -124,7 +123,7 @@ func TestASupplementOfASlotBeforeAnEditIsWritten(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: series})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -186,7 +185,7 @@ func TestASupplementWrittenUnderAGenerationTheNewOneHasRunPastIsCounted(t *testi
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held, hold,
 		execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil {
 		t.Fatalf("Supplement() error = %v", err)
@@ -247,7 +246,7 @@ func TestASupplementUnderAnOpenGuardIsNotCarriedAcrossAnEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime := fixture.runner.(*settlingRuntime).phaseTwoQueryGroupRuntime.(*productionPhaseTwoQueryGroup)
-	facts, err := supplementOnceTheViewAllows(t, runtime, access.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
+	facts, err := supplementOnceTheViewAllows(t, runtime, execution.WithKeptRead(testwait.Context(t), recheckedRead{client: client}), held,
 		fixture.progress(ctx).LastCompletion.Contract.ReadHoldMillis, execution.SupplementScope{Series: []execution.SeriesIdentityDigest{digests[supplementHostB]}})
 	if err != nil || facts.Admitted != 1 {
 		t.Fatalf("Supplement() = (%+v, %v), want host B admitted", facts, err)

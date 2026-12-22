@@ -44,12 +44,15 @@ type seriesDecoder struct {
 	// buffer for its next value; nil for an answer read a frame at a time,
 	// whose frames are bounded where they are read.
 	window *valueWindow
+	// earlier splits the answer of a query asked from earlier for its missed
+	// rounds; nil for one asked for its own range.
+	earlier *earlierSplit
 }
 
 func (client *Client) newSeriesDecoder(attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) *seriesDecoder {
 	return &seriesDecoder{client: client, attempt: attempt, sink: sink, scanned: scanned,
 		ref: providerResultRef(attempt), cut: newTermsCutCounter(attempt.Spec), decodeStarted: client.now(),
-		named: newNamedOutputDecoding(attempt)}
+		named: newNamedOutputDecoding(attempt), earlier: client.newEarlierSplit(attempt)}
 }
 
 func (session *seriesDecoder) accept(ctx context.Context, series responseSeries, encodedBytes uint64) error {
@@ -75,6 +78,12 @@ func (session *seriesDecoder) accept(ctx context.Context, series responseSeries,
 		return ErrTotalRecordsExceeded
 	}
 	session.totalRecords += uint64(len(series.Values))
+	if session.earlier != nil {
+		var own bool
+		if encodedBytes, own = session.earlier.take(ctx, session, &series, encodedBytes); !own {
+			return nil
+		}
+	}
 	session.pending = append(session.pending, normalizing{series: series, encodedBytes: encodedBytes})
 	if session.framed {
 		return nil
@@ -89,6 +98,7 @@ func (session *seriesDecoder) accept(ctx context.Context, series responseSeries,
 // the same way. The first error one meets ends the answer's deliveries: the
 // series after it are not handed on.
 func (session *seriesDecoder) handOn(ctx context.Context) error {
+	session.earlier.handOn(ctx)
 	if session.failed != nil || len(session.pending) == 0 {
 		return session.failed
 	}
@@ -164,6 +174,13 @@ func (session *seriesDecoder) limitCompletion(completion *execution.ProviderComp
 // request it answered (statusExcerpt).
 func (session *seriesDecoder) finish(ctx context.Context, status *responseStatus, isPartial *bool, resultTableIDs []string) (execution.ProviderCompletion, error) {
 	completion, err := session.complete(ctx, status, isPartial, resultTableIDs)
+	if err == nil && session.earlier != nil {
+		if session.earlier.cut(session.totalSeries) {
+			return session.client.responseContractUnavailable(session.attempt, execution.ReasonCode(contract.ReasonQueryUnavailable),
+				execution.ResponseRouteDetail(execution.ResponseFailureLimitEarlierGroups), completion.DataState, completion.Delivery, resultTableIDs, completion.Stats), nil
+		}
+		session.earlier.complete(ctx, status, isPartial, resultTableIDs)
+	}
 	if excerpt := statusExcerpt(status); err == nil && excerpt != "" {
 		for index := range completion.RouteFacts.Attempts {
 			completion.RouteFacts.Attempts[index].Request = &execution.RequestFacts{Excerpt: excerpt}

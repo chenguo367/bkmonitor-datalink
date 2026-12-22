@@ -25,6 +25,7 @@ type indexLoader interface {
 // instance hash alone, onto a held index's hosts. Reader is one; a loader
 // that is not is loaded whole every refresh.
 type groupReader interface {
+	LoadOver(ctx context.Context, now time.Time, held *Index) (*Index, error)
 	ReadPublishMarks(ctx context.Context) (PublishMarks, error)
 	ReadServiceInstances(ctx context.Context, held *Index, published time.Time) (*Index, error)
 	ServiceInstancesPublished(ctx context.Context) (bool, error)
@@ -105,6 +106,13 @@ type Store struct {
 	derivedBound atomic.Int64
 	maxGap       atomic.Int64
 	lastJudged   string
+	// unusableSince is the refresh that found the index not one to decide
+	// on, the store's making for one never loaded, kept while the reason
+	// changes; unansweredAt when a caller last needed
+	// an answer the index could not be decided on for (NoteUnanswered), in
+	// Unix nanoseconds, zero when none has.
+	unusableSince time.Time
+	unansweredAt  atomic.Int64
 
 	mutex sync.RWMutex
 	index *Index
@@ -219,7 +227,7 @@ func NewStore(reader indexLoader, options StoreOptions) (*Store, error) {
 	}
 	return &Store{reader: reader, maxAge: options.MaxAge, publishedMaxAge: options.PublishedMaxAge, now: now,
 		observeRead: options.ObserveRead, publishedMaxAgeCap: options.PublishedMaxAgeCap,
-		onTransition: options.OnTransition, tenant: DefaultTenant, lastJudged: IndexNeverLoaded,
+		onTransition: options.OnTransition, tenant: DefaultTenant, lastJudged: IndexNeverLoaded, unusableSince: now(),
 		holdBound: identityHoldRefreshes * options.RefreshInterval}, nil
 }
 
@@ -524,9 +532,27 @@ func (store *Store) targetIndex() (*Index, string, error) {
 // indistinguishable from a target whose hosts have all gone; past the bound
 // the answers are facts nobody can vouch for, and no-data judges only on
 // facts that were there, as admission does on the same judgement.
-func (store *Store) HostIndexResolved() bool {
+//
+// hosts is how many hosts the caller is asking about: with some, an index
+// that may not be decided on is noted as one that was needed
+// (NoteUnanswered); with none, nothing was.
+func (store *Store) HostIndexResolved(hosts int) bool {
 	_, reason := store.Usable()
+	if reason != "" && hosts > 0 {
+		store.NoteUnanswered()
+	}
 	return reason == ""
+}
+
+// NoteUnanswered records that a caller needed the host index for a decision
+// and it could not be decided on: a target selector, a record that names a
+// host, no-data's host resolution. An index nothing asks - a tenant with no
+// hosts whose Plans name none - is empty and harms nothing; one that is asked
+// is a dependency down, and this is what tells the two apart.
+func (store *Store) NoteUnanswered() {
+	if store != nil {
+		store.unansweredAt.Store(store.now().UnixNano())
+	}
 }
 
 // Refresh brings the held index up to what the writer has published, and
@@ -593,8 +619,13 @@ func (store *Store) refreshAll(ctx context.Context, reason string) error {
 	if store.firstAttempt.IsZero() {
 		store.firstAttempt = store.now()
 	}
+	held := store.index
 	store.mutex.Unlock()
-	index, err := store.reader.Load(ctx, store.now())
+	load := store.reader.Load
+	if reader, over := store.reader.(groupReader); over {
+		load = func(ctx context.Context, now time.Time) (*Index, error) { return reader.LoadOver(ctx, now, held) }
+	}
+	index, err := load(ctx, store.now())
 	if err != nil {
 		return store.refreshFailed(err, reason)
 	}
@@ -694,6 +725,9 @@ func (store *Store) noteJudgement() {
 	reason := store.judge(index)
 	from := store.lastJudged
 	store.lastJudged = reason
+	if from == "" && reason != "" {
+		store.unusableSince = store.now()
+	}
 	store.mutex.Unlock()
 	if reason == from || store.onTransition == nil {
 		return
@@ -785,6 +819,13 @@ type Health struct {
 	// degradation of the store: each such record is taken as absent, and an
 	// index whose every host was refused is index_empty.
 	Refused RefusedRecords
+	// DegradedSince is since when the index has not been one to decide on,
+	// whichever reasons it went through: the store's making for one never
+	// loaded, zero while it is usable.
+	DegradedSince time.Time
+	// UnansweredAt is when a caller last needed an answer the index could not
+	// be decided on for (NoteUnanswered), zero when none has.
+	UnansweredAt time.Time
 }
 
 func (store *Store) Health() Health {
@@ -795,9 +836,13 @@ func (store *Store) Health() Health {
 	defer store.mutex.RUnlock()
 	health := Health{Refreshes: store.refreshes, Unchanged: store.unchanged, PublishedBound: store.publishedBound(),
 		PublishMaxGap: time.Duration(store.maxGap.Load())}
+	if at := store.unansweredAt.Load(); at != 0 {
+		health.UnansweredAt = time.Unix(0, at)
+	}
 	if store.index == nil {
 		health.Degraded = true
 		health.DegradedReason = IndexNeverLoaded
+		health.DegradedSince = store.degradedSince()
 		return health
 	}
 	now := store.now()
@@ -817,7 +862,17 @@ func (store *Store) Health() Health {
 		health.SourceAge = now.Sub(source)
 	}
 	if reason := store.judge(store.index); reason != "" {
-		health.Degraded, health.DegradedReason = true, reason
+		health.Degraded, health.DegradedReason, health.DegradedSince = true, reason, store.degradedSince()
 	}
 	return health
+}
+
+// degradedSince is since when an index not usable now has not been: the
+// refresh that found it so, or now when its age crossed the bound since the
+// last refresh. Called with the lock held.
+func (store *Store) degradedSince() time.Time {
+	if store.lastJudged != "" {
+		return store.unusableSince
+	}
+	return store.now()
 }

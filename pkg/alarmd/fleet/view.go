@@ -247,6 +247,15 @@ type QueryRangeFact struct {
 	AcceptedSeconds int64  `json:"accepted_seconds"`
 }
 
+// PartialRead is an object's latest completed Slot read in slices some of
+// which were answered short of whole: the round is degraded, what they did not
+// read not judged, the rest judged as usual.
+type PartialRead struct {
+	Slot        int64  `json:"slot"`
+	Slices      uint64 `json:"slices"`
+	ShortSlices uint64 `json:"short_slices"`
+}
+
 // QueryPhases is the object's latest completed Slot's physical queries split
 // at their answers' first byte: the wait before it (the query service
 // computing the query) and the body after (the answer carried, read and
@@ -946,6 +955,11 @@ type HistoryCoverage struct {
 	// not carry, the value has the wrong shape, or an algorithm declined it.
 	Unusable       uint32 `json:"unusable,omitempty"`
 	UnusableReason string `json:"unusable_reason,omitempty"`
+	// UnreadInputs is how many of Unusable had another input of the round
+	// that was not read, and UnreadReasons why, every reason, strongest
+	// first: the detection had the record and not what it compares it with.
+	UnreadInputs  uint32   `json:"unread_inputs,omitempty"`
+	UnreadReasons []string `json:"unread_reasons,omitempty"`
 	// Resumed and Constrained are the series this round handled without
 	// summarising a window for them: Resumed because their State was already
 	// applied at this Slot's version, so the round was bookkeeping and not an
@@ -1169,9 +1183,10 @@ const (
 	// The round ran, the query answered whole and carried no record at all:
 	// the whole object had no data that minute, not this series alone.
 	HoleAnsweredEmpty HoleCause = "ROUND_ANSWERED_EMPTY"
-	// The round's query did not answer whole -- partial, unavailable, or the
-	// Slot skipped without a query -- so the minute was never seen whole.
-	// This side's or its dependency's, and the reason names which.
+	// The round's query did not answer whole -- partial, unavailable, another
+	// input it needs beside the primary not read, or the Slot skipped without
+	// a query -- so the minute was never seen whole. This side's or its
+	// dependency's, and the reason names which.
 	HoleInputIncomplete HoleCause = "ROUND_INPUT_INCOMPLETE"
 	// A record arrived at that minute and the Level could not use it: the
 	// strategy's or the detection's, and the row's unusable reason says why.
@@ -1700,6 +1715,8 @@ type Anomaly struct {
 	AnswerTruncation *AnswerTruncation `json:"answer_truncation,omitempty"`
 	// SourceUnknownHeld is the held Levels on a KindSourceUnknownHeld row.
 	SourceUnknownHeld *SourceUnknownHeld `json:"source_unknown_held,omitempty"`
+	// TargetUnresolved is what the target on a KindTargetUnresolved row waits on.
+	TargetUnresolved *TargetUnresolved `json:"target_unresolved,omitempty"`
 	// NewAlertsBurst is the hour's opens on a KindNewAlertsBurst row.
 	NewAlertsBurst *NewAlertsBurst `json:"new_alerts_burst,omitempty"`
 	// MemoryGap is a short window reaching back before the first round this
@@ -1849,6 +1866,9 @@ type Anomaly struct {
 	// this process has seen refused at state admission and not admitted
 	// since: the one refused most recently, with the store's sentence.
 	StateAdmissionRefusal *StateAdmissionRefusal `json:"state_admission_refusal,omitempty"`
+	// PartialRead is on every row of an object whose latest completed Slot
+	// read part of its slices short: how many of how many.
+	PartialRead *PartialRead `json:"partial_read,omitempty"`
 	// WireFormats is on every row of an object whose Plans this process has
 	// seen evaluate: the wire format each Plan's events are published as, by
 	// Plan, smallest strategy first, from the Plan's own evaluation line.
@@ -2194,6 +2214,10 @@ type Snapshot struct {
 	// MetricsUnexported says this replica serves /metrics nowhere: its
 	// public surface is restricted and it has no internal listener.
 	MetricsUnexported bool `json:"metrics_unexported,omitempty"`
+	// TargetsUnresolved is this replica's strategies whose targets wait on a
+	// CMDB cache, by source and tenant (Tracker.TargetsUnresolved). Bounded,
+	// it rides in the summary's head, for the standing to count them.
+	TargetsUnresolved []TargetUnresolvedFacts `json:"targets_unresolved,omitempty"`
 	// CLIUnavailable says this replica is configured for a restricted public
 	// surface and its CLI did not come up, so the surface stayed open.
 	CLIUnavailable bool `json:"cli_unavailable,omitempty"`
@@ -2981,6 +3005,15 @@ const (
 	// identities, and a stall read on the aggregation link delivers a series
 	// twice. The text names the tables, the side and the labels.
 	DegradationRealtimeIdentityMismatch DegradationKind = "REALTIME_IDENTITY_MISMATCH"
+	// DegradationCMDBIndexUnusable: a tenant's CMDB host index is empty, past
+	// its bound or never loaded, and something needed it: targets on hosts
+	// and topology admit nothing, no-data on hosts is not judged, and series
+	// are admitted without their host's state.
+	DegradationCMDBIndexUnusable DegradationKind = "CMDB_INDEX_UNUSABLE"
+	// DegradationTargetGroupsUnread: the refreshes of the dynamic groups
+	// targets name have failed for CMDBReadStanding: the groups held are
+	// served past them, and past their bound the targets do not resolve.
+	DegradationTargetGroupsUnread DegradationKind = "TARGET_GROUPS_UNREAD"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -2992,6 +3025,7 @@ var DegradationKinds = []DegradationKind{
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
 	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
 	DegradationRealtimeHoldRefused, DegradationRealtimeStalled, DegradationRealtimeIdentityMismatch,
+	DegradationCMDBIndexUnusable, DegradationTargetGroupsUnread,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.
@@ -3758,6 +3792,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationCLIAuthUnavailable, Replica: replica})
 		}
 		view.Degradations = append(view.Degradations, realtimeDegradations(replica, snapshot.RealtimeWorker)...)
+		view.Degradations = append(view.Degradations, cmdbDegradations(replica, snapshot)...)
 		// The horizon every replica resolves from the same layers; the first
 		// counted replica that reports one speaks for the deployment, and
 		// its name travels with it so a disagreement can be traced.

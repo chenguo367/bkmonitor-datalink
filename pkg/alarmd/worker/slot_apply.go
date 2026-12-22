@@ -851,6 +851,7 @@ func (apply *slotApply) complete(
 		}, nil
 	}
 	apply.reportEarlyMismatches(query)
+	noteRoundFailure(ctx, query)
 	primary, err := execution.DeriveStreamingPrimaryInputFact(header, bindings)
 	if err != nil {
 		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: derive PRIMARY input fact: %w", err)

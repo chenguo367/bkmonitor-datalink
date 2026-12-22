@@ -98,6 +98,9 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 			return execution.ExpiredRangeResult{}, errors.New("progress: expired range recent Gap count overflow before Begin")
 		}
 	}
+	// What the range record leaves out: read off the record the range began
+	// on, and put back on the one it commits.
+	held, remembered := store.ranges.of(identity.QueryGroup, p.First.Contract.Slot.EvaluationTime)
 	if commit {
 		gap := &execution.ProgressGapSummary{Kind: kind,
 			ReasonCode: reason,
@@ -118,7 +121,14 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		}
 		current.NextSlot, current.LastCompletionKind = p.Next, gap.Kind
 		current.CurrentOrRecentGap, current.UnfinishedRange = gap, nil
+		current.Missed, current.LastReask = held.missed.Joined(uint64(p.Count)), held.last
+		if held.missed == nil && request.QueryFailed {
+			current.Missed = &execution.MissedRounds{From: p.First.Contract.Slot.EvaluationTime, Rounds: uint64(p.Count)}
+		}
 	} else {
+		if current.UnfinishedRange == nil {
+			held, remembered = rangeHeld{missed: current.Missed, last: current.LastReask}, true
+		}
 		copy := p.Clone()
 		current.UnfinishedRange = &copy
 	}
@@ -137,6 +147,16 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 	store.settleWrite(identity.QueryGroup, request.OwnerFence, status, false, raw, value)
 	switch status {
 	case ownership.FencedCASApplied:
+		if !commit {
+			if remembered {
+				store.ranges.keep(identity.QueryGroup, p.First.Contract.Slot.EvaluationTime, held)
+			}
+			return execution.ExpiredRangeResult{Status: execution.ProgressCommitted}, nil
+		}
+		store.ranges.forget(identity.QueryGroup)
+		if !remembered && roundsBefore(ctx, store.options.Slots, current, p) && store.options.MissedRecordLost != nil {
+			store.options.MissedRecordLost()
+		}
 		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted}, nil
 	case ownership.FencedCASConflict:
 		return rangeConflict(execution.SkipRefusalCASConflict), nil

@@ -256,6 +256,9 @@ type Config struct {
 	// deadline its queries run under (execution.LiveReserve); nil runs every
 	// query under the plan's frozen reserve.
 	LiveReserve *execution.LiveReserve
+	// MissedReadPermit grants a read of missed rounds its queries' permits
+	// (ReadMissedRounds); nil asks for none.
+	MissedReadPermit MissedReadPermit
 	// ReadinessJudged says the caller judged the Slot ready itself - a
 	// realtime group's period source, by its watermark - so the source does
 	// not defer it again by the schedule's settling wait or the Slot's read
@@ -324,6 +327,14 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		recoveryStartedAt = arrivedAt
 		if recoveryStartedAt.IsZero() {
 			return execution.QueryExecutionCompletion{}, errors.New("alarmd access: recovery query start time is required")
+		}
+		if request.FollowingRead && !request.AttemptStartedAt.IsZero() {
+			// The attempt's window, not one of this slice's own: with one a
+			// slice, a retry read in slices from a backend slow as a whole
+			// ran for as many windows as it has slices, over every round due
+			// meanwhile. A slice begun past it is asked of no one, and
+			// completes as one out of budget does.
+			recoveryStartedAt = request.AttemptStartedAt
 		}
 	}
 	frozen, err := source.plans.ResolveFrozenPlan(ctx, request.Contract)

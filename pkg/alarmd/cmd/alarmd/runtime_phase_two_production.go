@@ -3218,6 +3218,11 @@ func (source observedProductionSlotSource) FreezeSupplement(ctx context.Context,
 	return next.FreezeSupplement(ctx, at, readHoldMillis)
 }
 
+// PlanReask is the wrapped source's plan of a Slot's missed rounds.
+func (source observedProductionSlotSource) PlanReask(ctx context.Context, slot scheduler.FrozenSlot) *execution.Reask {
+	return scheduler.PlanReask(ctx, source.next, slot)
+}
+
 // Supplement runs a supplement of one of this Query Group's completed Slots
 // on its Runner; see scheduler.Runner.Supplement.
 func (runtime *productionPhaseTwoQueryGroup) SupplementContract(ctx context.Context, at execution.EvaluationTime,
@@ -4073,7 +4078,7 @@ func slotBudgetUsageFacts(usage execution.SlotBudgetUsage) *observability.SlotBu
 		QueryWaitMillis:           usage.QueryWaitMillis, QueryBodyMillis: usage.QueryBodyMillis,
 		QueryWaitMillisMax: usage.QueryWaitMillisMax, QueryBodyMillisMax: usage.QueryBodyMillisMax,
 		QueryBodyMicros: usage.QueryBodyMicros, QueryBodyMicrosMax: usage.QueryBodyMicrosMax,
-		InputSlices: usage.InputSlices, InputSlicesDiscarded: usage.InputSlicesDiscarded,
+		InputSlices: usage.InputSlices, InputSlicesDiscarded: usage.InputSlicesDiscarded, InputSlicesShort: usage.InputSlicesShort,
 		FirstSeenJudged: usage.FirstSeenJudged, FirstSeenRanBefore: usage.FirstSeenRanBefore, FirstSeenSlicedRead: usage.FirstSeenSlicedRead,
 		InputSlicesReadAhead: usage.InputSlicesReadAhead, InputSlicesReadAheadOtherLeaf: usage.InputSlicesReadAheadOtherLeaf,
 		InputSlicesReadAheadYielded: usage.InputSlicesReadAheadYielded, InputSlicesReadAheadFailed: usage.InputSlicesReadAheadFailed,

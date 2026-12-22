@@ -380,6 +380,9 @@ type queryGroupState struct {
 	// their readiness slack, wall time and execution-slot waits
 	// (ReadinessSlack).
 	readiness *readinessWindow
+	// diverted is the object's rounds in a row sent to replay for their
+	// lateness (noteSlotDiversion).
+	diverted divertedRun
 	// prunedSkip is the last span of Slots this object never had evaluated
 	// because its cursor was moved past a pruned part of the timeline. It
 	// outlives the rounds around it on purpose: the object recovers immediately
@@ -611,11 +614,16 @@ type queryGroupState struct {
 	// sourceHeld is, per strategy, the Levels whose no-data end its process
 	// holds on a source that cannot be shown alive (KindSourceUnknownHeld).
 	sourceHeld map[StrategyRef]SourceUnknownHeld
+	// targetsUnresolved are the Plans whose targets did not resolve at their
+	// latest round (KindTargetUnresolved).
+	targetsUnresolved map[targetPlanKey]TargetUnresolved
 	// queryRanges is what the latest round's primary queries were sent
 	// asking for, nil before any round named it (QueryRanges).
 	queryRanges *QueryRanges
 	// queryPhases is the latest completed Slot's query phases.
 	queryPhases *QueryPhases
+	// partialRead is the latest completed Slot's, nil when it read whole.
+	partialRead *PartialRead
 	// Once cooldown exposes a failure, keep that evidence visible until a real healthy completion.
 	cooldownExposed bool
 	strategies      map[StrategyRef]struct{}
@@ -1011,6 +1019,9 @@ type Tracker struct {
 	blockedRounds  int
 	// awaitingViewBound is SetAwaitingViewBound's.
 	awaitingViewBound time.Duration
+	// targetTransitions are the targets that went in or out of unresolved
+	// since TakeTargetTransitions last took them, the latest of each.
+	targetTransitions map[TargetRef]TargetTransition
 	// skipDependencyWindow is how far before a span's first skip a store
 	// failure of the same object attributes the span to it
 	// (SetSkipDependencyWindow).
@@ -1267,6 +1278,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		observability.StageQueryBudgetResolved:
 		tracker.noteReadiness(queryGroup, trace.EvaluationTime, observation)
 	}
+	tracker.noteSlotDiversion(queryGroup, trace.EvaluationTime, observation)
 	// A page a round wrote whole because renewals did not keep it alive,
 	// kept for its line to be read after the fact; it goes on to whatever
 	// else it is.
@@ -1281,6 +1293,9 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 	if observation.Stage == observability.StageSourceLiveness {
 		tracker.noteSourceHeld(queryGroup, trace, observation.SourceLivenessHeld)
 		return
+	}
+	if observation.Stage == observability.StageTargetResolved {
+		tracker.noteTargetResolution(queryGroup, observation.TargetResolution)
 	}
 	if observation.Stage == observability.StageNewOpens {
 		tracker.noteNewOpens(queryGroup, trace, observation.NewOpens)
@@ -1379,6 +1394,10 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		if usage := observation.SlotBudgetUsage; usage != nil {
 			state.queryPhases = &QueryPhases{Slot: trace.EvaluationTime, WaitMillis: usage.QueryWaitMillis, BodyMillis: usage.QueryBodyMillis,
 				WaitMillisMax: usage.QueryWaitMillisMax, BodyMillisMax: usage.QueryBodyMillisMax}
+			state.partialRead = nil
+			if usage.InputSlicesShort > 0 {
+				state.partialRead = &PartialRead{Slot: trace.EvaluationTime, Slices: usage.InputSlices, ShortSlices: usage.InputSlicesShort}
+			}
 		}
 	}
 	if progress := observation.GapProgress; progress != nil {
@@ -2173,6 +2192,7 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 				Guarded: facts.Guarded, HeldFullRounds: state.heldFullRounds,
 				Fresh: facts.Fresh, ShortFresh: facts.ShortFresh, FreshRounds: state.freshRounds,
 				Unusable: facts.Unusable, UnusableReason: facts.UnusableReason,
+				UnreadInputs: facts.UnreadInputs, UnreadReasons: facts.UnreadReasons,
 				Resumed: facts.Resumed, Constrained: facts.Constrained, Superseded: facts.Superseded,
 				ConstrainedRounds: state.constrainedRounds, ResumedRounds: state.resumedRounds,
 				Abnormal: facts.Abnormal, AbnormalOnIncomplete: facts.AbnormalOnIncomplete,
@@ -2593,6 +2613,7 @@ func (tracker *Tracker) rowOf(queryGroup string, state *queryGroupState) Anomaly
 	anomaly.PlanSeries = planSeriesRows(state)
 	anomaly.NoDataMemoryUpkeep = latestUpkeep(state)
 	anomaly.StateAdmissionRefusal = latestStateRefusal(state)
+	anomaly.PartialRead = state.partialRead
 	anomaly.NoDataTracking = noDataTrackingRows(state, tracker.replica, tracker.startedAt)
 	anomaly.WireFormats = wireFormatRows(state)
 	anomaly.MemoryGap = memoryGapOf(state)
@@ -3021,6 +3042,7 @@ func (tracker *Tracker) Forget(owned map[string]struct{}) {
 			if state.queryCooldown != nil {
 				tracker.demotionHandovers++
 			}
+			tracker.forgetTargets(queryGroup, state)
 			delete(tracker.groups, queryGroup)
 		}
 	}
@@ -3410,6 +3432,12 @@ func (tracker *Tracker) NoData() []Anomaly {
 		if state.filtered && (anomaly.Kind == KindNoData || anomaly.Kind == KindEmptyEveryRound && !state.emptiedByTarget) {
 			anomaly.Kind, anomaly.EmptyEveryRound = KindFilteredEmpty, nil
 		}
+		// Nor is it data that stopped or never came, or data a target turned
+		// away, while no strategy's target resolved: nothing was admitted for
+		// it to be, and the TARGET_UNRESOLVED rows below say why.
+		if (anomaly.Kind == KindNoData || anomaly.Kind == KindEmptyEveryRound) && state.everyTargetUnresolved() {
+			continue
+		}
 		if state.witnessData > 0 || state.witnessMissing > 0 {
 			anomaly.Witness = &WitnessFacts{DataRounds: state.witnessData, MissingRounds: state.witnessMissing}
 		} else if state.valueFiltered {
@@ -3442,6 +3470,8 @@ func (tracker *Tracker) NoData() []Anomaly {
 	// The objects with a Level whose no-data end is held past its bound on
 	// a source that cannot be shown alive.
 	anomalies = append(anomalies, tracker.sourceHeldAnomalies()...)
+	// The strategies whose targets the CMDB caches did not answer.
+	anomalies = append(anomalies, tracker.targetUnresolvedAnomalies()...)
 	// The strategies that opened more alerts in an hour than the threshold.
 	anomalies = append(anomalies, tracker.newAlertsBurstAnomalies()...)
 	sort.Slice(anomalies, func(left, right int) bool {

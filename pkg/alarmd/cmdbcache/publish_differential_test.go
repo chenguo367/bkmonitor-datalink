@@ -194,7 +194,7 @@ func (rig *differentialRig) wantAsReadWhole(when string) {
 	}
 	for name, each := range map[string][2]any{"byIdentity": {held.byIdentity, want.byIdentity}, "byAgent": {held.byAgent, want.byAgent},
 		"byHostID": {held.byHostID, want.byHostID}, "serviceInstances": {held.serviceInstances, want.serviceInstances},
-		"byNode": {held.byNode, want.byNode}, "topoNodes": {held.topoNodes, want.topoNodes}, "addressOf": {held.addressOf, want.addressOf},
+		"byNode": {held.byNode, want.byNode}, "topoNodes": {held.topoNodes, want.topoNodes},
 		"hostsAt": {held.hostsAt, want.hostsAt}, "clusterBusiness": {held.clusterBusiness, want.clusterBusiness},
 		"namespaceBusiness": {held.namespaceBusiness, want.namespaceBusiness}, "refused": {held.refused, want.refused},
 		"publishedAt": {held.publishedAt, want.publishedAt}, "serviceInstancePublishedAt": {held.serviceInstancePublishedAt, want.serviceInstancePublishedAt},
@@ -223,11 +223,12 @@ func TestAStoreRefreshedOverAnyRoundsHoldsWhatTheCacheReadWholeHolds(t *testing.
 				versions[host] = 0
 			}
 			rig.publish(rig.reader.publishedKey(), publishedHosts(versions))
-			kinds := map[string]int{}
+			kinds, unread := map[string]int{}, &failedKey{}
+			rig.reader.client.(*redis.Client).AddHook(unread)
 			for round := 0; round < 60; round++ {
 				var did []string
 				for range 1 + rng.Intn(2) {
-					kind := []string{"none", "none", "hosts", "hosts", "instances", "instances untimed", "instances gone", "other writer", "failed"}[rng.Intn(9)]
+					kind := []string{"none", "none", "hosts", "hosts", "instances", "instances untimed", "instances gone", "other writer", "failed", "mapping unread"}[rng.Intn(10)]
 					did = append(did, kind)
 					kinds[kind]++
 					switch kind {
@@ -254,6 +255,23 @@ func TestAStoreRefreshedOverAnyRoundsHoldsWhatTheCacheReadWholeHolds(t *testing.
 						} else {
 							rig.client.Del(ctx, rig.reader.refreshedKey())
 						}
+					case "mapping unread":
+						// Hosts published with their mappings, one of the mappings failing to
+						// be read with them, and in half the rounds once more on its own.
+						versions[1+rng.Intn(1500)] = rng.Intn(1000)
+						group := publishedHosts(versions)
+						group[differentialPrefix+"cmdb.bcs_namespace_business"] = map[string]string{"BCS-K8S-00000|default": strconv.Itoa(2 + rng.Intn(5))}
+						rig.publish(rig.reader.publishedKey(), group)
+						unread.key, unread.met = differentialPrefix+[]string{"cmdb.bcs_cluster_business", "cmdb.bcs_namespace_business"}[rng.Intn(2)], false
+						for range 1 + rng.Intn(2) {
+							if err := rig.store.Refresh(ctx); err != nil {
+								t.Fatal(err)
+							}
+						}
+						if !unread.met {
+							t.Fatal("the mapping was not read")
+						}
+						unread.key = ""
 					case "failed":
 						rig.hook.reads, rig.hook.fail = 1+rng.Intn(4), errors.New("connection reset by peer")
 						_ = rig.store.Refresh(ctx)

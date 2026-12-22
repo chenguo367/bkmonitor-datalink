@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/maphash"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -94,6 +95,19 @@ type HostFacts struct {
 	// adds beside the host id. Empty on a record written before it did.
 	ModelID     string
 	ModelInstID string
+	// address is the tenant and ip_cloud key of the host's target address,
+	// empty when the writer put no whole one on it: how an ip_cloud target
+	// maps its hosts to the keys records are read by.
+	address hostAddress
+	read    recordRead
+}
+
+// recordRead is the record some facts were read from, by its text, and how
+// many of its topology nodes were refused: what a later load needs to file
+// the same facts again for the same text without reading it.
+type recordRead struct {
+	text         recordText
+	refusedNodes int32
 }
 
 // ServiceInstanceFacts is what enrichment knows about one service instance:
@@ -106,9 +120,12 @@ type ServiceInstanceFacts struct {
 	IP        string
 	CloudID   string
 	TopoNodes []string
+	read      recordRead
 }
 
-// Index is an immutable snapshot. Refreshes publish a new one; readers keep
+// Index is an immutable snapshot. The facts it holds are never changed once
+// filed, and an index read over another holds the other's facts for every
+// record that is the same in both. Refreshes publish a new one; readers keep
 // using the one they hold, so a refresh never leaves a half-built view visible.
 type Index struct {
 	byIdentity map[string]*HostFacts
@@ -141,15 +158,11 @@ type Index struct {
 	// the models those hosts carry.
 	byModelInstance map[string]*HostFacts
 	models          map[string]struct{}
-	// addressOf is, by host id, the tenant and ip_cloud key of every host
-	// the writer put a whole target address on: how an ip_cloud target maps
-	// its hosts to the keys records are read by. hostsAt is, by
-	// "tenant|ip|cloud", the hosts at that address and how many: an address
-	// two hosts of one tenant share names neither of them. Both hold only
-	// such hosts, so a cache whose writer puts no target address on its
-	// hosts costs nothing here.
-	addressOf         map[string]hostAddress
-	hostsAt           map[string]addressHosts
+	// hostsAt is the hosts at each target address and how many: an address
+	// two hosts of one tenant share names neither of them. It holds only
+	// hosts the writer put a whole target address on, so a cache whose
+	// writer puts none costs nothing here.
+	hostsAt           map[hostAddress]addressHosts
 	builtAt           time.Time
 	sourceRefreshedAt time.Time
 	// publishedAt is when the writer published what this index read, and
@@ -601,7 +614,17 @@ func (reader *Reader) namespaceBusinessKey() string {
 // the host cache is a single large hash shared with the platform, and a
 // blocking full read of it would stall every other reader.
 func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
+	return reader.LoadOver(ctx, now, nil)
+}
+
+// LoadOver is Load beside the index held, nil for none. It reads every hash
+// whole all the same; a record whose text is the one the held index read
+// under the same field is not decoded again, and the facts it had are filed
+// as they are. Between two publishes few hosts change, so the new index
+// costs its maps and the changed hosts, not every host a second time.
+func (reader *Reader) LoadOver(ctx context.Context, now time.Time, held *Index) (*Index, error) {
 	builder := newIndexBuilder(now)
+	builder.held = held
 	if reader.loaded.Load() {
 		builder.pace.sleep = reader.sleep
 	}
@@ -663,6 +686,10 @@ func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
 		for i := 0; i+1 < len(fields); i += 2 {
 			builder.pace.step()
 			if agent, host := strings.TrimSpace(fields[i]), strings.TrimSpace(fields[i+1]); agent != "" && host != "" {
+				if facts := builder.seen[host]; facts != nil && facts.AgentID == agent {
+					// The host's own text for both, not a second one.
+					agent, host = facts.AgentID, facts.HostID
+				}
 				builder.index.byAgent[agent] = host
 			}
 		}
@@ -686,6 +713,7 @@ func (reader *Reader) Load(ctx context.Context, now time.Time) (*Index, error) {
 // as read before it, zero when the writer says none.
 func (reader *Reader) ReadServiceInstances(ctx context.Context, held *Index, published time.Time) (*Index, error) {
 	builder := newIndexBuilder(held.builtAt)
+	builder.held = held
 	builder.pace.sleep = reader.sleep
 	if err := reader.scan(ctx, reader.serviceInstanceKey(), builder.pages(builder.addServiceInstanceFields)); err != nil {
 		return nil, fmt.Errorf("alarmd cmdbcache: scan service instance cache: %w", err)
@@ -800,7 +828,74 @@ type indexBuilder struct {
 	// writer publishes one text under both of a host's fields, and the
 	// second is filed without being decoded. The text itself is not kept.
 	read map[recordText]*HostFacts
-	pace pacer
+	// held is the index the one built replaces, nil for none.
+	held   *Index
+	shared sharedText
+	pace   pacer
+}
+
+// sharedText is the text the facts of one build share. The topology nodes a
+// host sits on are those of every host in its modules, and its business,
+// state, model and cloud area those of most: each is held once.
+type sharedText struct {
+	names map[string]string
+	// nodes is each set of nodes by its text, and known the sets already
+	// in it, by their first node's place.
+	nodes map[string][]string
+	known map[*string]struct{}
+	key   []byte
+}
+
+func (shared *sharedText) name(text string) string {
+	if held, found := shared.names[text]; found {
+		return held
+	}
+	shared.names[text] = text
+	return text
+}
+
+func (shared *sharedText) nodesKey(nodes []string) []byte {
+	shared.key = shared.key[:0]
+	for _, node := range nodes {
+		shared.key = append(append(shared.key, node...), 0)
+	}
+	return shared.key
+}
+
+// set is nodes, in order, as the one set of them held.
+func (shared *sharedText) set(nodes []string) []string {
+	if len(nodes) == 0 {
+		return nodes
+	}
+	if held, found := shared.nodes[string(shared.nodesKey(nodes))]; found {
+		return held
+	}
+	for position, node := range nodes {
+		nodes[position] = shared.name(node)
+	}
+	shared.keep(nodes)
+	return nodes
+}
+
+// keep has the sets and names of facts taken from the held index shared by
+// the ones read beside them.
+func (shared *sharedText) keep(nodes []string, names ...string) {
+	if len(nodes) == 0 {
+		return
+	}
+	if _, found := shared.known[&nodes[0]]; found {
+		return
+	}
+	shared.known[&nodes[0]] = struct{}{}
+	if _, found := shared.nodes[string(shared.nodesKey(nodes))]; !found {
+		shared.nodes[string(shared.key)] = nodes
+	}
+	for _, node := range nodes {
+		shared.name(node)
+	}
+	for _, name := range names {
+		shared.name(name)
+	}
 }
 
 // recordText stands for a record's text: two independent 64-bit hashes of
@@ -829,9 +924,10 @@ func newIndexBuilder(now time.Time) *indexBuilder {
 			byIdentity: make(map[string]*HostFacts), byHostID: seen, serviceInstances: make(map[string]*ServiceInstanceFacts),
 			byNode: make(map[string][]*HostFacts), hostedNodes: make(map[string]struct{}), builtAt: now,
 			byModelInstance: make(map[string]*HostFacts), models: make(map[string]struct{}),
-			addressOf: make(map[string]hostAddress), hostsAt: make(map[string]addressHosts),
+			hostsAt: make(map[hostAddress]addressHosts),
 		},
 		seen: seen, read: make(map[recordText]*HostFacts),
+		shared: sharedText{names: make(map[string]string), nodes: make(map[string][]string), known: make(map[*string]struct{})},
 	}
 }
 
@@ -866,15 +962,49 @@ func (builder *indexBuilder) addServiceInstanceFields(fields []string) {
 	for position := 0; position+1 < len(fields); position += 2 {
 		builder.pace.step()
 		identity, payload := fields[position], fields[position+1]
-		facts, refusedNodes, err := DecodeServiceInstanceRecord(identity, payload)
-		if err != nil {
-			builder.index.refused.serviceInstance()
-			continue
+		text := recordTextOf(payload)
+		facts := builder.held.serviceInstanceRead(identity, text)
+		if facts != nil {
+			builder.shared.keep(facts.TopoNodes, facts.CloudID)
+		} else {
+			read, refusedNodes, err := DecodeServiceInstanceRecord(identity, payload)
+			if err != nil {
+				builder.index.refused.serviceInstance()
+				continue
+			}
+			facts = read
+			facts.read = recordRead{text: text, refusedNodes: int32(refusedNodes)}
+			facts.CloudID, facts.TopoNodes = builder.shared.name(facts.CloudID), builder.shared.set(facts.TopoNodes)
 		}
-		builder.index.refused.topoNodes(refusedNodes)
-		builder.index.refusedInstanceNodes += refusedNodes
+		builder.index.refused.topoNodes(int(facts.read.refusedNodes))
+		builder.index.refusedInstanceNodes += int(facts.read.refusedNodes)
+		if identity == facts.ID {
+			identity = facts.ID
+		}
 		builder.index.serviceInstances[identity] = facts
 	}
+}
+
+// hostRead and serviceInstanceRead are the facts this index read under a
+// field from a record of that text, nil when it read another there, or none.
+func (index *Index) hostRead(field string, text recordText) *HostFacts {
+	if index == nil {
+		return nil
+	}
+	if facts := index.byIdentity[field]; facts != nil && facts.read.text == text {
+		return facts
+	}
+	return nil
+}
+
+func (index *Index) serviceInstanceRead(field string, text recordText) *ServiceInstanceFacts {
+	if index == nil {
+		return nil
+	}
+	if facts := index.serviceInstances[field]; facts != nil && facts.read.text == text {
+		return facts
+	}
+	return nil
 }
 
 // addFields consumes an HSCAN page: alternating field and value.
@@ -884,7 +1014,16 @@ func (builder *indexBuilder) addFields(fields []string) {
 		identity, payload := fields[position], fields[position+1]
 		text := recordTextOf(payload)
 		if existing, read := builder.read[text]; read {
-			builder.index.byIdentity[identity] = existing
+			builder.identify(identity, existing)
+			continue
+		}
+		if facts := builder.held.hostRead(identity, text); facts != nil {
+			if existing := builder.seen[facts.HostID]; existing != nil {
+				builder.identify(identity, existing)
+				continue
+			}
+			builder.shared.keep(facts.TopoNodes, facts.BusinessID, facts.CloudID, facts.State, facts.ModelID, facts.address.tenant)
+			builder.file(identity, facts)
 			continue
 		}
 		wire, err := decodeWireHost(payload)
@@ -898,53 +1037,80 @@ func (builder *indexBuilder) addFields(fields []string) {
 		// shares one record - counting fields instead of hosts reports twice
 		// the fleet. The second is known by its host id before the rest of it
 		// is read, so its topology is not built only to be dropped.
-		hostID := numberText(wire.HostID)
-		if hostID != "" {
+		if hostID := numberText(wire.HostID); hostID != "" {
 			if existing, found := builder.seen[hostID]; found {
-				builder.index.byIdentity[identity] = existing
+				builder.identify(identity, existing)
 				builder.read[text] = existing
 				continue
 			}
 		}
 		facts, refusedNodes := hostFactsOf(wire)
-		builder.index.refused.topoNodes(refusedNodes)
-		if hostID != "" {
-			builder.seen[hostID] = facts
+		facts.read = recordRead{text: text, refusedNodes: int32(refusedNodes)}
+		shared := &builder.shared
+		facts.TopoNodes = shared.set(facts.TopoNodes)
+		facts.BusinessID, facts.CloudID, facts.State = shared.name(facts.BusinessID), shared.name(facts.CloudID), shared.name(facts.State)
+		facts.ModelID, facts.address.tenant = shared.name(facts.ModelID), shared.name(facts.address.tenant)
+		if facts.ModelInstID == facts.HostID {
+			facts.ModelInstID = facts.HostID
+		}
+		if facts.HostID != "" {
 			builder.read[text] = facts
 		}
-		builder.index.hosts++
-		builder.index.byIdentity[identity] = facts
-		builder.addToNodes(facts)
-		if facts.ModelID != "" && facts.ModelInstID != "" && facts.HostID != "" {
-			builder.index.byModelInstance[facts.ModelID+"|"+facts.ModelInstID] = facts
-			builder.index.models[facts.ModelID] = struct{}{}
-		}
-		builder.addAddress(wire, facts)
+		builder.file(identity, facts)
 	}
 }
 
-// addAddress records a host's tenant and target address, when the writer
-// put both on it whole: an address that does not read, like one missing
-// half, is no address, and the host cannot be an ip_cloud member.
-func (builder *indexBuilder) addAddress(wire wireHost, facts *HostFacts) {
-	tenant := strings.TrimSpace(wire.TenantID)
-	if wire.TargetAddress == nil || facts.HostID == "" || tenant == "" {
+// identify has a field name a host already filed, by the host's own text
+// where the field is one of its keys.
+func (builder *indexBuilder) identify(identity string, facts *HostFacts) {
+	switch identity {
+	case facts.HostID:
+		identity = facts.HostID
+	case facts.address.key:
+		identity = facts.address.key
+	}
+	builder.index.byIdentity[identity] = facts
+}
+
+// file puts a host not filed yet everywhere the index finds it by.
+func (builder *indexBuilder) file(identity string, facts *HostFacts) {
+	index := builder.index
+	index.hosts++
+	index.refused.topoNodes(int(facts.read.refusedNodes))
+	builder.identify(identity, facts)
+	builder.addToNodes(facts)
+	if facts.HostID == "" {
 		return
+	}
+	builder.seen[facts.HostID] = facts
+	if facts.ModelID != "" && facts.ModelInstID != "" {
+		index.byModelInstance[facts.ModelID+"|"+facts.ModelInstID] = facts
+		index.models[facts.ModelID] = struct{}{}
+	}
+	if facts.address != (hostAddress{}) {
+		at := index.hostsAt[facts.address]
+		at.count++
+		at.host = facts
+		if at.count > 1 {
+			at.host = nil
+		}
+		index.hostsAt[facts.address] = at
+	}
+}
+
+// addressOf is the tenant and ip_cloud key of a record's target address,
+// empty when the record has no whole one or names no host.
+func addressOf(wire wireHost, hostID string) hostAddress {
+	tenant := strings.TrimSpace(wire.TenantID)
+	if wire.TargetAddress == nil || hostID == "" || tenant == "" {
+		return hostAddress{}
 	}
 	ip, ipRead := contract.CanonicalIPv4(wire.TargetAddress.IP)
 	cloud, cloudRead := contract.CanonicalCloudArea(wire.TargetAddress.CloudID)
 	if !ipRead || !cloudRead {
-		return
+		return hostAddress{}
 	}
-	key := contract.IPCloudKey(ip, cloud)
-	builder.index.addressOf[facts.HostID] = hostAddress{tenant: tenant, key: key}
-	at := builder.index.hostsAt[tenant+"|"+key]
-	at.count++
-	at.host = facts
-	if at.count > 1 {
-		at.host = nil
-	}
-	builder.index.hostsAt[tenant+"|"+key] = at
+	return hostAddress{tenant: tenant, key: contract.IPCloudKey(ip, cloud)}
 }
 
 // HostAddress is the tenant and ip_cloud key of the host the id names, and
@@ -953,8 +1119,11 @@ func (index *Index) HostAddress(hostID string) (tenant, key string, found bool) 
 	if index == nil {
 		return "", "", false
 	}
-	address, found := index.addressOf[hostID]
-	return address.tenant, address.key, found
+	host := index.byHostID[hostID]
+	if host == nil || host.address == (hostAddress{}) {
+		return "", "", false
+	}
+	return host.address.tenant, host.address.key, true
 }
 
 // AddressHost is the host at an address of a tenant, and how many hosts of
@@ -964,7 +1133,7 @@ func (index *Index) AddressHost(tenant, key string) (*HostFacts, int) {
 	if index == nil {
 		return nil, 0
 	}
-	at := index.hostsAt[tenant+"|"+key]
+	at := index.hostsAt[hostAddress{tenant: tenant, key: key}]
 	return at.host, at.count
 }
 
@@ -1091,6 +1260,7 @@ func hostFactsOf(wire wireHost) (*HostFacts, int) {
 	if facts.CloudID == "" {
 		facts.CloudID = "0"
 	}
+	facts.address = addressOf(wire, facts.HostID)
 	return facts, refusedNodes
 }
 
@@ -1155,6 +1325,7 @@ func topoNodes(links map[string][]json.RawMessage) ([]string, int) {
 	for node := range nodes {
 		flat = append(flat, node)
 	}
+	sort.Strings(flat)
 	return flat, len(refused)
 }
 

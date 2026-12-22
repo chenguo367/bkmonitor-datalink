@@ -105,17 +105,18 @@ func TestTheAddedHookWorkAllocatesNothingOnASingleCall(t *testing.T) {
 	}
 }
 
-// The fastest of several rounds, so that a loaded machine reads as what the
-// code costs: the bound is on the code.
+// The fastest of a thousand rounds of a fraction of a millisecond, so that a
+// loaded machine reads as what the code costs: the bound is on the code. Few
+// and long, every one of them has another process beside it.
 func TestTheAddedHookWorkStaysWithinItsBudget(t *testing.T) {
 	if racedetector.Enabled {
 		t.Skip("the race detector is not what the budget is for")
 	}
 	hook, ctx := hookForCost()
 	cmd := fenceLikeCommand(ctx)
-	single := fastestOf(7, 5000, func() { addedForOne(ctx, hook, cmd) })
+	single := fastestOf(1000, 200, func() { addedForOne(ctx, hook, cmd) })
 	batch := stateLikeBatch(ctx, 500)
-	large := fastestOf(7, 500, func() { addedForBatch(ctx, hook, batch) })
+	large := fastestOf(1000, 10, func() { addedForBatch(ctx, hook, batch) })
 	t.Logf("a single call adds %v, a batch of 500 writes %v", single, large)
 	if single > hookAddedSingleLimit {
 		t.Errorf("a single call adds %v, the budget is %v", single, hookAddedSingleLimit)

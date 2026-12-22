@@ -205,6 +205,11 @@ func (coordinator *SlotExecutionCoordinator) observeQueryFailure(ctx context.Con
 			reason = observability.ReasonCode(facts.Code)
 		}
 	}
+	// The query was answered: its attempt ended on a round missed before it.
+	var held *missedRoundHeldError
+	if errors.As(err, &held) {
+		reason = observability.ReasonMissedRoundsHeld
+	}
 	// How far the answer got before the query failed.
 	var sized interface {
 		QueryFailureVolume() *observability.QueryVolume

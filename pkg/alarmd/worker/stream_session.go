@@ -31,6 +31,10 @@ type streamedExecution struct {
 	// consumes (015 C1: one Slot, several slices consumed side by side).
 	*slotStream
 
+	// missedEnded is when the missed rounds of the slice read last were
+	// judged, zero for a slice that asked for none (judgeMissedRounds).
+	missedEnded time.Time
+
 	streamed map[streamedInputKey]streamedInput
 	// unaggregatedSeen is, per identity, how many raw series this read of a
 	// primary reading its source's raw series under an identity of its own
@@ -187,8 +191,15 @@ type streamedExecution struct {
 type slotStream struct {
 	// load is the Slot's loads of what it holds whole (loadSlot): run once
 	// for the Slot, by whichever slice's completion reaches them first.
-	load           slotLoad
-	queryEvidence  queryAvailabilityEvidence
+	load          slotLoad
+	queryEvidence queryAvailabilityEvidence
+	// missed is the round's missed rounds, nil for none, and missedHeld what
+	// is held for them beside the Slot's own (missedRoom).
+	missed     *missedRounds
+	missedHeld atomic.Uint64
+	// unplanned is the line of missed rounds that could not be planned, once
+	// for the Slot.
+	unplanned      sync.Once
 	coordinator    *SlotExecutionCoordinator
 	request        execution.SlotExecutionRequest
 	header         execution.InternalExecutionHeader
@@ -448,6 +459,10 @@ type slotStream struct {
 	// supplement is set on a supplement execution and nil on every Slot.
 	// See supplement.go.
 	supplement *supplementRun
+	// noDataAbsent is the groups each Plan's loaded memory holds recorded
+	// absent by the Slot, for a supplement's series to be looked up in
+	// (absentByTheSlot).
+	noDataAbsent map[execution.PlanNoDataIdentity]*absentGroups
 	// slices is the Slot read slice by slice (sliceReading); nil for a Slot
 	// read whole.
 	slices *sliceReading
@@ -1895,12 +1910,24 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		}
 	}
 	physical := classifiedPhysicalCompletions(completion.PhysicalQueries)
+	// A slice the attempt's window left unread is no evidence of the backend
+	// (saysNothing).
+	silent := func(item classifiedPhysicalCompletion) bool {
+		return stream.slicing() && stream.slice.following && item.saysNothing()
+	}
 	completionBindings, bindingsErr := checkedCompletionBindings(&stream.prepared, stream.header.Contract.Slot.EvaluationTime, physical,
 		completion.CompletionBindings, func(binding execution.NamedInputBinding, item classifiedPhysicalCompletion) {
-			stream.addShared(func() {
-				stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
-				stream.queryEvidence.observeSentLate(binding, item.sentLate)
-			})
+			if stream.readInSlices() {
+				stream.addShared(func() { stream.queryEvidence.observeSlices(silent(item)) })
+			}
+			if !silent(item) {
+				stream.addShared(func() {
+					stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, false, item.sourceBackend)
+					stream.queryEvidence.observeSentLate(binding, item.sentLate)
+				})
+			} else {
+				stream.addShared(func() { stream.queryEvidence.noteFailure(binding, item.PhysicalQueryCompletion) })
+			}
 			stream.noteAnswerTruncation(binding, item.RouteFacts)
 			stream.noteNoDataWithheld(binding, item.RouteFacts)
 		})
@@ -1917,7 +1944,9 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 		if !ok || item.Ref != binding.ProviderResult {
 			return completionContractError(codeStreamedBindingMismatch, "alarmd worker: streamed binding differs from physical completion")
 		}
-		stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
+		if !silent(item) {
+			stream.addShared(func() { stream.queryEvidence.observe(binding, item.PhysicalQueryCompletion, true, item.sourceBackend) })
+		}
 		stream.noteAnswerTruncation(binding, item.RouteFacts)
 		stream.noteNoDataWithheld(binding, item.RouteFacts)
 		switch item.Completeness {
@@ -4383,6 +4412,14 @@ type classifiedPhysicalCompletion struct {
 	// sentLate is a timeout not counted against the backend because the
 	// query was sent late (timedOutSentLate).
 	sentLate bool
+}
+
+// saysNothing is whether the query, one of a slice after its Slot's first,
+// was ended by what the slices before it left of the attempt's window: sent
+// late in it, or asked of no one past it. The slices before it are what says
+// whether the backend answers.
+func (item classifiedPhysicalCompletion) saysNothing() bool {
+	return item.Completeness == execution.CompletenessUnavailable && !item.sourceBackend && (item.sentLate || len(item.RouteFacts.Attempts) == 0)
 }
 
 // oneTimeClose is the open alert set a no-data close is asked against when it

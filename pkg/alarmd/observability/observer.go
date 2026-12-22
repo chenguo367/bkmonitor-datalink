@@ -469,7 +469,12 @@ func EvaluationsOf(observation Observation) int64 { return max(1, observation.Co
 // absence was judged.
 type TargetResolutionFacts struct {
 	StrategyID string
-	State      string
+	// TenantID and BusinessID are the Plan's, and IntervalSeconds its period:
+	// how soon it is resolved again.
+	TenantID        string
+	BusinessID      string
+	IntervalSeconds int64
+	State           string
 	// ScopeGroups says the selectors are the dynamic groups a target scope
 	// names, read for the Slot, and not a target plan's: the groups are
 	// counted with every selector, the resolution not with target plans'.
@@ -489,6 +494,9 @@ type TargetSelectorFacts struct {
 	// business only. Both are carried to the object row as they are.
 	NodeMissing bool
 	NodeForeign bool
+	// FromHostIndex marks a selector whose reason is the host index's
+	// judgement: stale is also a group's own word.
+	FromHostIndex bool
 	// DroppedMembers names the first dropped members as "<id>:<reason>"
 	// (targetplan.MaxNamedDroppedMembers at most): which members to look at.
 	DroppedMembers []string
@@ -2288,6 +2296,9 @@ type CursorAdvanceFacts struct {
 	// the skip lands in, for a SCHEDULE_REPAIRED or SCHEDULE_REOPENED skip;
 	// zero otherwise.
 	RepairedAtUnixMilli int64 `json:"repaired_at_unix_ms,omitempty"`
+	// MissedRounds is how many missed rounds an applied skip took with the
+	// span: none of them is asked for again.
+	MissedRounds uint64 `json:"missed_rounds,omitempty"`
 }
 
 // Closed vocabulary of cursor advance outcomes.
@@ -3151,6 +3162,9 @@ type Observation struct {
 	// ReadinessDeferral is what a Slot turned away as not ready waits for, on
 	// its QUERY_NOT_READY query_completed and slot_completed lines.
 	ReadinessDeferral *ReadinessDeferralFacts
+	// MissedRoundsRead is what a round asked for of its missed rounds, on
+	// StageMissedRoundsRead lines.
+	MissedRoundsRead *MissedRoundsReadFacts
 	// HistoryCoverage says how far short of the required window the series in
 	// this run actually were. HISTORY_WARMING alone cannot tell a series two
 	// rounds into its life, which converges by itself, from a series whose
@@ -3478,6 +3492,7 @@ func NormalizeObservation(observation Observation) Observation {
 	observation.QueryFailure = normalizeQueryFailure(observation.Component, observation.Stage, observation.QueryFailure)
 	observation = normalizeEvaluationOutcome(observation)
 	observation.ReadinessDeferral = normalizeReadinessDeferral(observation)
+	observation.MissedRoundsRead = normalizeMissedRoundsRead(observation)
 	if observation.Component != ComponentAccess || observation.Stage != StageQueryCompleted ||
 		(observation.QueryFailure != nil && observation.QueryFailure.Request != nil) {
 		observation.QueryRequest = nil
@@ -4448,6 +4463,7 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentScheduler, StageRangeGateDecided},
 	{ComponentScheduler, StageSlotWait}, {ComponentScheduler, StageSlotExecuteSlow},
 	{ComponentScheduler, StageSeriesNotEvaluated},
+	{ComponentAccess, StageMissedRoundsRead},
 	{ComponentState, StageSegmentRenewalFallback},
 	// A split's watermark as its piece 0 wrote it (016 B9 section 6.2, item 4).
 	{ComponentState, StageRealtimeCrossPieceWatermark},
@@ -4795,7 +4811,7 @@ var allResourceReasons = joinReasons(
 // allLogReasons is every reason NormalizeReason can return: the limiter keeps
 // a bucket for each, and refuses a reason it has none for, so a catalogue
 // NormalizeReason accepts and this list leaves out has its lines dropped.
-var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, QueryContractReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
+var allLogReasons = joinReasons(unclassifiedReasons, []ReasonCode{ReasonTraceExportFailed}, resourceOnlyReasons, activationFailureReasons, ViewStreamReasons, SchedulerDecisionReasons, SlotPathReasons, effectiveMaintenanceReasons, AbsentCloseReasons, EditCloseReasons, StrategyScopeCloseReasons, CompletionAttributionReasons, AdmissionFailureReasons, QueryContractReasons, NoDataStallReasons, RealtimeHoldingReasons, RealtimePlacementReasons, CrossPieceReasons, contractClassReasons, []ReasonCode{ReasonHeldBySupplement, ReasonHeldByMaintenance, ReasonSlotCancelled, ReasonMissedRoundsGivenUp, ReasonMissedRoundsHeld}, []ReasonCode{ReasonOther, ReasonStateAlreadyAppliedBeforeEvaluation, ReasonStateSupersededBeforeEvaluation})
 
 var componentStageSet = makeComponentStageSet(allComponentStages)
 var metricComponentStageSet = makeComponentStageSet(metricComponentStages)

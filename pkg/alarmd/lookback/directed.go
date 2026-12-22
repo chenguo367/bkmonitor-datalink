@@ -166,7 +166,7 @@ func holdBucket(held time.Duration) string {
 
 // KeptRead is the late series of one physical query, as the provider
 // delivered them, and the query's completion restated for those series
-// alone. It is what access.KeptRead replays.
+// alone. It is what execution.KeptRead replays.
 type KeptRead struct {
 	digest     execution.PhysicalQueryDigest
 	batches    []execution.ProviderSeriesBatch

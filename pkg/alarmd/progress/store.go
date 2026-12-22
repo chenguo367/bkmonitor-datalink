@@ -74,6 +74,10 @@ type StoreOptions struct {
 	// kind, when the write applied (progress_query_free_applied_total): how
 	// often an attempt ends between its apply and its commit.
 	AppliedWhole func(kind string)
+	// MissedRecordLost is optional. It is told, once a range, of a committed
+	// expired range whose record may have had missed rounds nothing here
+	// remembers (rangeMissed, missed_rounds_record_lost_total).
+	MissedRecordLost func()
 }
 
 // The fields of an unfinished Slot's projection a later fenced attempt of
@@ -112,6 +116,9 @@ type Store struct {
 	// owned is each Query Group's record as its owner last read or wrote it
 	// (owner_record.go).
 	owned ownerRecords
+	// ranges is what the records whose range this process began kept beside
+	// it, for its commit to put back (rangeMissed).
+	ranges rangeMissed
 }
 
 type envelope struct {
@@ -535,6 +542,11 @@ func (store *Store) commitProgressOn(ctx context.Context, request execution.Prog
 	if !missing {
 		next.LastFullSlot = current.LastFullSlot
 		next.CurrentOrRecentGap = current.CurrentOrRecentGap
+		next.LastReask = current.LastReask
+	}
+	next.Missed = execution.MovedMissedRounds(current.Missed, request.ExpectedNextSlot, request.Completion.Primary, request.Missed)
+	if request.Missed.Summary != nil {
+		next.LastReask = request.Missed.Summary.After(next.LastReask)
 	}
 	// Which Plans consumed their pieces' sources is kept as an anchor is,
 	// less a Plan whose activation no longer names those sources.
@@ -753,6 +765,7 @@ func (store *Store) abandonUnfinishedSlot(
 			Kind: execution.CompletionGapSkipped, ReasonCode: execution.ReasonCode(contract.ReasonGapSkipped)}}
 		current.CurrentOrRecentGap = foldRecentGap(*current, skipped)
 		current.LastCompletionKind = execution.CompletionGapSkipped
+		current.Missed = current.Missed.Joined(1)
 	}
 	next, err := store.resolveCurrentNextSlot(ctx, *current)
 	if err != nil {
@@ -811,6 +824,9 @@ func encodeValidated(progress execution.ScheduleProgress) ([]byte, error) {
 		// are gone or older than its sources reads them again (016 B9 6.1,
 		// known scope).
 		progress.SourcesConsumed = nil
+		// Nor the missed rounds, which the process that began the range
+		// puts back as it commits it (rangeMissed).
+		progress.Missed, progress.LastReask = nil, nil
 	}
 	raw, err := json.Marshal(envelope{Schema: schema, Progress: progress})
 	if err == nil && progress.UnfinishedRange != nil && len(raw) > execution.MaxExpiredRangeProjectionBytes {
@@ -1038,6 +1054,8 @@ func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.Pro
 	// Nor is which Plans consumed their pieces' sources: a pruned Slot is not
 	// a source read again.
 	next.SourcesConsumed = current.SourcesConsumed
+	// The missed rounds went with the span; how the last ones ended did not.
+	next.LastReask = current.LastReask
 	encoded, err := encode(next)
 	if err != nil {
 		return execution.ProgressSkipResult{}, err
@@ -1049,7 +1067,7 @@ func (store *Store) skipPrunedRangeOn(ctx context.Context, request execution.Pro
 	store.settleWrite(request.Identity.QueryGroup, request.OwnerFence, status, false, raw, encoded)
 	switch status {
 	case ownership.FencedCASApplied:
-		return execution.ProgressSkipResult{Status: execution.ProgressCommitted, InFlightSlot: inFlight}, nil
+		return execution.ProgressSkipResult{Status: execution.ProgressCommitted, InFlightSlot: inFlight, Missed: current.Missed}, nil
 	case ownership.FencedCASConflict:
 		return execution.ProgressSkipResult{Status: execution.ProgressConflict, Refusal: execution.SkipRefusalCASConflict, InFlightSlot: inFlight}, nil
 	case ownership.FencedCASStaleOwner:

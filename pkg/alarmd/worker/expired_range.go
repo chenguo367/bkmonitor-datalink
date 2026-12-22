@@ -47,7 +47,7 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 	if !ok {
 		return execution.SlotExecutionResult{}, errors.New("alarmd worker: range-aware Progress Store is required")
 	}
-	begin, err := store.BeginRange(ctx, execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange, ContentScope: request.ContentScope})
+	begin, err := store.BeginRange(ctx, expiredRangeRequest(request))
 	if err != nil {
 		return activationRetry(execution.ReasonBlockedExactSetUnavailable), nil
 	}
@@ -81,6 +81,11 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 	return coordinator.executeQueryFreeFinalization(ctx, request, finalization)
 }
 
+func expiredRangeRequest(request execution.SlotExecutionRequest) execution.ExpiredRangeRequest {
+	return execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange,
+		ContentScope: request.ContentScope, QueryFailed: request.QueryFailed}
+}
+
 // rangeStrategies is the strategies of a range's due Plans, once each, in
 // their order.
 func rangeStrategies(targets execution.FrozenDuePlanTargets) []observability.ExpiredRangeStrategy {
@@ -104,7 +109,7 @@ func (coordinator *SlotExecutionCoordinator) commitExpiredRange(ctx context.Cont
 	if !ok {
 		return execution.SlotExecutionResult{}, errors.New("alarmd worker: range-aware Progress Store is required")
 	}
-	result, err := store.CommitRange(ctx, execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange, ContentScope: request.ContentScope})
+	result, err := store.CommitRange(ctx, expiredRangeRequest(request))
 	if err != nil {
 		return execution.SlotExecutionResult{}, err
 	}

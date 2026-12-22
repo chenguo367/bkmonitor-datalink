@@ -458,6 +458,7 @@ var overviewStageOf = map[string]string{
 // listed is the evaluation's, which every other one ends up holding back.
 var overviewDegradationStage = map[DegradationKind]string{
 	DegradationActiveCopyUnsupported: "output",
+	DegradationCMDBIndexUnusable:     "pull",
 }
 
 // overviewOf projects the health route's answer, and the replicas'
@@ -647,6 +648,8 @@ func endpointState(endpoint Endpoint) string {
 	switch {
 	case !endpoint.Configured:
 		return OverviewNotConfigured
+	case writerDown(endpoint):
+		return OverviewAttention
 	case endpoint.LastFailureAgeSeconds != nil && (endpoint.LastSuccessAgeSeconds == nil || *endpoint.LastFailureAgeSeconds < *endpoint.LastSuccessAgeSeconds):
 		return OverviewAttention
 	case endpoint.LastSuccessAgeSeconds != nil || (endpoint.Ready != nil && *endpoint.Ready):

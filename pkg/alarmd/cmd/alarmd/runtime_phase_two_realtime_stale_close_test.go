@@ -209,15 +209,16 @@ func TestARealtimeSeriesWrittenToEndOnNoDataEndsOnceGone(t *testing.T) {
 
 // realtimeSlotPastTheClock is realtimeSlot for a group a series of which stopped reporting: the period source reads
 // the drop as part of the stream stalled and defers the period to the clock (016 B13), so the Slot completes at the
-// clock lag past the period, a minute later than one whose every series reports; it is tried a minute past where
-// realtimeSlot gives up.
+// clock lag past the period, a minute later than one whose every series reports; it is tried from a step before then,
+// as every try before it waits its second out for a period that cannot complete, to a minute past where realtimeSlot
+// gives up.
 func (full *realtimeSwitchFull) realtimeSlotPastTheClock(group execution.QueryGroupIdentity, slot int64, value float64) {
 	full.t.Helper()
 	lateness := int64(realtimeperiod.Lateness / time.Second)
 	full.reader.Load().point(value, (slot-30)*1000)
 	full.reader.Load().point(10, (slot+lateness+1)*1000)
-	if full.clock.Load() < slot+lateness+2 {
-		full.clock.Store(slot + lateness + 2)
+	if due := slot + lateness + int64(realtimeperiod.ClockLag/time.Second) - 15; full.clock.Load() < due {
+		full.clock.Store(due)
 	}
 	limit := slot + int64((realtimeperiod.Lateness+2*realtimeperiod.ClockLag)/time.Second)
 	for at := full.clock.Load(); at < limit; at += 15 {

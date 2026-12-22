@@ -175,6 +175,9 @@ type ExpiredRangeRequest struct {
 	// the sealed projection already carries -- it is not a second sealed
 	// field, so proofs sealed before this existed still verify.
 	ContentScope string
+	// QueryFailed is SlotExecutionRequest.QueryFailed of the range's first
+	// round, the one an attempt was made at.
+	QueryFailed bool
 }
 
 func (r ExpiredRangeRequest) Validate() error {

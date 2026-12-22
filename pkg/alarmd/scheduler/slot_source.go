@@ -679,6 +679,7 @@ func (source *ProductionSlotSource) Next(
 	}
 	var schedule execution.FrozenQueryGroupSchedule
 	var nextSlot execution.EvaluationTime
+	var missed *execution.MissedRounds
 	if load.Status == execution.ProgressMissing {
 		schedule, err = source.catalog.ReadInitialFrozenSchedule(ctx, source.queryGroup)
 		if err == nil {
@@ -732,9 +733,10 @@ func (source *ProductionSlotSource) Next(
 				// What the store now holds: the Slot below is frozen against the
 				// cursor the skip set, and nothing of the discarded one is
 				// carried into its read hold or its range.
-				load.Progress = &resumed
+				load.Progress, navigated = &resumed, resumed
 			}
 		}
+		missed = navigated.Missed
 	}
 	if err != nil {
 		return FrozenSlot{}, false, SlotDueFacts{}, err
@@ -887,6 +889,8 @@ func (source *ProductionSlotSource) Next(
 		ExpectedNextSlot: nextSlot,
 		Recovery:         recovery,
 		FollowingSlot:    followingSlot(schedule, nextSlot),
+		Missed:           missed,
+		TriggerWindow:    longestTriggerWindow(fact.DuePlans),
 	}
 	if queryCooldownHeld(ctx) && at.UnixMilli() < recoveryUntil {
 		// While the pool holds the Query Group and before the Slot's recovery
@@ -2187,12 +2191,14 @@ func (source *ProductionSlotSource) repairedLanding(
 }
 
 // skippedProgress is what the store wrote for an applied skip: a skip keeps
-// both facts about records and drops every continuity anchor.
+// both facts about records and how the last missed rounds ended, and drops
+// every continuity anchor and the missed rounds.
 func skippedProgress(progress execution.ScheduleProgress, request execution.ProgressSkipPrunedRequest) execution.ScheduleProgress {
 	return execution.ScheduleProgress{
 		Identity: request.Identity, NextSlot: request.ResumeAt, LastCompletionKind: execution.CompletionGapSkipped,
 		CurrentOrRecentGap: request.SkipGap(),
 		LastDataSlot:       progress.LastDataSlot, EmptyRunSinceSlot: progress.EmptyRunSinceSlot,
+		LastReask: progress.LastReask,
 	}
 }
 
@@ -2223,6 +2229,9 @@ func (source *ProductionSlotSource) observeCursorAdvance(
 		observed.ReasonCode = observability.ReasonInternalUnknown
 	case result.Status == execution.ProgressCommitted:
 		facts.Status = observability.CursorAdvanceApplied
+		if result.Missed != nil {
+			facts.MissedRounds = result.Missed.Rounds
+		}
 		observed.Result, observed.ReasonCode = observability.ResultSuccess, observability.ReasonNone
 	case result.Status == execution.ProgressConflict:
 		facts.Status = observability.CursorAdvanceConflict

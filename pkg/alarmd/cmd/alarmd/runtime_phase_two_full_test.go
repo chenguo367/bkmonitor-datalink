@@ -2052,6 +2052,9 @@ type recordingPhaseTwoEventSink struct {
 	protocol *enginekafka.ProtocolNegotiation
 	// delay is how long each batch's write takes, in nanoseconds.
 	delay atomic.Int64
+	// refuse, set, is the error a batch is not written for, nil for one
+	// that is.
+	refuse func(events []contract.TriggerEventV1) error
 }
 
 func (s *recordingPhaseTwoEventSink) ConfigureStandardOutput(enginekafka.StandardEventConverter) error {
@@ -2217,6 +2220,11 @@ func (sink *recordingPhaseTwoEventSink) WriteBatch(_ context.Context, events []c
 	time.Sleep(time.Duration(sink.delay.Load())) // fixed-wait: how long the brokers take to acknowledge a batch
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
+	if sink.refuse != nil {
+		if err := sink.refuse(events); err != nil {
+			return err
+		}
+	}
 	sink.events = append(sink.events, events...)
 	return nil
 }

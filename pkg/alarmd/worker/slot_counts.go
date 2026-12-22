@@ -238,6 +238,7 @@ func ForgetQueryGroup(coordinator *SlotExecutionCoordinator, queryGroup executio
 	delete(coordinator.notEvaluatedLines.byGroup, queryGroup)
 	coordinator.notEvaluatedLines.mu.Unlock()
 	coordinator.segmentWriteFailures.forget(queryGroup)
+	coordinator.missedDone.forget(queryGroup)
 	coordinator.segmentDegradations.forget(queryGroup)
 	coordinator.segmentFallbackLines.forget(queryGroup)
 }

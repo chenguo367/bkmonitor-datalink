@@ -330,9 +330,9 @@ func TestCustomMetricFamilySeriesDevelopmentLimits(t *testing.T) {
 		}
 	}
 	for family, want := range map[string]int{
-		"alarmd_worker_query_permits_held":         5,
-		"alarmd_worker_query_permits_waiting":      2,
-		"alarmd_worker_query_permit_seconds_total": 5,
+		"alarmd_worker_query_permits_held":         6,
+		"alarmd_worker_query_permits_waiting":      3,
+		"alarmd_worker_query_permit_seconds_total": 6,
 		"alarmd_worker_query_permit_budget":        2,
 		"alarmd_worker_query_admission_total":      20,
 		"alarmd_query_downstream_distress_total":   8,
@@ -551,6 +551,13 @@ func populateAllCustomLabelCombinations(recorder *Recorder) {
 			}
 		}
 	}
+	recorder.SetCMDBTenantSource(func() []CMDBTenantReading {
+		readings := make([]CMDBTenantReading, 0, MaxCMDBTenantSeries+20)
+		for index := range cap(readings) {
+			readings = append(readings, CMDBTenantReading{Tenant: fmt.Sprintf("tenant-%d", index), State: CMDBTenantIndexStates[index%len(CMDBTenantIndexStates)]})
+		}
+		return readings
+	})
 	for reason := range cmdbIndexReasons {
 		recorder.SetCMDBHostIndex(1, 1, 1, 1, reason != "none", reason)
 	}
@@ -644,7 +651,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("last_progress_timestamp_seconds"):              len(phaseTwoProgressKinds),
 		fqName("capacity_transition_total"):                    len(phaseTwoBudgets) * len(phaseTwoCapacityResults),
 		fqName("state_retained_share_approaching_slots_total"): 1,
-		fqName("worker_input_slices_total"):                    2,
+		fqName("worker_input_slices_total"):                    3,
 		fqName("worker_sliced_slots_total"):                    1,
 		fqName("slot_apply_wait_seconds_total"):                1,
 		fqName("slot_land_seconds_total"):                      1,
@@ -697,7 +704,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("container_cpu_throttled_seconds_total"):        1,
 		fqName("worker_query_permits_held"):                    len(phaseTwoQueryPermitKinds),
 		fqName("worker_query_permit_seconds_total"):            len(phaseTwoQueryPermitKinds),
-		fqName("worker_query_permits_waiting"):                 len(phaseTwoReadyQueueKinds),
+		fqName("worker_query_permits_waiting"):                 len(phaseTwoReadyQueueKinds) + 1,
 		fqName("worker_query_permit_budget"):                   len(phaseTwoReadyQueueKinds),
 		fqName("worker_query_admission_total"):                 len(phaseTwoQueryInflightKinds) * len(phaseTwoQueryAdmissionResults),
 		fqName("query_downstream_distress_total"):              len(access.DistressClasses) * 2,
@@ -724,27 +731,32 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// Levels 1..64 plus "other". Empty in a healthy build: the platform's
 		// three levels all have names here, so a series appearing at all is the
 		// signal.
-		fqName("unmapped_severity_total"):               65,
-		fqName("cmdb_host_index_hosts"):                 1,
-		fqName("cmdb_service_instance_index_instances"): 1,
-		fqName("cmdb_index_business_mappings"):          len(CMDBBusinessMappings) * len(CMDBBusinessMappingStates),
-		fqName("cmdb_index_records_refused"):            len(CMDBRefusedRecords),
-		fqName("fleet_snapshot_bytes"):                  1,
-		fqName("fleet_view_snapshot_loads_total"):       1,
-		fqName("fleet_view_snapshot_bytes_total"):       1,
-		fqName("fleet_summary_bytes"):                   1,
-		fqName("fleet_view_summary_loads_total"):        1,
-		fqName("fleet_view_summary_bytes_total"):        1,
-		fqName("fleet_view_owned_loads_total"):          1,
-		fqName("fleet_view_owned_bytes_total"):          1,
-		fqName("retained_peak_census_groups"):           1,
-		fqName("retained_peak_census_overflow"):         1,
-		fqName("host_disable_monitor_states"):           1,
-		fqName("cmdb_host_index_age_seconds"):           3,
-		fqName("cmdb_host_index_publish_seconds"):       2,
-		fqName("cmdb_host_index_degraded"):              len(cmdbIndexReasons),
-		fqName("cmdb_host_index_reads_total"):           len(cmdbIndexReadResults),
-		fqName("cmdb_host_index_read_reasons_total"):    len(cmdbIndexReadReasons),
+		fqName("unmapped_severity_total"): 65,
+		fqName("cmdb_host_index_hosts"):   1,
+		// A bound source of more tenants than have series of their own.
+		fqName("cmdb_tenant_indexes"):                     len(CMDBTenantIndexStates),
+		fqName("cmdb_tenant_index_degraded"):              MaxCMDBTenantSeries,
+		fqName("cmdb_tenant_index_hosts"):                 MaxCMDBTenantSeries,
+		fqName("cmdb_tenant_index_published_age_seconds"): MaxCMDBTenantSeries,
+		fqName("cmdb_service_instance_index_instances"):   1,
+		fqName("cmdb_index_business_mappings"):            len(CMDBBusinessMappings) * len(CMDBBusinessMappingStates),
+		fqName("cmdb_index_records_refused"):              len(CMDBRefusedRecords),
+		fqName("fleet_snapshot_bytes"):                    1,
+		fqName("fleet_view_snapshot_loads_total"):         1,
+		fqName("fleet_view_snapshot_bytes_total"):         1,
+		fqName("fleet_summary_bytes"):                     1,
+		fqName("fleet_view_summary_loads_total"):          1,
+		fqName("fleet_view_summary_bytes_total"):          1,
+		fqName("fleet_view_owned_loads_total"):            1,
+		fqName("fleet_view_owned_bytes_total"):            1,
+		fqName("retained_peak_census_groups"):             1,
+		fqName("retained_peak_census_overflow"):           1,
+		fqName("host_disable_monitor_states"):             1,
+		fqName("cmdb_host_index_age_seconds"):             3,
+		fqName("cmdb_host_index_publish_seconds"):         2,
+		fqName("cmdb_host_index_degraded"):                len(cmdbIndexReasons),
+		fqName("cmdb_host_index_reads_total"):             len(cmdbIndexReadResults),
+		fqName("cmdb_host_index_read_reasons_total"):      len(cmdbIndexReadReasons),
 		// Every combination is created at construction, so these are exact rather
 		// than an upper bound: a series that has never happened still publishes a
 		// zero, which is what lets "no violations" be told apart from "not wired".
@@ -1020,6 +1032,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("activation_timeline_reopened_total"):      1,
 		fqName("activation_body_bytes"):                   1,
 		fqName("live_query_reserve_seconds"):              1,
+		fqName("slot_diverting_query_groups"):             1,
 		fqName("fleet_round_memory_objects"):              len(fleet.RoundMemoryBuckets),
 		fqName("fleet_round_memory_rounds"):               1,
 		fqName("fleet_round_memory_bytes"):                1,
@@ -1110,6 +1123,11 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("progress_projection_superseded_total")] = len(progress.SupersededProjectionFields)
 	bounds[fqName("progress_conflicts_total")] = len(progress.ProgressConflictOperations) * (len(execution.ProgressConflicts) + 1)
 	bounds[fqName("progress_query_free_applied_total")] = len(progress.QueryFreeAppliedKinds)
+	bounds[fqName("missed_rounds_total")] = len(execution.ReaskOutcomes)
+	bounds[fqName("missed_round_reads_total")] = len(missedReadResults)
+	bounds[fqName("missed_round_read_seconds_total")] = len(missedReadParts)
+	bounds[fqName("missed_rounds_record_lost_total")] = 1
+	bounds[fqName("dependency_failed_rounds_total")] = 1
 	bounds[fqName("ownership_local_check_total")] = len(ownership.OwnershipCheckCells())
 	// The segment shadow: every outcome and event by every period class and
 	// family, the outcomes in each round.

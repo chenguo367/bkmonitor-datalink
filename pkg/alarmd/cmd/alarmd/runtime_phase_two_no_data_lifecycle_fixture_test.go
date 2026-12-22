@@ -86,6 +86,10 @@ type lifecycleStrategy struct {
 	disableRecovery bool
 	// checkWindow is every level's trigger_config.check_window; zero is 1.
 	checkWindow int
+	// triggerCount is every level's trigger_config.count, the anomalies its
+	// window holds before it raises, and recoveryWindow its
+	// recovery_config.check_window; zero is 1.
+	triggerCount, recoveryWindow int
 	// global makes it a global business strategy (is_global_strategy).
 	global bool
 }
@@ -94,6 +98,8 @@ type lifecycleFixture struct {
 	t       *testing.T
 	address string
 	redis   *redis.Client
+	// logger is what the bundles opened from now on write to; nil discards.
+	logger *observability.Logger
 	// published are the alerts publishOpenAlert made active in the link.
 	published []string
 	cfg       config.Config
@@ -115,6 +121,9 @@ type lifecycleFixture struct {
 	// answers it itself by returning true: a case that holds a query on a
 	// gate, or fails it, sets it with interceptQueries.
 	intercept func(http.ResponseWriter, *http.Request) bool
+
+	// recorders are the metrics of the bundles opened, in their order.
+	recorders []*metric.Recorder
 
 	bundle     *phaseTwoWorkerBundle
 	runner     phaseTwoQueryGroupRuntime
@@ -328,6 +337,8 @@ func (fixture *lifecycleFixture) install(strategy lifecycleStrategy) {
 	}
 	for _, detect := range document["detects"].([]any) {
 		detect.(map[string]any)["trigger_config"].(map[string]any)["check_window"] = max(1, strategy.checkWindow)
+		detect.(map[string]any)["trigger_config"].(map[string]any)["count"] = max(1, strategy.triggerCount)
+		detect.(map[string]any)["recovery_config"].(map[string]any)["check_window"] = max(1, strategy.recoveryWindow)
 		if strategy.statusSetter != "" {
 			detect.(map[string]any)["recovery_config"].(map[string]any)["status_setter"] = strategy.statusSetter
 		}
@@ -366,8 +377,14 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		client = http.DefaultClient
 	}
 	now := func() time.Time { return time.UnixMilli(fixture.clock.Load()) }
+	logger := fixture.logger
+	if logger == nil {
+		logger = observability.Discard(observability.ComponentRuntime)
+	}
+	recorder := metric.NewRecorder(metric.BuildInfo{})
+	fixture.recorders = append(fixture.recorders, recorder)
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(
-		ctx, cfg, metric.NewRecorder(metric.BuildInfo{}), observability.Discard(observability.ComponentRuntime),
+		ctx, cfg, recorder, logger,
 		newPhaseTwoApplicationHealth(),
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
 			return controlplane.NewLegacyRedisStrategySource(client, prefix)

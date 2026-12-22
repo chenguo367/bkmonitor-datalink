@@ -181,6 +181,11 @@ type QueryAttempt struct {
 	// shapes the request sent and nothing the query is known by: the spec,
 	// its digest and the result reference are the unsliced query's.
 	Slice InputSlice
+
+	// Earlier is the missed rounds the query is asked from earlier for; nil
+	// asks for its own range alone. As a slice does, it shapes the request
+	// and nothing the query is known by.
+	Earlier *EarlierReads
 }
 
 func (attempt QueryAttempt) Validate() error {
@@ -204,6 +209,9 @@ func (attempt QueryAttempt) Validate() error {
 		attempt.RecoveryPermit.Slot != attempt.Slot || attempt.RecoveryPermit.Operation != attempt.Operation ||
 		attempt.RecoveryPermit.ExpiresAtUnixMilli < attempt.DeadlineUnixMilli {
 		return errors.New("alarmd execution: retry, replay and probe require a matching live recovery permit")
+	}
+	if err := attempt.Earlier.validate(attempt.Spec); err != nil {
+		return err
 	}
 	return attempt.Slice.Validate()
 }
@@ -334,6 +342,11 @@ const (
 	// it takes (VictoriaMetrics' -search.maxQueryLen): for a read in an input
 	// slice, the slice's conditions made it so (INPUT_SLICE_QUERY_TOO_LONG).
 	RejectionClassQueryTooLong = "QUERY_TOO_LONG"
+	// RejectionClassStorageReadTimeout is the provider's Elasticsearch not
+	// answering in time, which the provider answers as a bad request. It
+	// says the query may be asked again (TransientAttempt) and nothing else:
+	// what is refused is still refused by its status.
+	RejectionClassStorageReadTimeout = "STORAGE_READ_TIMEOUT"
 )
 
 // What a refused query is counted by beside the classes above: a refusal
@@ -426,13 +439,17 @@ const (
 	// answer for the query, since the same query fetches the same answer
 	// again; none is a provider failure, and no retry makes the answer
 	// smaller.
-	ResponseFailureLimitResponseBytes  = "limit_response_bytes"
-	ResponseFailureLimitSeriesBytes    = "limit_series_bytes"
-	ResponseFailureLimitTotalSeries    = "limit_total_series"
-	ResponseFailureLimitTotalRecords   = "limit_total_records"
-	ResponseFailureLimitFrameBytes     = "limit_frame_bytes"
-	ResponseFailureLimitFrameSeries    = "limit_frame_series"
-	ResponseFailureLimitDictionary     = "limit_dictionary"
+	ResponseFailureLimitResponseBytes = "limit_response_bytes"
+	ResponseFailureLimitSeriesBytes   = "limit_series_bytes"
+	ResponseFailureLimitTotalSeries   = "limit_total_series"
+	ResponseFailureLimitTotalRecords  = "limit_total_records"
+	ResponseFailureLimitFrameBytes    = "limit_frame_bytes"
+	ResponseFailureLimitFrameSeries   = "limit_frame_series"
+	ResponseFailureLimitDictionary    = "limit_dictionary"
+	// ResponseFailureLimitEarlierGroups is a query asked from earlier
+	// answered with as many groups as its source answers at most: groups of
+	// the query's own range may be among the ones left out.
+	ResponseFailureLimitEarlierGroups  = "limit_earlier_groups"
 	ResponseFailureFormatUnsupported   = "format_unsupported"
 	ResponseFailureFrameInvalid        = "frame_invalid"
 	ResponseFailureSchemaInvalid       = "schema_invalid"
@@ -480,7 +497,7 @@ func ResponseRouteDetail(class string) string {
 	switch class {
 	case ResponseFailureIsPartialMissing, ResponseFailureOffRequestGrid,
 		ResponseFailureNamedOutputContract, ResponseFailureNamedOutputDuplicateKey,
-		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords,
+		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords, ResponseFailureLimitEarlierGroups,
 		ResponseFailureLimitFrameBytes, ResponseFailureLimitFrameSeries, ResponseFailureLimitDictionary,
 		ResponseFailureFormatUnsupported, ResponseFailureFrameInvalid, ResponseFailureSchemaInvalid,
 		ResponseFailureFooterMissing, ResponseFailureFooterCountMismatch:

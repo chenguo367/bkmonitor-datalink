@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -829,6 +830,9 @@ type phaseTwoWorkerBundle struct {
 	// cmdbIndex is the CMDB host index of every tenant the admission step
 	// reads. Kept so a test can refresh it rather than wait for its loop.
 	cmdbIndex *cmdbcache.TenantStores
+	// targetGroups is the target group cache's reader, nil where the
+	// deployment names none. Kept as cmdbIndex is.
+	targetGroups *cmdbcache.GroupStore
 	// maintenance is the effective-time maintenance loop, once bound. Kept
 	// so a test can tell a whole step ran rather than wait a fixed time.
 	maintenance   *maintenanceSource
@@ -2981,6 +2985,17 @@ func shutdownStep(step string, err error) error {
 	return fmt.Errorf("%s: %w", step, err)
 }
 
+// closeStep is shutdownStep of a client closed. One of its connections closed
+// already is what the close is for: the Redis client closes the connection of
+// a command whose context ended itself, and closes it again with the pool when
+// that comes before the command let it go.
+func closeStep(step string, err error) error {
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return shutdownStep(step, err)
+}
+
 func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	if bundle == nil {
 		return nil
@@ -3063,8 +3078,8 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		if bundle.dependencies.CloseResources != nil {
 			result = append(result, shutdownStep("close resources", bundle.dependencies.CloseResources(ctx)))
 		}
-		result = append(result, shutdownStep("close control", bundle.dependencies.Control.Close()),
-			shutdownStep("close ownership", bundle.dependencies.Ownership.Close()))
+		result = append(result, closeStep("close control", bundle.dependencies.Control.Close()),
+			closeStep("close ownership", bundle.dependencies.Ownership.Close()))
 		bundle.mu.Lock()
 		bundle.closed = true
 		bundle.mu.Unlock()

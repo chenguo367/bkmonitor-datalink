@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/readhold"
@@ -50,17 +51,7 @@ func TestAReadHoldWriteDeclaresTheContentOfTheSegmentItFreezes(t *testing.T) {
 			key := f.production.dependencies.Store.(*ownership.RedisStore).AssignmentKey(next)
 			session := holds.groups[next].session
 			// The lease confirmed under the content the group is leaving, the Segment's content pending.
-			effective := strconv.FormatInt(f.now().Add(time.Hour).UnixMilli(), 10)
-			if err := f.redisClient.HSet(ctx, key, "content_scope", "scope-left", "pending_content_scope", digest,
-				"effective_at_ms", effective).Err(); err != nil {
-				t.Fatal(err)
-			}
-			if err := session.Confirm(ctx, f.now()); err != nil {
-				t.Fatal(err)
-			}
-			if lease, _ := session.Current(); lease.ContentScope != "scope-left" || !session.Alive(f.now()) {
-				t.Fatalf("the lease %+v, want it alive under the content being left", lease)
-			}
+			confirmUnderContentLeft(t, f, key, digest, session)
 			if tc.promote != nil {
 				if err := f.redisClient.HSet(ctx, key, tc.promote(digest)).Err(); err != nil {
 					t.Fatal(err)
@@ -85,6 +76,26 @@ func TestAReadHoldWriteDeclaresTheContentOfTheSegmentItFreezes(t *testing.T) {
 	}
 }
 
+// confirmUnderContentLeft leaves session's lease confirmed under scope-left,
+// its record's content on the way to digest. The bundle's own rounds write the
+// record too, and one between this write and the confirmation puts it on
+// digest already: it is written again.
+func confirmUnderContentLeft(t *testing.T, f *cutoverStallFixture, key, digest string, session *ownership.Session) {
+	t.Helper()
+	ctx := context.Background()
+	testwait.Until(t, "the lease is alive and confirmed under the content being left", func() bool {
+		if err := f.redisClient.HSet(ctx, key, "content_scope", "scope-left", "pending_content_scope", digest,
+			"effective_at_ms", strconv.FormatInt(f.now().Add(time.Hour).UnixMilli(), 10)).Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := session.Confirm(ctx, f.now()); err != nil {
+			t.Fatal(err)
+		}
+		lease, _ := session.Current()
+		return lease.ContentScope == "scope-left" && session.Alive(f.now())
+	})
+}
+
 // promotedPastTheLease seeds next's first Slot, then leaves its lease confirmed under the content the group is leaving
 // while the record promotes the Segment's content: the state a cutover's first writes meet before the next
 // confirmation. It returns next's Segment, its first Slot and the lease.
@@ -102,14 +113,7 @@ func promotedPastTheLease(t *testing.T) (*cutoverStallFixture, execution.QueryGr
 	}
 	digest := string(schedule.Segment.ObjectDigest)
 	key := f.production.dependencies.Store.(*ownership.RedisStore).AssignmentKey(next)
-	effective := strconv.FormatInt(f.now().Add(time.Hour).UnixMilli(), 10)
-	if err := f.redisClient.HSet(ctx, key, "content_scope", "scope-left", "pending_content_scope", digest,
-		"effective_at_ms", effective).Err(); err != nil {
-		t.Fatal(err)
-	}
-	if err := session.Confirm(ctx, f.now()); err != nil {
-		t.Fatal(err)
-	}
+	confirmUnderContentLeft(t, f, key, digest, session)
 	if err := f.redisClient.HSet(ctx, key, "content_scope", digest).Err(); err != nil {
 		t.Fatal(err)
 	}

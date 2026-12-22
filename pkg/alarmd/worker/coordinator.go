@@ -151,6 +151,18 @@ type Ports struct {
 	// ReadAheadWaits is told of every wait of a read ahead for room as it
 	// ends (ReadAheadWaitCounter). Optional: nil counts nothing.
 	ReadAheadWaits ReadAheadWaitCounter
+	// MissedRounds reads the missed rounds a round asks for again before it
+	// is judged (judgeMissedRounds). Optional: without it a round that has
+	// any gives them up (plan_failed).
+	MissedRounds execution.MissedRoundReader
+	// MissedRoundCounts is told what became of missed rounds
+	// (MissedRoundCounter). Optional: nil counts nothing.
+	MissedRoundCounts MissedRoundCounter
+	// PostQueryTail is how long a Query Group's rounds take after their
+	// query, as measured here (execution.LiveReserve.PostQueryTail): what
+	// judging a missed round is taken to need until one was. Optional: nil
+	// says nothing of it.
+	PostQueryTail func(execution.QueryGroupIdentity) time.Duration
 }
 
 // ScopeGroupResolver reads one dynamic group a target scope names for one
@@ -196,6 +208,11 @@ type SlotExecutionCoordinator struct {
 	// members unwritten and whose segments' write did not land: its next
 	// attempt writes every member whole (segment_shadow.go).
 	segmentWriteFailures segmentWriteFailures
+	// missedDone is what is known of each Query Group's missed rounds in each
+	// slice of its series, and missedHeld what the missed rounds of
+	// every Slot hold of the retained pool now (missedRoom).
+	missedDone missedDone
+	missedHeld atomic.Uint64
 	// noDataEndWatch is the no-data end indexes this process brings every
 	// round's word to (no_data_end_proof.go).
 	noDataEndWatch noDataEndWatch
@@ -700,7 +717,11 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		// completes its Slot, so it has nothing of either to leave behind.
 		return coordinator.executeSupplement(withSlotTrace(ctx, request), request)
 	}
-	ctx, applied := withAppliedPlans(ctx)
+	// Before the attempt's own context is made: its missed rounds are not
+	// its round's.
+	missed := coordinator.missedRoundsFor(ctx, request)
+	ctx, applied := withAppliedPlans(withRoundFailure(ctx))
+	roundFailureFrom(ctx).asked = missed
 	// On the way out, and only when this attempt wrote state and then could not
 	// write the Slot down. Best-effort by construction: the mark is what lets a
 	// later query-free completion say "this was evaluated", and failing to
@@ -792,7 +813,7 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		return coordinator.executeQueryFreeFinalization(ctx, request, finalization)
 	}
 	started := time.Now()
-	stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request}}
+	stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request, missed: missed}}
 	// A failed attempt read in slices says what it read on its line, the
 	// usage a completed Slot carries left to those (SliceAttemptOf).
 	defer func() {
@@ -906,6 +927,11 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		}
 		execution.MarkStage(ctx, execution.SlotStageQuery)
 		sliceStarted := time.Now()
+		if run.queryRequest.AttemptStartedAt.IsZero() {
+			// Before the Slot's first read: the window every read after it
+			// shares (execution.QueryExecutionRequest.AttemptStartedAt).
+			run.queryRequest.AttemptStartedAt = coordinator.now()
+		}
 		// The slice read ahead while the one before completed, when it is
 		// this one and came back whole; read here otherwise.
 		sliceCompletion, err, replayed := stream.replayReadAhead(ctx, leaf)
@@ -913,7 +939,7 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 			if stream.slicing() {
 				stream.handRead(1, false)
 			}
-			sliceCompletion, err = coordinator.ports.Query.Execute(ctx, run.queryRequest, stream)
+			sliceCompletion, err = stream.askSlice(ctx, run.queryRequest, leaf)
 		}
 		// Every read after this one follows it: the Slot arrived here.
 		run.queryRequest.FollowingRead = true
@@ -930,21 +956,30 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		case sliceFailed:
 			return result, err
 		}
-		if err := stream.complete(run.completionCtx, sliceCompletion); err != nil {
+		// Before anything of the round is judged: a series judged at it is
+		// past its missed rounds.
+		if err = stream.judgeMissedRounds(ctx, sliceCompletion); err == nil {
+			err = stream.complete(run.completionCtx, sliceCompletion)
+		}
+		if err != nil {
 			coordinator.observeQueryFailure(run.completionCtx, request.Operation, started, "stream_complete", err)
 			// Not "invalid query result": the query is only one of the things
 			// this step does, and the failure that brought 163 Slots down in a
 			// day was a state read of ours timing out, with the query fine.
 			return execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedCompleteFailed, fmt.Errorf("alarmd worker: complete Slot: %w", err))
 		}
-		if !stream.slicing() || stream.slices.landSliceRead(&stream.slice, leaf) {
+		if !stream.slicing() || run.landSlice(stream, leaf) {
 			break
 		}
 	}
 	completion, completionCtx := run.completion, run.completionCtx
 	if stream.slicing() {
 		// Every slice read: what needs all their series is the Slot's.
-		if err := stream.finishSlices(completionCtx); err != nil {
+		err := stream.everySliceLanded()
+		if err == nil {
+			err = stream.finishSlices(completionCtx)
+		}
+		if err != nil {
 			coordinator.observeQueryFailure(completionCtx, request.Operation, started, "stream_complete", err)
 			return execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedCompleteFailed, fmt.Errorf("alarmd worker: complete Slot: %w", err))
 		}
@@ -957,8 +992,15 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 		// only send the next probe as many requests, each answered the same.
 		// The next Slot reads it whole.
 		coordinator.slicedInput.forget(request.Contract.Slot.QueryGroup)
+	} else if stream.slicing() && stream.slices.rest.Load() != nil {
+		// A cooldown's probe not answered: nothing was learned of the Query
+		// Group but that it is not read whole, and its next is asked for as
+		// this one was.
+		if stream.slices.wholeHeard {
+			coordinator.slicedInput.noteWholeUnanswered(request.Contract.Slot.QueryGroup, stream.slices.dimensions, request.Contract.QueryRevision)
+		}
 	} else {
-		coordinator.rememberSlotInput(request, stream, false)
+		coordinator.rememberSlotInput(request, stream, stream.slicing() && stream.slices.ranOut)
 	}
 	// The Slot's result is the evaluation's; the query line reports the
 	// physical queries' own beside it (observeQueryCompleted).
@@ -1145,7 +1187,7 @@ func (stream *streamedExecution) budgetUsage() execution.SlotBudgetUsage {
 		QueryWaitMillis:           stream.queryPhases.wait, QueryBodyMillis: stream.queryPhases.body,
 		QueryWaitMillisMax: stream.queryPhases.waitMax, QueryBodyMillisMax: stream.queryPhases.bodyMax,
 		QueryBodyMicros: stream.queryPhases.bodyMicros, QueryBodyMicrosMax: stream.queryPhases.bodyMicrosMax,
-		InputSlices: stream.slicesRead(), InputSlicesDiscarded: stream.slicesDiscarded(),
+		InputSlices: stream.slicesRead(), InputSlicesDiscarded: stream.slicesDiscarded(), InputSlicesShort: stream.slicesShort(),
 		FirstSeenJudged: stream.firstSeen.verdicts[firstSeenJudged], FirstSeenRanBefore: stream.firstSeen.verdicts[firstSeenRanBefore],
 		FirstSeenSlicedRead:  stream.firstSeen.verdicts[firstSeenSlicedRead],
 		InputSlicesReadAhead: stream.readAheadEnds[readAheadReplayed], InputSlicesReadAheadOtherLeaf: stream.readAheadEnds[readAheadOtherLeaf],
@@ -2205,7 +2247,7 @@ func (coordinator *SlotExecutionCoordinator) commitProgress(
 	progressRequest := execution.ProgressCommitRequest{
 		Identity:   execution.ProgressIdentity{QueryGroup: request.Contract.Slot.QueryGroup},
 		OwnerFence: request.OwnerFence, ExpectedNextSlot: request.ExpectedNextSlot, Completion: completion,
-		Projection: projection, ContentScope: request.ContentScope,
+		Projection: projection, ContentScope: request.ContentScope, Missed: missedRoundsMove(ctx, request, completion),
 	}
 	if err := progressRequest.Validate(); err != nil {
 		return execution.SlotExecutionResult{}, inSlotStep(execution.SlotNotCommittedProgressCommitFailed, fmt.Errorf("alarmd worker: invalid progress commit: %w", err))
@@ -2259,6 +2301,8 @@ func (coordinator *SlotExecutionCoordinator) commitProgress(
 	// question only an attempt that never got here can raise.
 	appliedPlansFrom(ctx).progressCommitted()
 	coordinator.segmentWriteFailures.forget(request.Contract.Slot.QueryGroup)
+	coordinator.missedDone.commit(request, completion, progressRequest.Missed, roundFailureFrom(ctx))
+	coordinator.countMissedRounds(ctx, request, completion, progressRequest.Missed)
 	observationResult := observability.Result(observability.ResultSuccess)
 	observationReason := progress.ReasonCode
 	if completion.Kind == execution.CompletionGapSkipped || completion.Kind == execution.CompletionSnapshotUnavailable {
@@ -3573,6 +3617,7 @@ func historyCoverageFacts(coverage execution.HistoryCoverage) *observability.His
 		Fresh:   coverage.Fresh, ShortFresh: coverage.ShortFresh,
 		Abnormal: coverage.Abnormal, AbnormalOnIncomplete: coverage.AbnormalOnIncomplete,
 		Unusable: coverage.Unusable, UnusableReason: coverage.UnusableReason,
+		UnreadInputs: coverage.UnreadInputs, UnreadReasons: coverage.UnreadReasons.Reasons(),
 		MissingMinutes:          append([]int64(nil), coverage.MissingMinutes...),
 		MissingMinutesTruncated: coverage.MissingMinutesTruncated,
 		ShortUnusable:           coverage.ShortUnusable,
@@ -3840,9 +3885,13 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 ) (sliceVerdict, execution.SlotExecutionResult, error) {
 	if err == nil && stream.slicing() {
 		if took, answered, timedOut := providerTimedOut(sliceCompletion); timedOut {
-			if timeout := stream.providerTimeout(took, answered); timeout != nil {
+			timeout := stream.providerTimeout(took, answered)
+			switch {
+			case timeout != nil:
 				err = timeout
-			} else {
+			case coordinator.probeInSlices(ctx, stream, sliceCompletion, took):
+				return sliceAgain, execution.SlotExecutionResult{}, nil
+			default:
 				stream.slices.noteDegradedTimeout(&stream.slice)
 			}
 		}
@@ -3892,7 +3941,8 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 			// cooldown; one whose do not is, as before.
 			refused := stream.splitSliceKept(leaf)
 			if refused == nil {
-				stream.slices.timeoutSplit = true
+				stream.hearLetGo(sliceCompletion)
+				stream.slices.timeoutSplit, stream.slices.outOfTime = true, true
 				stream.slices.noteTimedOutSplit(leaf, took)
 				// Its read is no read: what the lookback captured of it
 				// is taken back, its children captured in its place.
@@ -3915,11 +3965,24 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 					stream.slices.awaiting = &awaitedSlice{leaf: leaf, took: took, sample: stream.splitSample}
 					return sliceAwaitLanding, execution.SlotExecutionResult{}, nil
 				}
-				if !stream.slices.deferLeaf(leaf) {
+				// A probe none of whose slices delivered a series has not
+				// shown the slice too large: the backend may be slow yet,
+				// and that is what the probe answers.
+				if !stream.slices.deferLeaf(leaf) && !(stream.request.QueryCooldownProbe && !stream.probeDelivered()) {
 					return coordinator.refuseSlice(ctx, run, stream, refused)
 				}
 			}
 		}
+		if provider && stream.completesOutOfTime() {
+			// Not split, on the Slot's last attempt: it completes as the
+			// provider answered it, out of time, and is cut for the next.
+			stream.slices.noteDegradedTimeout(&stream.slice)
+			err = nil
+		} else if ctx.Err() == nil && stream.askAgainOutOfTime(leaf) {
+			return sliceAgain, execution.SlotExecutionResult{}, nil
+		}
+	}
+	if err != nil && stream.slicing() && sliceReadTimedOut(err) && !isReadinessDeferred(err) {
 		outcome := observability.InputSliceTimeoutNotSplit
 		if stream.slices.timeoutSplit {
 			outcome = observability.InputSliceTimeoutSplitFailed
@@ -3979,7 +4042,7 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 	// past their deadline (015 O5). A Slot read whole marks it once, here, as
 	// before slices. Reads are judged one at a time, on the Slot's own
 	// stream or the dispatch's, so the last marked is the latest.
-	execution.MarkQueryReturned(ctx, time.Now())
+	execution.MarkQueryReturned(ctx, coordinator.now())
 	if !run.read {
 		run.completionCtx, run.cancelCompletion = shortPeriodCompletionContext(ctx, run.request.Operation, stream.header)
 		stream.applyCtx = run.completionCtx
@@ -3997,6 +4060,9 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 		return sliceFailed, execution.SlotExecutionResult{}, err
 	}
 	if stream.slices != nil {
+		if short, _ := physicalQueryFailure(sliceCompletion); short {
+			stream.slices.shortSlices++
+		}
 		// A read the provider timed out and that completed degraded took
 		// the backend's limit, whatever its answer took to come back: the
 		// slices after it are judged against that (timedOutForSize).
@@ -4005,17 +4071,35 @@ func (coordinator *SlotExecutionCoordinator) judgeSliceRead(ctx context.Context,
 		if timedOut {
 			took = max(took, 2*sliceQueryTargetMillis)
 		}
-		stream.slices.queryMillis += took
-		stream.slices.sliceMillis = append(stream.slices.sliceMillis, took)
-		stream.slices.noteLeafRead(&stream.slice, leaf, took, timedOut)
-		stream.slices.noteSliceCompletion(sliceCompletion)
+		// Ended by the attempt's window before it was back, it takes at least
+		// that; sooner than a slice is split for its time, or not asked at
+		// all, it says nothing of its slice.
+		notAsked, cutShort := notAskedCompletion(sliceCompletion) || stream.slices.rest.Load() != nil, cutShortCompletion(sliceCompletion)
+		stream.slices.ranOut = stream.slices.ranOut || stream.readInSlices() && (cutShort || notAskedCompletion(sliceCompletion))
+		if !notAsked && !(stream.readInSlices() && cutShort && took <= sliceTimeTargetMillis) {
+			stream.slices.queryMillis += took
+			stream.slices.sliceMillis = append(stream.slices.sliceMillis, took)
+			stream.slices.noteLeafRead(&stream.slice, leaf, took, timedOut || cutShort)
+		}
+		if !notAsked {
+			stream.slices.noteSliceCompletion(sliceCompletion)
+			stream.askNoMore(sliceCompletion, cutShort)
+		}
+		if stream.attemptGoesOn(sliceCompletion, timedOut || cutShort || notAsked) {
+			run.queryRequest.AttemptStartedAt = coordinator.now()
+		}
+		stream.slice.following = stream.slices.wholeHeard || stream.slices.readSlices > 1 || notAsked && stream.slices.readSlices > 0
+	}
+	if stream.missed != nil {
+		stream.slice.later = stream.laterSlices()
 	}
 	// The next slice is read while this one completes, up to half of what
 	// the share leaves beside this slice (sliceLimit): its decode is off
 	// the Slot's path (slice_read_ahead.go).
 	// With k consumers no slice is read ahead yet: a read ahead's hand-over
 	// to the consumer that takes its slice is to come (015 C1 step 3.2).
-	if width := coordinator.sliceReadWidth(judgedRequests(stream.header)); stream.slicing() && width > 1 && !sliceReadAheadOff.Load() &&
+	if width := coordinator.sliceReadWidth(judgedRequests(stream.header)); stream.slicing() && width > 1 && !sliceReadAheadOff.Load() && stream.slices.rest.Load() == nil &&
+		!(stream.request.QueryCooldownProbe && !stream.probeDelivered()) &&
 		stream.consumerCount() == 1 {
 		stream.presplitListed(width, stream.readAheadOut)
 		if pending := stream.slices.pending(); len(pending) > 1 {

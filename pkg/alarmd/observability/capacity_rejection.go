@@ -119,6 +119,10 @@ type SlotBudgetUsageFacts struct {
 	// they streamed.
 	InputSlices          uint64 `json:"input_slices"`
 	InputSlicesDiscarded uint64 `json:"input_slices_discarded"`
+	// InputSlicesShort is those of InputSlices a query of answered short of
+	// whole - timed out, not asked for want of time, or partial: the Slot
+	// completes degraded, what they did not read not judged.
+	InputSlicesShort uint64 `json:"input_slices_short,omitempty"`
 	// FirstSeenJudged, FirstSeenRanBefore and FirstSeenSlicedRead are the
 	// Plans that could be first-seen - new to their activation, without a
 	// marker - the Slot judged first-seen, found to have run, and warmed up

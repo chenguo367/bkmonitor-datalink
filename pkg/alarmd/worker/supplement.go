@@ -29,7 +29,10 @@ import (
 type supplementRun struct {
 	// all is a scope of every series the read returned (SupplementScope
 	// All), series empty.
-	all       bool
+	all bool
+	// unjudged is a scope of a round that judged nothing (SupplementScope
+	// Unjudged).
+	unjudged  bool
 	series    map[execution.SeriesIdentityDigest]struct{}
 	facts     execution.SupplementFacts
 	evaluated map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]uint64
@@ -40,8 +43,15 @@ func newSupplementRun(scope execution.SupplementScope) *supplementRun {
 	for _, identity := range scope.Series {
 		series[identity] = struct{}{}
 	}
-	return &supplementRun{all: scope.All, series: series,
+	return &supplementRun{all: scope.All, unjudged: scope.Unjudged, series: series,
 		evaluated: make(map[execution.PlanIdentity]map[execution.SeriesIdentityDigest]uint64)}
+}
+
+// scoped is whether the series is inside the supplement's scope: one it
+// names, or any when it takes every series its read returned.
+func (run *supplementRun) scoped(series execution.SeriesIdentityDigest) bool {
+	_, named := run.series[series]
+	return named || run.all
 }
 
 // executeSupplement evaluates, for the Slot the request was frozen from, the
@@ -101,7 +111,7 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 // and, when it is not taken, by why.
 func (stream *streamedExecution) supplementTakes(prepared preparedSeries) bool {
 	run := stream.supplement
-	if _, named := run.series[prepared.identity]; !named && !run.all {
+	if !run.scoped(prepared.identity) {
 		return false
 	}
 	run.facts.Candidates++
@@ -228,7 +238,7 @@ const (
 // arrives.
 func (stream *streamedExecution) noDataStandingAt(prepared preparedSeries) noDataStanding {
 	config := prepared.due.CompiledPlan.NoData()
-	if config == nil {
+	if config == nil || stream.supplement.unjudged {
 		return noDataNone
 	}
 	snapshot, found := stream.noData.Find(prepared.due.NoDataIdentity())
@@ -246,13 +256,59 @@ func (stream *streamedExecution) noDataStandingAt(prepared preparedSeries) noDat
 	if !found {
 		return noDataUnknown
 	}
-	at := int64(stream.header.Contract.Slot.EvaluationTime)
-	for _, memory := range snapshot.Groups {
-		if (memory.GroupKey == own || memory.GroupKey == whole) && memory.FirstAbsent != 0 && memory.FirstAbsent <= at {
-			return noDataRecorded
-		}
+	absent := stream.absentByTheSlot(snapshot)
+	if _, recorded := absent[own]; recorded {
+		return noDataRecorded
+	}
+	if _, recorded := absent[whole]; recorded {
+		return noDataRecorded
 	}
 	return noDataNone
+}
+
+// absentGroups is the keys of one memory's groups recorded absent by the
+// Slot, of the first indexed groups of the array beginning at first.
+type absentGroups struct {
+	keys    map[string]struct{}
+	first   *execution.NoDataGroupMemory
+	indexed int
+}
+
+// absentByTheSlot is the keys of snapshot's groups whose absence began at or
+// before the Slot and still stands. Each group is looked at once however many
+// series ask: a supplement of every series its read returned asks for each of
+// them, and its Plan may have a group a series. A memory whose groups are in
+// another array - read afresh, or grown past the array it had - is looked at
+// from its start again, which growing by a share of itself keeps in step with
+// the groups.
+func (stream *streamedExecution) absentByTheSlot(snapshot execution.NoDataMemorySnapshot) map[string]struct{} {
+	if len(snapshot.Groups) == 0 {
+		return nil
+	}
+	absent := stream.noDataAbsent[snapshot.Identity]
+	if absent == nil {
+		absent = &absentGroups{}
+		if stream.noDataAbsent == nil {
+			stream.noDataAbsent = map[execution.PlanNoDataIdentity]*absentGroups{}
+		}
+		stream.noDataAbsent[snapshot.Identity] = absent
+	}
+	if absent.first != &snapshot.Groups[0] || absent.indexed > len(snapshot.Groups) {
+		*absent = absentGroups{keys: map[string]struct{}{}}
+	}
+	for _, memory := range snapshot.Groups[absent.indexed:] {
+		if stream.absentSince(memory) {
+			absent.keys[memory.GroupKey] = struct{}{}
+		}
+	}
+	absent.first, absent.indexed = &snapshot.Groups[0], len(snapshot.Groups)
+	return absent.keys
+}
+
+// absentSince is whether a group's absence began at or before the Slot and
+// still stands.
+func (stream *streamedExecution) absentSince(memory execution.NoDataGroupMemory) bool {
+	return memory.FirstAbsent != 0 && memory.FirstAbsent <= int64(stream.header.Contract.Slot.EvaluationTime)
 }
 
 // supplementNoDataGroupKeys is the two groups that answer for a series in
@@ -282,17 +338,19 @@ func (stream *streamedExecution) supplementNoDataGroupKeys(prepared preparedSeri
 // found, the groups the supplement's own series answer to and no others: by
 // name, a segment of keys an HMGET (execution.NoDataRosterSegmentGroups), and
 // never the memory whole. At 500,000 groups the whole read was one HGETALL of
-// every group for a supplement of a few series, on every supplement.
+// every group for a supplement of a few series, on every supplement. One of
+// every series its read returned names none and reads the groups of each: its
+// scope says which series it may decide, not that no absence was recorded.
 //
 // It decides what the whole read did: noDataStandingAt reads only a series'
 // own group and the whole item's, so a memory holding just those - each one
 // as the whole read decoded it, under the header's present-as-of - answers
 // every series the same. A read that fails leaves the Plan's memory
 // unavailable, as a whole read that failed did, and its series are withheld.
-// The groups are held on the Slot against its share, as the whole read held
-// all of them.
+// Of the groups read only those recorded absent by the Slot are held, each
+// once, on the Slot against its share.
 func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context, prepared []preparedSeries) error {
-	if stream.supplement == nil || len(stream.noData.Items) == 0 {
+	if stream.supplement == nil || stream.supplement.unjudged || len(stream.noData.Items) == 0 {
 		return nil
 	}
 	wanted := map[execution.PlanNoDataIdentity][]string{}
@@ -300,7 +358,7 @@ func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context,
 	var plans []execution.PlanNoDataIdentity
 	for _, series := range prepared {
 		config := series.due.CompiledPlan.NoData()
-		if _, inScope := stream.supplement.series[series.identity]; !inScope || config == nil {
+		if config == nil || !stream.supplement.scoped(series.identity) {
 			continue
 		}
 		own, whole, found := stream.supplementNoDataGroupKeys(series, config.AggDimension)
@@ -328,9 +386,9 @@ func (stream *streamedExecution) readSupplementNoDataGroups(ctx context.Context,
 			if snapshot.Identity != identity || snapshot.Status != execution.NoDataMemoryFound {
 				continue
 			}
-			before := noDataMemoryBytes(*snapshot)
+			before := noDataMemoryBytes(*snapshot) + stream.absentGroupsBytes(*snapshot)
 			stream.readSupplementGroupsOf(ctx, snapshot, wanted[identity])
-			if after := noDataMemoryBytes(*snapshot); after > before {
+			if after := noDataMemoryBytes(*snapshot) + stream.absentGroupsBytes(*snapshot); after > before {
 				held += after - before
 			}
 		}
@@ -362,12 +420,23 @@ func (stream *streamedExecution) readSupplementGroupsOf(ctx context.Context, sna
 			snapshot.ReasonCode = execution.ReasonCode(contract.ReasonRedisUnavailable)
 			return
 		}
+		absent := stream.absentByTheSlot(*snapshot)
 		for _, group := range result.Groups {
-			if group.GroupKey != "" {
+			if _, held := absent[group.GroupKey]; !held && group.GroupKey != "" && stream.absentSince(group) {
 				snapshot.Groups = append(snapshot.Groups, group)
 			}
 		}
 	}
+}
+
+// absentGroupsBytes is what the lookup of snapshot's absent groups holds
+// beside their keys, which are the snapshot's own.
+func (stream *streamedExecution) absentGroupsBytes(snapshot execution.NoDataMemorySnapshot) uint64 {
+	keys := uint64(len(stream.absentByTheSlot(snapshot)))
+	if keys == 0 {
+		return 0
+	}
+	return noDataCloseMapHeaderBytes + max((keys+noDataCloseMapGroupFill-1)/noDataCloseMapGroupFill, 1)*noDataCloseMapGroupBytes
 }
 
 // guardsAsOfSlot is the gap markers a supplement of the Slot evaluates
@@ -531,6 +600,7 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	for index, mutation := range mutations {
 		if _, refused := rejected[mutation.Identity]; refused {
 			run.facts.Withheld++
+			run.facts.Refused++
 			continue
 		}
 		accepted = append(accepted, mutation)
@@ -548,6 +618,7 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 				return keepErr
 			}
 			run.facts.Withheld += len(accepted) - len(kept)
+			run.facts.Refused += len(accepted) - len(kept)
 			accepted, acceptedBytes = kept, keptBytes
 			held.settle(acceptedBytes)
 		} else {
@@ -557,9 +628,14 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 				return err
 			}
 			// Written or not, the Plan's State stays where it was: State
-			// follows the acknowledgement. A supplement is not retried for
-			// it; the series are counted and left to the Slots after.
+			// follows the acknowledgement. A supplement is not retried here;
+			// the series are counted, and left to the Slots after or to the
+			// round it is of a missed one for (missedRounds.supplement).
 			run.facts.Withheld += len(accepted)
+			run.facts.Refused += len(accepted)
+			if !refused {
+				run.facts.Unsent += len(accepted)
+			}
 			return nil
 		}
 	}

@@ -179,6 +179,13 @@ func (client *Client) Execute(ctx context.Context, attempt execution.QueryAttemp
 	if err := execution.CheckInputSlice(attempt.Slice, attempt.Spec.PlanFacts); err != nil {
 		return execution.ProviderCompletion{}, err
 	}
+	var shares execution.EarlierSinks
+	if attempt.Earlier != nil {
+		var takes bool
+		if shares, takes = sink.(execution.EarlierSinks); !takes {
+			return execution.ProviderCompletion{}, errors.New("alarmd access uq: a query asked from earlier needs a sink for its missed rounds")
+		}
+	}
 	callerCtx := ctx
 	deadline := time.UnixMilli(attempt.DeadlineUnixMilli)
 	if current, ok := ctx.Deadline(); !ok || deadline.Before(current) {
@@ -195,7 +202,8 @@ func (client *Client) Execute(ctx context.Context, attempt execution.QueryAttemp
 			attempt.Spec.PlanFacts.Normalization.Version != "uq-polling-normalization-v1",
 		Budget: queryBudget{StartUnixMilli: attempt.BudgetStartUnixMilli, ReadyAtUnixMilli: attempt.ReadyAtUnixMilli,
 			DeadlineUnixMilli: attempt.DeadlineUnixMilli},
-		Strategies: attempt.Strategies, NamedOutputs: namedOutputReserver(attempt.Spec, sink), Slice: attempt.Slice}, sink, nil)
+		Strategies: attempt.Strategies, NamedOutputs: namedOutputReserver(attempt.Spec, sink), Slice: attempt.Slice,
+		Earlier: attempt.Earlier, EarlierSinks: shares}, sink, nil)
 }
 
 // queryIdentity carries provider-local accounting only. Diagnostic reads do
@@ -221,6 +229,13 @@ type queryIdentity struct {
 	// Slice is the slice of the Query Group's series the request asks for
 	// (withInputSlice); the zero slice asks for all of them.
 	Slice execution.InputSlice
+	// Earlier is the missed rounds the request asks from earlier for
+	// (earlierSplit) and EarlierSinks what takes their shares; EarlierSeen,
+	// while the APM application is carried, tells a share that repeats a
+	// series.
+	Earlier      *execution.EarlierReads
+	EarlierSinks execution.EarlierSinks
+	EarlierSeen  *earlierSeen
 }
 
 // queryBudget is a Slot query's budget as its attempt carries it: where it
@@ -265,10 +280,17 @@ func buildWireRequestCarrying(spec execution.PhysicalQuerySpec, carryApp bool) (
 // conditions on the wire (withInputSlice), and the spec they are built from,
 // its digest and everything keyed by it stay the unsliced query's.
 func buildWireRequestSliced(spec execution.PhysicalQuerySpec, carryApp bool, slice execution.InputSlice) (string, []byte, error) {
+	return buildWireRequestFrom(spec, carryApp, slice, spec.ProviderRange.Start)
+}
+
+// buildWireRequestFrom is buildWireRequestSliced asking from start, the
+// query's own start or one before it (execution.EarlierReads).
+func buildWireRequestFrom(spec execution.PhysicalQuerySpec, carryApp bool, slice execution.InputSlice, start int64) (string, []byte, error) {
 	body, err := buildRequestCarrying(spec, carryApp)
 	if err != nil {
 		return "", nil, err
 	}
+	body.StartTime = strconv.FormatInt(start, 10)
 	if !slice.IsZero() {
 		// The PromQL path sends one expression and no conditions; its
 		// selectors are not rewritten (decision-020 batch 8, 7.3.1).
@@ -319,7 +341,8 @@ func (client *Client) execute(callerCtx, ctx context.Context, attempt queryIdent
 }
 
 func (client *Client) executeRequest(callerCtx, ctx context.Context, attempt queryIdentity, sink execution.ProviderSeriesSink, scanned *DiagnosticScan) (spanResult execution.ProviderCompletion, spanErr error) {
-	path, encoded, err := buildWireRequestSliced(attempt.Spec, carriesAPMApp(attempt.Spec) && !attempt.NoAppCarry, attempt.Slice)
+	path, encoded, err := buildWireRequestFrom(attempt.Spec, carriesAPMApp(attempt.Spec) && !attempt.NoAppCarry, attempt.Slice,
+		attempt.Earlier.Start(attempt.Spec))
 	if err != nil {
 		return execution.ProviderCompletion{}, err
 	}
