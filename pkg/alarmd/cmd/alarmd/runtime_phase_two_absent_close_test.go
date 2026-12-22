@@ -226,8 +226,8 @@ func TestTheAlertsOfAStrategyDeletedBeforeThisProcessSawItAreClosed(t *testing.T
 	fixture.link.mu.Lock()
 	reason := fixture.link.alerts["alert-1"].reason
 	fixture.link.mu.Unlock()
-	if reason != "策略已被停用或删除，告警关闭" {
-		t.Fatalf("the close reason %q is not the platform's own for a strategy gone without the writer saying how", reason)
+	if reason != "alarmd: strategy 10 absent" {
+		t.Fatalf("the close reason %q is not alarmd's own for a strategy gone without the writer saying how", reason)
 	}
 	closes := fixture.link.requests("/api/v1/alerts/close")
 	for _, field := range []string{`"bk_tenant_id":"system"`, `"event_source_id":"built_in_bk"`, `"labels.strategy_id":"10"`} {

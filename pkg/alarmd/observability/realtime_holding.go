@@ -29,6 +29,32 @@ const (
 	// (result, cause) in a minute, the ones after it in that minute counted on the next line written for it
 	// (016 B5 section 9.5).
 	StageRealtimeEarlyFailed = "realtime_early_failed"
+	// StageRealtimeStallEntered: a group's stream fell short of a period after periods it did not (016 B13 section 8):
+	// the period judged on the aggregation link, or read PARTIAL for the link not answering for it. Written once as the
+	// stall begins, with its topic, the period, and why it was read and what it came to.
+	StageRealtimeStallEntered = "realtime_stall_entered"
+	// StageRealtimeStallLeft: a group's stream whole again after a stall - the first period it did not fall short of -
+	// with its topic, since when it stalled, and how many periods of it were judged on the aggregation link and how
+	// many were not judged.
+	StageRealtimeStallLeft = "realtime_stall_left"
+	// StageRealtimeIdentityMismatchConfirmed: a table of a worker's realtime input whose series the stream and the
+	// aggregation link name differently - a label one side holds the other does not - confirmed (016 B14 section 4):
+	// its polled and realtime reads would open an alert of one series under two identities. Written once as it is
+	// confirmed, with the table, the side that holds more and the labels.
+	StageRealtimeIdentityMismatchConfirmed = "realtime_identity_mismatch_confirmed"
+	// StageRealtimeIdentityMismatchCleared: a confirmed table compared alike again.
+	StageRealtimeIdentityMismatchCleared = "realtime_identity_mismatch_cleared"
+	// StageRealtimeVMReadConcluded: a period read from the aggregation link for its stream looking short - its
+	// channel not healthy, its topic silent, its series dropped - that came to something other than being judged on
+	// the link: the stream's records kept (realtime_kept), or the link holding none of the period (vm_absent). One
+	// line a period, with its topic, the period, and why it was read and what it came to, so that a count of either
+	// reads back to its group and period. A seed read after a take-over says nothing of the stream and writes none.
+	StageRealtimeVMReadConcluded = "realtime_vm_read_concluded"
+	// StageRealtimeIdentityIncomparable: a period whose series the stream and the aggregation link could not be
+	// compared on (016 B14 section 4) - one side held none, series left over that pair with none, label sets of
+	// another shape: one line a period, with the table, the period, and why it was read and what the comparison came
+	// to. A seed read after a take-over says nothing of the stream and writes none.
+	StageRealtimeIdentityIncomparable = "realtime_identity_incomparable"
 )
 
 // The reasons a realtime holding line that is not a success names: where a group long not held waits - the words its
@@ -46,12 +72,16 @@ const (
 	// result it was counted under.
 	ReasonRealtimeEarlyJudgeFailed    ReasonCode = "early_judge_failed"
 	ReasonRealtimeEarlyRefusedNoLease ReasonCode = "early_refused_no_lease"
+	// ReasonRealtimeStalled is a stall entered's line.
+	ReasonRealtimeStalled ReasonCode = "realtime_stalled"
+	// ReasonRealtimeIdentityMismatch is an identity mismatch confirmed's line.
+	ReasonRealtimeIdentityMismatch ReasonCode = "realtime_identity_mismatch"
 )
 
 // RealtimeHoldingReasons is the closed list of the reasons a realtime holding line names.
 var RealtimeHoldingReasons = []ReasonCode{ReasonRealtimeProgressUnread, ReasonRealtimePlansUnread, ReasonRealtimePrimeTimedOut,
 	ReasonRealtimeReaderUnopened, ReasonRealtimeClusterUnconfigured, ReasonRealtimeHoldRefused, ReasonRealtimeCoverageGap,
-	ReasonRealtimePeriodPartial, ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease}
+	ReasonRealtimePeriodPartial, ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease, ReasonRealtimeStalled, ReasonRealtimeIdentityMismatch}
 
 // RealtimeHoldingFacts is a realtime holding line's facts, those of its stage set.
 type RealtimeHoldingFacts struct {
@@ -93,4 +123,12 @@ type RealtimeHoldingFacts struct {
 	// (StageRealtimePieceSourcesTruncated): the groups it kept and those it dropped.
 	MergedKept    int `json:"merged_kept,omitempty"`
 	MergedDropped int `json:"merged_dropped,omitempty"`
+	// JudgedOnVM and Unjudged are a stall left's (StageRealtimeStallLeft): its periods judged on the aggregation link,
+	// and those read PARTIAL for the link not answering.
+	JudgedOnVM int `json:"judged_on_vm,omitempty"`
+	Unjudged   int `json:"unjudged,omitempty"`
+	// ResultTableID and Names are an identity mismatch's (StageRealtimeIdentityMismatchConfirmed and Cleared): its
+	// table and the labels one side holds more of; Detail says which side.
+	ResultTableID string   `json:"result_table_id,omitempty"`
+	Names         []string `json:"names,omitempty"`
 }

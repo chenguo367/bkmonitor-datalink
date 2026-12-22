@@ -208,6 +208,7 @@ func (c *Config) credentialGroups() []credentialGroup {
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.cmdb", c.PlatformCache.CMDB)...)
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.dynamic_config", c.PlatformCache.DynamicConfig)...)
 	everyRole = append(everyRole, redisCredentialReferences("platform_cache.target_group", c.PlatformCache.TargetGroup)...)
+	everyRole = append(everyRole, redisCredentialReferences("platform_cache.space_route", c.PlatformCache.SpaceRoute)...)
 
 	output := redisCredentialReferences("kafka.legacy_adapter.service_redis", &c.Kafka.LegacyAdapter.ServiceRedis)
 	if cache := c.Kafka.LegacyAdapter.PodCache; cache != nil {

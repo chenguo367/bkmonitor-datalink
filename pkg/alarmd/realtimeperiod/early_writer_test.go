@@ -73,13 +73,30 @@ type earlyJudge struct {
 	verdict realtimeperiod.EarlyVerdict
 	err     error
 	asked   []realtimeperiod.EarlyRequest
+	// batches is how many points it was asked at a time; answer, when set,
+	// answers each point in verdict's place, and judging runs as a batch was
+	// judged.
+	batches []int
+	answer  func(realtimeperiod.EarlyRequest) realtimeperiod.EarlyJudged
+	judging func()
 }
 
-func (judge *earlyJudge) JudgeEarly(_ context.Context, request realtimeperiod.EarlyRequest) (realtimeperiod.EarlyVerdict, error) {
+func (judge *earlyJudge) JudgeEarly(_ context.Context, requests []realtimeperiod.EarlyRequest) []realtimeperiod.EarlyJudged {
 	judge.mu.Lock()
 	defer judge.mu.Unlock()
-	judge.asked = append(judge.asked, request)
-	return judge.verdict, judge.err
+	judge.asked = append(judge.asked, requests...)
+	judge.batches = append(judge.batches, len(requests))
+	answers := make([]realtimeperiod.EarlyJudged, len(requests))
+	for index, request := range requests {
+		answers[index] = realtimeperiod.EarlyJudged{Verdict: judge.verdict, Err: judge.err}
+		if judge.answer != nil {
+			answers[index] = judge.answer(request)
+		}
+	}
+	if judge.judging != nil {
+		judge.judging()
+	}
+	return answers
 }
 
 func (judge *earlyJudge) requests() []realtimeperiod.EarlyRequest {

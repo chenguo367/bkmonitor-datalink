@@ -318,6 +318,24 @@ type PlatformCacheConfig struct {
 	// name); present and empty is a rendering that went wrong and is
 	// refused rather than read as a prefix.
 	DynamicGroupKeyPrefix *string `yaml:"dynamic_group_key_prefix,omitempty"`
+	// SpaceRoute is where the platform's metadata writes the space route -
+	// which result tables each space reads, and the filter it reads each by -
+	// the hash the unified query reads its space filters from (016 B15),
+	// rendered by the chart from the metadata's own Redis setting. The
+	// Control Leader reads it as it compiles realtime items. No fallback:
+	// absent means the deployment renders none, and every realtime item of a
+	// strategy scoped to a space is refused (REALTIME_SPACE_ROUTE_UNREAD) and
+	// stays on the polled read.
+	SpaceRoute *RedisConnectionConfig `yaml:"space_route,omitempty"`
+	// SpaceRouteKey is that hash's key, rendered with SpaceRoute and spelled
+	// as the writer spells it: present with it, or not at all. Beside it,
+	// under the same prefix as the unified query names them, the Leader
+	// reads each data label's result tables and the result tables' details
+	// (<prefix>:data_label_to_result_table, <prefix>:result_table_detail),
+	// as the unified query reads a table's name before the route; a key that
+	// is not "<prefix>:space_to_result_table" names no place for them, and
+	// every round reads as one that failed.
+	SpaceRouteKey *string `yaml:"space_route_key,omitempty"`
 }
 
 // DynamicGroupKeyPrefix is the fork's key prefix for its dynamic group
@@ -516,7 +534,8 @@ func redisPoolCapacityInputs() CapacityInputs {
 func (c Config) WithResolvedRedisPoolSize() Config {
 	inputs := redisPoolCapacityInputs()
 	c.Redis.PoolSize = c.Redis.Connection().EffectivePoolSize(inputs)
-	for _, platform := range []**RedisConnectionConfig{&c.PlatformCache.Strategy, &c.PlatformCache.CMDB, &c.PlatformCache.DynamicConfig, &c.PlatformCache.TargetGroup} {
+	for _, platform := range []**RedisConnectionConfig{&c.PlatformCache.Strategy, &c.PlatformCache.CMDB, &c.PlatformCache.DynamicConfig, &c.PlatformCache.TargetGroup,
+		&c.PlatformCache.SpaceRoute} {
 		if *platform == nil {
 			continue
 		}
@@ -627,6 +646,15 @@ func (c Config) DynamicConfigRedis() (RedisConnectionConfig, bool) {
 	return c.PlatformCache.DynamicConfig.clone(), true
 }
 
+// SpaceRouteRedis is where the space route is written and its hash's key,
+// and whether the deployment renders it at all.
+func (c Config) SpaceRouteRedis() (RedisConnectionConfig, string, bool) {
+	if c.PlatformCache.SpaceRoute == nil || c.PlatformCache.SpaceRouteKey == nil {
+		return RedisConnectionConfig{}, "", false
+	}
+	return c.PlatformCache.SpaceRoute.clone(), *c.PlatformCache.SpaceRouteKey, true
+}
+
 // TargetGroupRedis returns the explicit location, or the historical CMDB
 // location for prefix-only configurations. Without a prefix no groups are read.
 func (c Config) TargetGroupRedis() (RedisConnectionConfig, bool) {
@@ -648,9 +676,10 @@ func (c *Config) resolvePlatformCacheRedis() {
 	if c == nil {
 		return
 	}
-	for _, cache := range []**RedisConnectionConfig{&c.PlatformCache.Strategy, &c.PlatformCache.CMDB, &c.PlatformCache.DynamicConfig, &c.PlatformCache.TargetGroup} {
+	for _, cache := range []**RedisConnectionConfig{&c.PlatformCache.Strategy, &c.PlatformCache.CMDB, &c.PlatformCache.DynamicConfig, &c.PlatformCache.TargetGroup,
+		&c.PlatformCache.SpaceRoute} {
 		if *cache == nil {
-			if cache == &c.PlatformCache.DynamicConfig || cache == &c.PlatformCache.TargetGroup {
+			if cache == &c.PlatformCache.DynamicConfig || cache == &c.PlatformCache.TargetGroup || cache == &c.PlatformCache.SpaceRoute {
 				continue
 			}
 			resolved := c.Redis.Connection()
@@ -1120,6 +1149,17 @@ func (c Config) validateGoAccessRuntime() error {
 	}
 	if prefix, rendered := c.DynamicGroupKeyPrefix(); rendered && strings.TrimSpace(prefix) == "" {
 		return errors.New("platform_cache.dynamic_group_key_prefix is rendered but empty; leave it out where no dynamic group cache is written")
+	}
+	if (c.PlatformCache.SpaceRoute == nil) != (c.PlatformCache.SpaceRouteKey == nil) {
+		return errors.New("platform_cache.space_route and platform_cache.space_route_key are rendered together, or neither is")
+	}
+	if c.PlatformCache.SpaceRouteKey != nil && strings.TrimSpace(*c.PlatformCache.SpaceRouteKey) == "" {
+		return errors.New("platform_cache.space_route_key is rendered but empty; leave both out where no space route is read")
+	}
+	if route, _, rendered := c.SpaceRouteRedis(); rendered {
+		if err := route.validate("platform_cache.space_route"); err != nil {
+			return err
+		}
 	}
 	if c.PlatformCache.TargetGroup != nil && c.PlatformCache.DynamicGroupKeyPrefix == nil {
 		return errors.New("platform_cache.target_group requires platform_cache.dynamic_group_key_prefix")

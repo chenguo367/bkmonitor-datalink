@@ -55,10 +55,6 @@ type storedAbsence struct {
 	Observation string `json:"observation"`
 	Reads       int    `json:"reads"`
 	Confirmed   bool   `json:"confirmed,omitempty"`
-	MarkTenant  string `json:"mark_tenant,omitempty"`
-	MarkState   string `json:"mark_state,omitempty"`
-	MarkRev     int64  `json:"mark_revision,omitempty"`
-	MarkReads   int    `json:"mark_reads,omitempty"`
 }
 
 // absentMemoryField is a candidate's field: the strategy id, which is a
@@ -89,19 +85,15 @@ func (memory *redisAbsentMemory) Recall(ctx context.Context) (map[absentalerts.K
 			invalid++
 			continue
 		}
-		absence := absentalerts.Absence{Since: time.Unix(stored.Since, 0).UTC(), Observation: stored.Observation,
-			Reads: stored.Reads, Confirmed: stored.Confirmed, MarkReads: stored.MarkReads}
-		if stored.MarkState != "" {
-			absence.Mark = absentalerts.Mark{TenantID: stored.MarkTenant, State: stored.MarkState, Revision: stored.MarkRev}
-		}
-		absences[key] = absence
+		absences[key] = absentalerts.Absence{Since: time.Unix(stored.Since, 0).UTC(), Observation: stored.Observation,
+			Reads: stored.Reads, Confirmed: stored.Confirmed}
 	}
 	return absences, invalid, nil
 }
 
-// Remember writes set and removes del, in bounded fenced writes. A refused fence
-// is ownership.ErrStaleFence, and so is having no lease in hand; nothing
-// after it is written.
+// Remember writes set and removes del, in bounded fenced writes, at least one
+// whatever there is to write. A refused fence is ownership.ErrStaleFence, and
+// so is having no lease in hand; nothing after it is written.
 func (memory *redisAbsentMemory) Remember(ctx context.Context, set map[absentalerts.Key]absentalerts.Absence, del []absentalerts.Key) error {
 	fence, ok := memory.fence.ControlFence()
 	if !ok {
@@ -113,10 +105,16 @@ func (memory *redisAbsentMemory) Remember(ctx context.Context, set map[absentale
 	}
 	sort.Slice(keys, func(i, j int) bool { return absentalerts.LessKey(keys[i], keys[j]) })
 	request := ownership.FencedHashRequest{Fence: fence, Namespace: absentMemoryNamespace, Set: map[string][]byte{}, TTL: absentMemoryTTL}
+	// fenced is whether a write of this call has passed the fence. The last
+	// flush writes even when nothing is left to write: a write of nothing is
+	// the fence alone, and a caller sends only after Remember came back nil,
+	// so Remember never answers nil without the lease checked.
+	fenced := false
 	flush := func() error {
-		if len(request.Set)+len(request.Delete) == 0 {
+		if len(request.Set)+len(request.Delete) == 0 && fenced {
 			return nil
 		}
+		fenced = true
 		err := memory.store.FencedHashUpdate(ctx, request)
 		request.Set, request.Delete = map[string][]byte{}, nil
 		return err
@@ -132,8 +130,7 @@ func (memory *redisAbsentMemory) Remember(ctx context.Context, set map[absentale
 	for _, key := range keys {
 		absence := set[key]
 		encoded, err := json.Marshal(storedAbsence{Since: absence.Since.Unix(), Observation: absence.Observation, Reads: absence.Reads,
-			Confirmed: absence.Confirmed, MarkTenant: absence.Mark.TenantID, MarkState: absence.Mark.State, MarkRev: absence.Mark.Revision,
-			MarkReads: absence.MarkReads})
+			Confirmed: absence.Confirmed})
 		if err != nil {
 			return err
 		}

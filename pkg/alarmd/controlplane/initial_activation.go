@@ -125,7 +125,9 @@ func compilePublishedActivation(
 			plans[index] = execution.FrozenPlanSchedule{
 				Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec, Shard: plan.Shard,
 			}
-			fact := execution.PlanActivationFact{Plan: plan.Identity, Selection: execution.ActivationCurrent,
+			// The record is about the Plan's piece, as its selection is: the two are one coordinate written twice, and a
+			// record of a piece that left it out is refused whole on every activation after a split.
+			fact := execution.PlanActivationFact{Plan: plan.Identity, Selection: execution.ActivationCurrent, Shard: plan.Shard,
 				Selected: execution.ActivatedPlan{Identity: plan.Identity, Shard: plan.Shard,
 					StateGeneration:  compiledGeneration,
 					StateApplyEpoch:  execution.StateApplyEpoch(snapshot.Publication.PublicationEpoch),

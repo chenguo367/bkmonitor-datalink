@@ -174,7 +174,7 @@ func (e *Evaluator) Evaluate(ctx context.Context, request execution.EvaluationRe
 	if e == nil || len(request.Inputs) == 0 {
 		return execution.EvaluationResult{}, errors.New("alarmd evaluation: invalid or over-budget request")
 	}
-	plan, err := e.evaluateSeriesWith(ctx, request.Header, request.Inputs, request.State, request.Gaps, request.OpenAlerts, request.HostOverlay, request.NamedOutputs)
+	plan, err := e.evaluateSeriesWith(ctx, request.Header, request.Inputs, request.State, request.Gaps, request.OpenAlerts, request.HostOverlay, request.NamedOutputs, request.AbsenceHeld)
 	if err != nil {
 		return execution.EvaluationResult{}, err
 	}
@@ -964,6 +964,7 @@ func (e *Evaluator) evaluateSeriesWith(
 	openAlerts contract.OpenAlertSet,
 	hostOverlay map[string]json.RawMessage,
 	namedOutputs *execution.NamedOutputRecords,
+	absenceHeld map[string]struct{},
 ) (execution.PlanEvaluationResult, error) {
 	if e == nil || len(inputs) == 0 {
 		return execution.PlanEvaluationResult{}, errors.New("alarmd evaluation: named inputs are required")
@@ -1047,7 +1048,7 @@ func (e *Evaluator) evaluateSeriesWith(
 	// result contract will, so the series' named inputs travel with the
 	// request rather than only its header.
 	legacy := execution.EvaluationRequest{Header: header, Inputs: inputs, State: stateResult, Gaps: gaps, OpenAlerts: openAlerts,
-		HostOverlay: hostOverlay, NamedOutputs: namedOutputs}
+		HostOverlay: hostOverlay, NamedOutputs: namedOutputs, AbsenceHeld: absenceHeld}
 	result := execution.PlanEvaluationResult{Plan: due.Identity, Disposition: execution.PlanDecided, ReasonCode: observability.ReasonNone}
 	// What the loads decide, before anything is evaluated. A load that failed
 	// or is terminal settles the Plan's disposition on its own; the outcome
@@ -1530,13 +1531,15 @@ func (h historyView) summarizeHoles(ctx context.Context, t int64, n uint32, limi
 // read may have held one - an event inside the widened range is answered
 // only as the accepted window's record - and a clock run from the point
 // before it would end the alert early. That can only delay an end. Kept
-// only for a Level written to end on no data, which is the one reader;
-// every other Level writes zero, so its state stays the bytes it was.
-func lastRealPointAfter(due execution.DuePlan, gaps execution.GapLoadResult, view execution.RuntimeStateView,
+// only for a Level whose absence is tracked (absenceTracked), which is the
+// one reader; every other Level writes zero, so its state stays the bytes it
+// was.
+func lastRealPointAfter(request execution.EvaluationRequest, due execution.DuePlan, view execution.RuntimeStateView,
 	record execution.RecordView, outcomes []trigger.LevelOutcomeV2, levelID uint32) int64 {
-	if !endsOnNoData(due.CompiledPlan, levelID) {
+	if !absenceTracked(request, due.CompiledPlan, levelID) {
 		return 0
 	}
+	gaps := request.Gaps
 	stored := int64(0)
 	if level, found := levelState(view, levelID); found {
 		stored = level.LastRealPointTime
@@ -1560,6 +1563,12 @@ func lastRealPointAfter(due execution.DuePlan, gaps execution.GapLoadResult, vie
 // and the round that brings a real point writes it. A global business
 // Plan's entry keeps the business the record is attributed to, as its
 // events are (attributeBusiness).
+//
+// A Level absence closes (strategy.AbsenceStaleClose) is timed from the
+// series' last record, decided or not, as the platform times it from the
+// dimension's last check: the series is there, and what is closed is an alert
+// whose series is not. It says so every round the series' alert is in alarmd's
+// record or holds an entry already (EvaluationRequest.AbsenceHeld).
 func (e *Evaluator) noDataEndUpdates(request execution.EvaluationRequest, due execution.DuePlan, record execution.RecordView,
 	view execution.RuntimeStateView, outcomes []trigger.LevelOutcomeV2) []execution.NoDataEndUpdate {
 	plan := due.CompiledPlan
@@ -1571,8 +1580,29 @@ func (e *Evaluator) noDataEndUpdates(request execution.EvaluationRequest, due ex
 	var updates []execution.NoDataEndUpdate
 	var dimensions map[string]json.RawMessage
 	fingerprint, attributed := "", ""
+	// alarmd's own record of the strategy's open alerts (016 B16 section 10):
+	// a round of a series that decided nothing need not keep a stale close's
+	// entry for an alert the record says is not open - nor, where it holds
+	// none, compute the series' fingerprint at all.
+	var episodes map[string]struct{}
+	episodesKnown := false
+	if word, ok := request.OpenAlerts.(execution.OpenEpisodeWord); ok {
+		episodes, episodesKnown = word.OpenEpisodes(due.Identity.TenantID, ref.StrategyID)
+	}
 	for _, outcome := range outcomes {
-		if !endsOnNoData(plan, outcome.LevelID) || (outcome.Result == "" && !outcome.RealPoint) {
+		if !absenceTracked(request, plan, outcome.LevelID) {
+			continue
+		}
+		stale := plan.AbsenceTracking(outcome.LevelID) == strategy.AbsenceStaleClose
+		if !stale && outcome.Result == "" && !outcome.RealPoint {
+			continue
+		}
+		// A round that decides the alert - opens it, or ends it - keeps its
+		// entry whatever the record says yet; any other asks the consumer's
+		// set, and the record answers first.
+		decides := outcome.Result == contract.LevelResultAbnormal || outcome.Result == contract.LevelResultRecovery
+		unopened := !decides && episodesKnown && stale
+		if unopened && len(episodes) == 0 && len(request.AbsenceHeld) == 0 {
 			continue
 		}
 		if fingerprint == "" {
@@ -1586,7 +1616,16 @@ func (e *Evaluator) noDataEndUpdates(request execution.EvaluationRequest, due ex
 				attributed = attribution.BusinessID
 			}
 		}
-		last := lastRealPointAfter(due, request.Gaps, view, record, outcomes, outcome.LevelID)
+		if unopened {
+			_, open := episodes[fingerprint]
+			if _, held := request.AbsenceHeld[fingerprint]; !open && !held {
+				continue
+			}
+		}
+		last := lastRealPointAfter(request, due, view, record, outcomes, outcome.LevelID)
+		if stale {
+			last = max(last, record.SourceTime())
+		}
 		if last <= 0 {
 			continue
 		}
@@ -1608,16 +1647,23 @@ func (e *Evaluator) noDataEndUpdates(request execution.EvaluationRequest, due ex
 	return updates
 }
 
-// endsOnNoData is whether a Plan's Level is written to end its alert on no
-// data (contract.RecoveryMissingDataEvaluateAsZero).
-func endsOnNoData(plan *strategy.CompiledPlan, levelID uint32) bool {
-	if plan == nil {
-		return false
-	}
-	for _, level := range plan.Levels().All() {
-		if level.Definition().LevelID == levelID {
-			return level.Recovery().MissingData == contract.RecoveryMissingDataEvaluateAsZero
+// absenceTracked is whether a round keeps what a Level's absence is timed
+// from - its last real point, and its entry in the no-data end index
+// (strategy.AbsenceTracking): a Level written to end on no data always, as the
+// trigger times a present series' end from it whatever the consumer's set; a
+// Level absence closes only beside a consumer's set that is linked
+// (execution.OpenAlertLink), the one whose index a round reads - elsewhere
+// nothing would read it, and the State keeps the bytes it was.
+func absenceTracked(request execution.EvaluationRequest, plan *strategy.CompiledPlan, levelID uint32) bool {
+	switch plan.AbsenceTracking(levelID) {
+	case strategy.AbsenceNoDataEnd:
+		return true
+	case strategy.AbsenceStaleClose:
+		if request.OpenAlerts == nil {
+			return false
 		}
+		link, ok := request.OpenAlerts.(execution.OpenAlertLink)
+		return !ok || link.Linked()
 	}
 	return false
 }
@@ -1898,7 +1944,7 @@ func buildMutation(request execution.EvaluationRequest, due execution.DuePlan, r
 	slot := request.Header.Contract.Slot.EvaluationTime
 	levels := make([]execution.RuntimeLevelStateMutation, len(refs))
 	lastReal := func(levelID uint32) int64 {
-		return lastRealPointAfter(due, request.Gaps, view, record, outcomes, levelID)
+		return lastRealPointAfter(request, due, view, record, outcomes, levelID)
 	}
 	for i, r := range refs {
 		if reason, missing := missingInputGuards[r.LevelID]; missing {

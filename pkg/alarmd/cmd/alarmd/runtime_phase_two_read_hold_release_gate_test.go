@@ -86,7 +86,7 @@ func TestAFindingForADegradedGroupIsNotLoggedAsAFailure(t *testing.T) {
 	group.mu.Unlock()
 	holds.controller.Forget(f.queryGroup)
 	applied := false
-	holds.observation(completed.Contract, func(context.Context) error {
+	holds.observation(completed.Contract, func(context.Context, *string) error {
 		applied = true
 		return nil
 	})

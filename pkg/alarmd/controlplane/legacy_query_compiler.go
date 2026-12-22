@@ -1166,12 +1166,14 @@ func realTimeTargetIdentityOnly(fields []string) bool {
 
 // realTimeDimensionsExcluded are the labels a REAL_TIME item of no agg_dimension leaves out of a series' dimensions and
 // identity, sorted: __name__, db and result_table_id, which VictoriaMetrics adds to a series and an unaggregated query
-// returns among its group keys, while the item's realtime input is projected to VictoriaMetrics' labels less them; and
+// returns among its group keys, while the item's realtime input is projected to VictoriaMetrics' labels less them, and
+// __bk_db__, the database label the computing platform's VictoriaMetrics answers with in db's place, beside
+// result_table_id; and
 // bk_cmdb_level and bk_supplier_id, which the platform's realtime access leaves out of a REAL_TIME item's dimensions
 // (bkmonitor alarm_backends/service/access/data/processor.py, AccessRealTimeDataProcess). One list, read by every
 // provider of the item from its dataset contract. The salt label is not named here: every group of dynamic
 // dimensions leaves it out, and naming it would move each such item to another Query Group (execution.SaltLabel).
-var realTimeDimensionsExcluded = []string{"__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
+var realTimeDimensionsExcluded = []string{"__bk_db__", "__name__", "bk_cmdb_level", "bk_supplier_id", "db", "result_table_id"}
 
 func buildLegacyUQNormalization(identityFields []string) (execution.DatasetNormalizationSpec, error) {
 	schemaFacts := struct {

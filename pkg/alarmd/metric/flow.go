@@ -10,6 +10,7 @@
 package metric
 
 import (
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"slices"
 	"sync"
@@ -61,7 +62,9 @@ type flowMetrics struct {
 	// waited for each other, by the side waited on.
 	sharedFrameWait *prometheus.CounterVec
 	queryFailures   *prometheus.CounterVec
-	failures        map[string]prometheus.Counter
+	// queryRefusals is the refused queries by what they were refused for.
+	queryRefusals *prometheus.CounterVec
+	failures      map[string]prometheus.Counter
 	// pointsDropped is the points the answers' normalization let go, by
 	// reason, each reason built at zero.
 	pointsDropped *prometheus.CounterVec
@@ -173,6 +176,15 @@ func newFlowMetrics(work *prometheus.CounterVec) flowMetrics {
 	for _, reason := range observability.PointDropReasons {
 		m.pointsDropped.WithLabelValues(reason)
 	}
+	m.queryRefusals = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_refusal_total",
+		Help: "Physical queries the provider refused, by what for, as the words of its answer say: VM_SAMPLE_LIMIT, more samples " +
+			"than the storage reads in one query; PROMQL_PARSE; INVALID_QUERY; QUERY_TOO_LONG; ANSWER_STATUS, a status code in a " +
+			"whole answer, on the query's line; UNRECOGNIZED, words no rule knows, HTTP_<status> on the line, whose trace id finds " +
+			"them at the provider. Adds up to access_query_answer_seconds_count{outcome=\"rejected\"}. Read UNRECOGNIZED after a " +
+			"storage is upgraded: its words are what the rules match. Closed set."}, []string{"class"})
+	for _, class := range execution.QueryRefusals {
+		m.queryRefusals.WithLabelValues(class)
+	}
 	m.requestEnd = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_request_end_total",
 		Help: "Query requests sent, by how their end was asked: trimmed, a second before the window's end - the provider " +
 			"takes its range's end in, and the point there is the next round's, let go as outside_range_after; every grid " +
@@ -258,6 +270,13 @@ func (r *Recorder) RecordPhysicalQueryAnswer(answer observability.PhysicalQueryA
 	flow.answerSeries.WithLabelValues(outcome).Observe(float64(answer.Series))
 	flow.answerRecords.WithLabelValues(outcome).Observe(float64(answer.Records))
 	flow.answerSeconds.WithLabelValues(outcome).Observe(answer.Elapsed.Seconds())
+	if outcome == observability.PhysicalQueryRejected {
+		refusal := answer.Refusal
+		if !slices.Contains(execution.QueryRefusals, refusal) {
+			refusal = execution.RefusalUnrecognized
+		}
+		flow.queryRefusals.WithLabelValues(refusal).Inc()
+	}
 	if answer.Answered {
 		flow.answerPhaseSeconds.WithLabelValues(outcome, QueryAnswerPhaseWait).Observe(answer.Wait.Seconds())
 		flow.answerPhaseSeconds.WithLabelValues(outcome, QueryAnswerPhaseBody).Observe(answer.Body.Seconds())

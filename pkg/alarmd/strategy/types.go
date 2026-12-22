@@ -622,8 +622,12 @@ type CompiledPlan struct {
 	realtime         *contract.RealtimeItemV2
 	noData           *contract.NoDataConfigV1
 	noDataLevel      *CompiledLevel
-	globalBusiness   bool
-	strategyFacts    *contract.StrategyFactsV2
+	// noDataView marks the Plan NoDataView returns: its one Level is the no-data
+	// Level under the id of the source Level it shares, which absence does not
+	// end (AbsenceTracking).
+	noDataView     bool
+	globalBusiness bool
+	strategyFacts  *contract.StrategyFactsV2
 }
 
 // StrategyFacts is the Plan's frozen strategy facts
@@ -712,7 +716,7 @@ func (p *CompiledPlan) NoDataView() *CompiledPlan {
 		return nil
 	}
 	view := *p
-	view.levels = []CompiledLevel{*p.noDataLevel}
+	view.levels, view.noDataView = []CompiledLevel{*p.noDataLevel}, true
 	// The one thing not shared: the alert identity reads the record's own
 	// dimensions, the group's and the tag. The backend's adapter hands
 	// extract_target the event's dimension_fields (adapter.py:109-111), which

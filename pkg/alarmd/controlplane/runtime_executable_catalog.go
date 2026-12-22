@@ -671,7 +671,7 @@ func refreshQueryGroupDigests(group *QueryGroup) error {
 	for index, plan := range group.Plans {
 		identities[index] = plan.Identity
 		schedules[index] = execution.FrozenPlanSchedule{
-			Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec,
+			Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec, Shard: plan.Shard,
 		}
 	}
 	membership, err := contract.DeriveCanonicalDigestV2("alarmd-query-group-membership-v1", identities)

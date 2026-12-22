@@ -2703,6 +2703,42 @@ const (
 	// ends an alert only on its own Level, as Python does, so nothing is
 	// sent and the entries are removed, as a sent end's are.
 	NoDataEndLevelNotOpen = "level_not_open"
+	// NoDataEndStaleClosed counts alerts their series' absence closed at
+	// every level (016 B16): gone through the platform's tolerance on
+	// complete rounds, the alert still open.
+	NoDataEndStaleClosed = "stale_closed"
+	// NoDataEndSourceFallback counts absent entries whose stale close went
+	// ahead with their source still not shown alive, a day past their last
+	// real point (strategy.AbsenceSourceFallback).
+	NoDataEndSourceFallback = "source_fallback"
+	// NoDataEndSeeded counts open episodes whose absent entries a round
+	// seeded (016 B16 section 7): an alert open before the index kept it,
+	// no series of it reporting, timed from the round that saw it so.
+	NoDataEndSeeded = "seeded"
+	// NoDataEndSeenSince counts due stale entries whose series' own State
+	// says it reported since the entry's last point: the index had missed
+	// it, or another piece read it. The entry is set right, nothing closed.
+	NoDataEndSeenSince = "seen_since"
+	// NoDataEndStateUnread counts due stale entries held because their
+	// series' State could not be read to ask.
+	NoDataEndStateUnread = "state_unread"
+	// NoDataEndAcrossPieces counts due stale entries a piece of a split
+	// strategy holds because another piece may be reading a series of their
+	// alert.
+	NoDataEndAcrossPieces = "across_pieces"
+	// NoDataEndRecordMissing counts absent entries of alerts judged open
+	// that alarmd's record of its open episodes lacks: the record is short,
+	// and the entries' rounds are tracked all the same.
+	NoDataEndRecordMissing = "record_missing"
+	// NoDataEndClosedUnrecorded counts, of the alerts absence closed, those
+	// alarmd's record of its open episodes did not hold as they were closed:
+	// it lacked them, or could not be read or was not whole. They were closed
+	// on what was seen of their series, as every other.
+	NoDataEndClosedUnrecorded = "closed_unrecorded"
+	// NoDataEndRetimed counts stale entries timed anew after a round whose
+	// word of their alert is missing: a seeded one, or one whose alert may be
+	// of several series, for which no series' State answers.
+	NoDataEndRetimed = "retimed"
 )
 
 // SourceLivenessHeldFact is one Plan's Levels whose no-data end is held
@@ -2741,7 +2777,9 @@ type NewOpensHourFact struct {
 
 // NoDataEndOutcomes is the closed list.
 var NoDataEndOutcomes = []string{NoDataEndSent, NoDataEndNotOpen, NoDataEndOverflow, NoDataEndUnavailable,
-	NoDataEndSendFailed, NoDataEndUndecodable, NoDataEndUnjudged, NoDataEndSourceUnknown, NoDataEndLevelNotOpen}
+	NoDataEndSendFailed, NoDataEndUndecodable, NoDataEndUnjudged, NoDataEndSourceUnknown, NoDataEndLevelNotOpen,
+	NoDataEndStaleClosed, NoDataEndSourceFallback, NoDataEndSeeded, NoDataEndSeenSince, NoDataEndStateUnread,
+	NoDataEndAcrossPieces, NoDataEndRecordMissing, NoDataEndClosedUnrecorded, NoDataEndRetimed}
 
 // RecoveryWithheldFact counts, for one evaluation, the Level outcomes whose
 // recovery was withheld for one reason.
@@ -4391,7 +4429,7 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentControlPlane, StageRealtimePieceSplit},
 	{ComponentOwnership, StageAssignmentIndexWritten}, {ComponentOwnership, StageAssignmentIndexRead},
 	{ComponentOwnership, StageAssignmentSwept}, {ComponentOwnership, StageAssignmentApplied},
-	{ComponentOwnership, StageHandoverDrained}, {ComponentRuntime, StageShutdownDrainBegan},
+	{ComponentOwnership, StageHandoverDrained}, {ComponentOwnership, StageLeaseShort}, {ComponentRuntime, StageShutdownDrainBegan},
 	{ComponentOwnership, StageViewPublished}, {ComponentOwnership, StageViewSession}, {ComponentOwnership, StageViewInstalled},
 	{ComponentOwnership, StageTakeoverStarted}, {ComponentOwnership, StageTakeoverCompleted},
 	{ComponentOwnership, StageLeaseRenewed}, {ComponentOwnership, StageFenceChecked},
@@ -4452,6 +4490,13 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentAccess, StageRealtimePeriodClosed},
 	// An early point's judgement or write failed, by cause (016 B5 section 9.5).
 	{ComponentAccess, StageRealtimeEarlyFailed},
+	// A group's stream fell short of its periods, and whole again (016 B13 section 8).
+	{ComponentAccess, StageRealtimeStallEntered}, {ComponentAccess, StageRealtimeStallLeft},
+	// A table whose series the stream and the aggregation link name differently, confirmed and cleared (016 B14).
+	{ComponentAccess, StageRealtimeIdentityMismatchConfirmed}, {ComponentAccess, StageRealtimeIdentityMismatchCleared},
+	// A period read from the aggregation link that was not judged on it, and one the two sides could not be compared
+	// on: each a line, so that its count reads back to its group and period (016 B13, B14).
+	{ComponentAccess, StageRealtimeVMReadConcluded}, {ComponentAccess, StageRealtimeIdentityIncomparable},
 	// A piece's sources taken up unsettled, past their deadline (016 B9 6.1).
 	{ComponentState, StageRealtimePieceSourceUnsettled},
 	// A piece's merge of several sources truncated past its Plan's bound (016 B9 6.1).

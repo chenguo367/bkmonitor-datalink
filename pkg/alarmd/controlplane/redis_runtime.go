@@ -1583,7 +1583,10 @@ func (repository *RedisCatalogRepository) materializeSchedule(
 	}
 	plans := make([]execution.FrozenPlanSchedule, len(group.Plans))
 	for index, plan := range group.Plans {
-		plans[index] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec}
+		// The entry names the Plan's piece: activation records are matched to it by the Plan's key, which a piece's
+		// index is part of - left out, every piece of a split strategy reads as piece 0 and takes piece 0's record.
+		plans[index] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec,
+			Shard: plan.Shard}
 	}
 	schedule := execution.FrozenQueryGroupSchedule{Segment: segment, Plans: plans}
 	if err := schedule.Validate(); err != nil {

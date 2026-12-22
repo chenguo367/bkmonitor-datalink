@@ -16,6 +16,19 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 )
 
+// removedByWriter is whether a source round's publication took a strategy out on the writer's word - its statement or
+// its departure mark (controlplane.StrategyRemoval.ByWriter): the absent close's cue to run its fast path now
+// (absentCloseWake), which reads the strategy's mark itself. A removal by the end of the grace does not wake it: that
+// happens only under a writer that makes no statement, whose rounds the absent close refuses whole.
+func removedByWriter(removals []controlplane.StrategyRemoval) bool {
+	for _, removal := range removals {
+		if removal.ByWriter() {
+			return true
+		}
+	}
+	return false
+}
+
 // observeSourceDepartures counts what a source round that returned did about strategies absent from the list: each
 // strategy its publication took out, by what took it out, and its lookups of the writer's departure marks, by what
 // each came to. The strategies themselves are named on the round's source_withheld lines, with their reason.

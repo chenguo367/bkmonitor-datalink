@@ -38,6 +38,16 @@ const (
 	RemovalCauseWriterStatement = "writer_statement"
 )
 
+// ByWriter is whether the writer took the strategy out - its statement that it
+// holds the last good list (writer_statement), or its departure mark
+// (departed_mark) - rather than the end of the removal grace. Under the
+// statement, the writer every deployment that closes absent alerts runs
+// under, writer_statement is the only removal there is, and the Catalog reads
+// no mark for it; the strategy's mark is the absent close's to read.
+func (removal StrategyRemoval) ByWriter() bool {
+	return removal.Cause == RemovalCauseWriterStatement || removal.Cause == RemovalCauseDepartedMark
+}
+
 // StrategyRemovalCauses is the closed set of StrategyRemoval.Cause.
 func StrategyRemovalCauses() []string {
 	return []string{RemovalCauseDepartedMark, RemovalCauseGraceExpired, RemovalCauseWriterStatement}

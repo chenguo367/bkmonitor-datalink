@@ -55,6 +55,9 @@ const (
 	CallerTargetGroup = "target_group"
 	// CallerDynamicConfig is the platform settings.
 	CallerDynamicConfig = "dynamic_config"
+	// CallerSpaceRoute is the Control Leader's read of the space route, the filter each space reads a result table by
+	// (016 B15).
+	CallerSpaceRoute = "space_route"
 	// CallerLinkd is the alert link's facts when they ride the runtime
 	// connection.
 	CallerLinkd = "linkd"
@@ -88,7 +91,7 @@ const (
 // Callers is every caller name, for callers that must enumerate them.
 var Callers = []string{CallerDirectoryRead, CallerDiagnosticWrite, CallerDiagnosticRead, CallerCostProjection,
 	CallerStrategySource, CallerLegacyEffectiveTime, CallerControlPlane, CallerOwnership, CallerRuntimeState, CallerQueryCooldown,
-	CallerFleet, CallerCMDBCache, CallerTargetGroup, CallerDynamicConfig, CallerLinkd, CallerStoreCensus,
+	CallerFleet, CallerCMDBCache, CallerTargetGroup, CallerDynamicConfig, CallerSpaceRoute, CallerLinkd, CallerStoreCensus,
 	CallerLegacyOutput, CallerLegacyPodCache, CallerEffectiveMaintenance, CallerLeaseConfirmation,
 	CallerCatalogTimelineRenewal, CallerCatalogObjectRenewal, CallerCatalogContextRenewal}
 

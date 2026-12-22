@@ -10,6 +10,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
@@ -31,6 +32,8 @@ type handoverMetrics struct {
 	// ledgerOwn the open alerts they carried, by direction.
 	ledgers   *prometheus.CounterVec
 	ledgerOwn *prometheus.CounterVec
+	// leaseShort counts the writes held back because the lease was short.
+	leaseShort *prometheus.CounterVec
 }
 
 // What a handover ledger's open alerts were, closed: exported, written down
@@ -130,6 +133,22 @@ func newHandoverMetrics() handoverMetrics {
 			"from a later ABNORMAL is not counted). Both series exist from startup." +
 			" Reader: the release acceptance, from /metrics after each deploy.",
 	}, []string{"direction"})
+	metrics.leaseShort = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "lease_short_total",
+		Help: "Writes of a Query Group's events held back because its lease had too little left and a confirmation did " +
+			"not move it on far enough, by what left it short. Counted per write held back, a Slot's batch or an early " +
+			"point's, so a Slot retried is counted again. confirm_refused: the store refused the confirmation, or could " +
+			"not be asked. not_confirmable: a lease its holder renews on its own interval. content_pending: capped at a " +
+			"content change pending for the content the holder runs; expected for up to a lease after a cutover. " +
+			"content_moved: the record names other content than the holder runs; its next round runs the record's. " +
+			"draining: the Query Group moved to another worker. worker_session: the worker session ends first, or was " +
+			"replaced. ttl: the lease's whole TTL is less than the write needs, or a later confirmation was in hand. " +
+			"One cause growing on one Query Group past a lease's length is a lease that does not move on: its " +
+			"lease_short line names the content declared and recorded. Every cause has a series at startup.",
+	}, []string{"cause"})
+	for _, cause := range execution.LeaseShortCauses() {
+		metrics.leaseShort.WithLabelValues(cause)
+	}
 	for _, result := range observability.HandoverLedgerResults {
 		metrics.ledgers.WithLabelValues(result)
 	}
@@ -164,7 +183,15 @@ func handoverDrainOutcomes() []string {
 }
 
 func (m handoverMetrics) collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.drains, m.drainSeconds, m.outputUnapplied, m.executionsHung, m.tierPaused, m.ledgers, m.ledgerOwn}
+	return []prometheus.Collector{m.drains, m.drainSeconds, m.outputUnapplied, m.executionsHung, m.tierPaused, m.ledgers, m.ledgerOwn, m.leaseShort}
+}
+
+// RecordLeaseShort counts one write held back for a short lease, by cause.
+func (r *Recorder) RecordLeaseShort(cause string) {
+	if r == nil || !knownLabel(execution.LeaseShortCauses(), cause) {
+		return
+	}
+	r.phaseTwo.handover.leaseShort.WithLabelValues(cause).Inc()
 }
 
 // RecordHandoverLedger counts one handover ledger written or read, and the

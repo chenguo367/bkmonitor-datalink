@@ -77,8 +77,39 @@ type SourceConfig struct {
 	// (execution.ProviderRouteFacts.NoDataWithheld).
 	Channels ChannelStates
 	// Crosscheck asks the aggregate path of a period read whole whether its
-	// channel's silence is the data's (016 B4). Nil asks nothing.
+	// channel's silence is the data's (016 B4). Nil asks nothing. Not asked
+	// when VMReader is set: the period is read from the aggregate path
+	// instead.
 	Crosscheck ChannelCrosscheck
+	// VMReader reads from the aggregate path a period the group's realtime
+	// input fell short of, and the period is judged on what the two hold
+	// together rather than read PARTIAL (016 B13). Nil reads nothing.
+	VMReader PeriodVMReader
+	// Health is whether the group's channel is healthy as a period closes:
+	// a channel not healthy has its period read from the aggregate path
+	// however many series it holds (016 B13 section 4). Nil reads every
+	// channel healthy.
+	Health ChannelHealth
+	// Permits are the process's query permits: a read of the aggregate path
+	// takes one, as a polled query does, and is not sent without it - a first
+	// read short of one is read at start + 150 instead (016 B13). Required
+	// with VMReader.
+	Permits access.PhysicalQueryPermitAcquirer
+	// ObserveVMRead hears each period read from the aggregate path once it
+	// is concluded: why it was read (VMReadTriggers) and what it was judged
+	// on (VMReadResults). Nil hears nothing.
+	ObserveVMRead func(trigger, result string)
+	// ObserveVMReadFailure hears each read of the aggregate path that did not
+	// answer whole, by why (VMReadFailures). Nil hears nothing.
+	ObserveVMReadFailure func(reason string)
+	// ObserveStall hears every period of a group concluded while VMReader is
+	// set, read from the aggregate path or not (StallFacts): whether its
+	// stream fell short of it. Nil hears nothing.
+	ObserveStall func(StallFacts)
+	// ObserveIdentity hears every read of the aggregation link that answered
+	// whole compared with the stream's series of the period (016 B14 section
+	// 4). Nil hears nothing.
+	ObserveIdentity func(IdentityFacts)
 }
 
 // How a period closed (PeriodFacts.ClosedBy).
@@ -95,7 +126,7 @@ func ClosedByValues() []string { return []string{ClosedByWatermark, ClosedByCloc
 func PeriodPartialReasons() []string {
 	return []string{PeriodPartialOverQuota, PeriodPartialPlanChanged, PeriodPartialPlanAdded, PeriodPartialClosedByClock,
 		PeriodPartialCoverageGap, PeriodPartialDecodeFailed, PeriodPartialPhaseNotOKVMPresent, PeriodPartialTopicSilentVMPresent,
-		PeriodPartialCrosscheckFailed}
+		PeriodPartialCrosscheckFailed, PeriodPartialVMReadFailed, PeriodPartialSaltSwitchover}
 }
 
 // PeriodFacts is a period as the period source handed it over: its group
@@ -171,6 +202,10 @@ type Source struct {
 	// checked the latest the crosscheck was asked of.
 	heard   map[execution.QueryGroupIdentity]int64
 	checked map[execution.QueryGroupIdentity]crosscheckEntry
+	// stalls is what each group's periods read from the aggregate path keep
+	// (judgeStall): none for a group not closed here since it was taken
+	// over.
+	stalls map[execution.QueryGroupIdentity]*stallGroup
 }
 
 // crosscheckEntry is what the crosscheck said of a group's period: whether
@@ -187,22 +222,29 @@ func NewSource(buckets *PeriodBuckets, config SourceConfig) (*Source, error) {
 	if buckets == nil || config.Plans == nil || config.Progress == nil || config.Channels == nil {
 		return nil, errors.New("alarmd realtimeperiod: a period source needs its buckets, frozen Plans, topic progress and channels")
 	}
+	if config.VMReader != nil && config.Permits == nil {
+		// A read of the aggregate path is a query of the query service: it waits its turn as every other does.
+		return nil, errors.New("alarmd realtimeperiod: a period source reading the aggregate path needs the process's query permits")
+	}
 	now := config.Now
 	if now == nil {
 		now = time.Now
 	}
 	return &Source{buckets: buckets, config: config, now: now, heard: make(map[execution.QueryGroupIdentity]int64),
-		checked: make(map[execution.QueryGroupIdentity]crosscheckEntry)}, nil
+		checked: make(map[execution.QueryGroupIdentity]crosscheckEntry), stalls: make(map[execution.QueryGroupIdentity]*stallGroup)}, nil
 }
 
 // Release forgets what the source remembers of a group its buckets let go
-// of: the period it last heard and the crosscheck it last asked. B6 calls
-// it where it releases the group's buckets.
+// of: the period it last heard, the crosscheck it last asked, and the
+// baseline its periods were judged against - a group taken over again has
+// none, and its first period is read to seed it. B6 calls it where it
+// releases the group's buckets.
 func (source *Source) Release(queryGroup execution.QueryGroupIdentity) {
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	delete(source.heard, queryGroup)
 	delete(source.checked, queryGroup)
+	delete(source.stalls, queryGroup)
 }
 
 // Execute reads the Slot's period: deferred while it may not close; once it
@@ -244,7 +286,10 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		return execution.QueryExecutionCompletion{}, notClosed(period, closing, partitions, known, now)
 	}
 	source.buckets.Commit(queryGroup, period.start-execution.RealtimePeriodSeconds)
-	input, held := source.buckets.Take(queryGroup, period.start)
+	// Taken for the Plans the Slot froze: one the group is not held for yet,
+	// or held otherwise - the holding again SlotFrozen started runs beside
+	// this read - reads the period PARTIAL, not whole and empty.
+	input, held := source.buckets.TakeFor(queryGroup, period.start, slotPlansOf(frozen, period))
 	if !held {
 		// Let go of between the two reads.
 		return source.notHeld(ctx, request, consumer, frozen, period, closing, now)
@@ -255,7 +300,16 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	if partial == "" {
 		partial = closing.Partial
 	}
-	if partial == "" && source.config.Crosscheck != nil {
+	switch {
+	case partial != "":
+	case source.config.VMReader != nil:
+		// Judged on the aggregate path's points where the stream fell short (016 B13).
+		judged, err := source.judgeStall(ctx, request, consumer, period, input, partitions, known, now)
+		if err != nil {
+			return execution.QueryExecutionCompletion{}, err
+		}
+		input = judged
+	case source.config.Crosscheck != nil:
 		reasons, err := source.crosscheck(ctx, queryGroup, period, partitions, known, now)
 		if err != nil {
 			return execution.QueryExecutionCompletion{}, err
@@ -267,6 +321,23 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	provider := &periodProvider{queryGroup: queryGroup, input: input, partial: partial, plans: period.plans, withheld: withheld,
 		receivedAt: now.Unix()}
 	return source.deliver(ctx, request, consumer, frozen, provider)
+}
+
+// slotPlansOf is the Plans the Slot froze as TakeFor compares them with the
+// group's holding, each as the runtime holds it (realtimeruntime heldPlans):
+// its held revision, its query facts and its target.
+func slotPlansOf(frozen access.FrozenPlan, period closingPeriod) []SlotPlan {
+	plans := make([]SlotPlan, 0, len(frozen.DuePlans))
+	for _, due := range frozen.DuePlans {
+		revision, err := HeldRevision(due.CompiledPlan)
+		if err != nil {
+			// Never a holding's: the runtime refuses to hold it.
+			revision = "unrevisioned"
+		}
+		plans = append(plans, SlotPlan{Identity: due.Identity, Revision: revision, Facts: period.facts[due.Identity],
+			Target: SlotPlanTarget(due.CompiledPlan)})
+	}
+	return plans
 }
 
 // DeliverEarly delivers to consumer point - the first of its series in its
@@ -417,16 +488,18 @@ func (source *Source) observePeriod(queryGroup execution.QueryGroupIdentity, per
 	source.config.ObservePeriod(facts)
 }
 
-// noDataWithheld is, by Plan, why each of the period's Plans that detect
-// no-data withholds it this period: its item's channel not in effect -
-// not applied, or applied less than the grace ago - or its table's record
-// not read. The table's items are asked together, once.
+// noDataWithheld is, by Plan, why each of the period's Plans that judge
+// absence - detect no-data, or end an alert on its series' absence
+// (strategy.CompiledPlan.TracksAbsence, 016 B16 section 8) - withholds it
+// this period: its item's channel not in effect - not applied, or applied
+// less than the grace ago - or its table's record not read. The table's
+// items are asked together, once.
 func (source *Source) noDataWithheld(ctx context.Context, frozen access.FrozenPlan, period closingPeriod,
 	now time.Time) map[execution.PlanIdentity]string {
 	var items []contract.RealtimeItemKey
 	detecting := make(map[contract.RealtimeItemKey]execution.PlanIdentity)
 	for _, due := range frozen.DuePlans {
-		if due.CompiledPlan.NoData() == nil || due.RealtimeItem == nil {
+		if (due.CompiledPlan.NoData() == nil && !due.CompiledPlan.TracksAbsence()) || due.RealtimeItem == nil {
 			continue
 		}
 		items = append(items, *due.RealtimeItem)
@@ -643,7 +716,7 @@ func slotPeriod(contractRef execution.FrozenExecutionContractRef, frozen access.
 		}
 		period.group = RealtimeGroupRef{QueryGroup: contractRef.Slot.QueryGroup, TenantID: facts.TenantID, BusinessID: facts.BusinessID,
 			ResultTableID: facts.Realtime.ResultTableID, Cluster: facts.Realtime.Cluster, Topic: facts.Realtime.Topic,
-			SpaceScope: facts.SpaceScope, GlobalBusiness: facts.GlobalBusiness, Timezone: facts.Timezone}
+			SpaceScope: facts.SpaceScope, GlobalBusiness: facts.GlobalBusiness, Timezone: facts.Timezone, Shard: execution.ShardOf(facts.Shard)}
 	}
 	for _, due := range frozen.DuePlans {
 		if due.RealtimeItem == nil {
@@ -833,8 +906,17 @@ func PointDimensions(facts execution.QueryPlanFacts, point realtimeinput.Point) 
 // judges it.
 func periodRecord(facts execution.QueryPlanFacts, start, receivedAt int64, point realtimeinput.Point) (contract.CanonicalRecordV2,
 	execution.SeriesIdentity, bool, error) {
-	value := strconv.FormatFloat(point.Value, 'g', -1, 64)
-	if !json.Valid([]byte(value)) {
+	// The value as the polled path's record carries the same value: unify-query
+	// writes a row's value with encoding/json, and alarmd keeps the token as
+	// written (contract.CanonicalScalarV2) - fixed notation up to below 1e21,
+	// where the shortest form took an exponent from 1e6. A value JSON has no
+	// number for - NaN, an infinity - is not judged.
+	raw, err := json.Marshal(point.Value)
+	if err != nil {
+		return contract.CanonicalRecordV2{}, execution.SeriesIdentity{}, false, nil
+	}
+	value, err := contract.CanonicalScalarV2(raw)
+	if err != nil {
 		return contract.CanonicalRecordV2{}, execution.SeriesIdentity{}, false, nil
 	}
 	dimensions, err := PointDimensions(facts, point)

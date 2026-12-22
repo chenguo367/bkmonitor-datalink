@@ -1046,6 +1046,12 @@ func (runner *Runner) runOneTracked(
 		// by the fence is the owner's refusal, as the check above would
 		// have had it: not a source failure, no backoff (014 ⑩ F1).
 		if _, refused := ownership.RefusalReason(err); refused {
+			// The store said what the view did not, as a refused begin's does:
+			// the next attempt checks its fence with the store, whose answer
+			// refreshes the lease.
+			if fenceRefused(err) {
+				runner.noteFenceRefused()
+			}
 			decision = "ownership_rejected"
 			return execution.SlotExecutionResult{}, false, err
 		}

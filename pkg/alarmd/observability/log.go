@@ -99,7 +99,7 @@ func (p *BoundedLogPolicy) Admit(observation Observation) LogAdmission {
 			return LogAdmission{Candidate: true, Unwritten: true}
 		}
 	}
-	if mandatoryLogStage(observation.Stage) || takeoverHeld(observation) {
+	if mandatoryLogStage(observation.Stage) || writerPacedLogStage(observation.Stage) || takeoverHeld(observation) {
 		return LogAdmission{Allowed: true, Candidate: true}
 	}
 	if !repeatedLogObservation(observation) || p == nil || p.repeated == nil {
@@ -1639,6 +1639,59 @@ func mandatoryLogStage(stage Stage) bool {
 	}
 }
 
+// writerPacedLogStage is a stage whose writer already decides how often a
+// line is written and writes it so - once a period, once an event, the first
+// of a minute, the first, second, fourth and eighth time and so on - so the
+// policy writes every one it is handed. Left to the repeated-line budget, a
+// result that is not a failure keeps the hourly sample (RoutineLogSample): the
+// first line of each (stage, Query Group) an hour, and none of the rest, with
+// the period, the trigger and the count each carries. Apart from
+// mandatoryLogStage, whose lines are rare by nature: what bounds these is the
+// writer's own rule, named on each case, and a stage joins this set only with
+// one.
+func writerPacedLogStage(stage Stage) bool {
+	switch stage {
+	case StageRealtimeVMReadConcluded, StageRealtimeIdentityIncomparable:
+		// One line a period, at most one per period per Query Group.
+		return true
+	case StageRealtimeEarlyFailed:
+		// The first of a (result, cause) in a minute, the rest of that minute
+		// counted on the next line written for it (realtimeEarlyFailureLines).
+		return true
+	case StageLeaseShort:
+		// The first of a (Query Group, cause) in a minute, the rest of that
+		// minute counted and not written (leaseShortLines).
+		return true
+	case StageRealtimeHoldWaiting, StageRealtimePeriodClosed:
+		// The first, second, fourth and eighth time in a row and so on: a
+		// step's tries (realtimeruntime), a reason's periods
+		// (realtimePeriodLines).
+		return true
+	case StageRealtimeHeld, StageRealtimeHoldRefused, StageRealtimeCoverageGap,
+		StageRealtimeStallEntered, StageRealtimeStallLeft,
+		StageRealtimeIdentityMismatchConfirmed, StageRealtimeIdentityMismatchCleared:
+		// Once an event: a holding, a refusal, a gap carried in, a stall's
+		// start and its end, a mismatch confirmed and cleared.
+		return true
+	case StageRealtimePieceSplit:
+		// One line a group a publication split: a split is not joined back.
+		return true
+	case StageRealtimeRouteBaseline:
+		// One line a Control Leader term, its first publication: the REAL_TIME
+		// items the term starts from, which its switches are counted against.
+		// Under no Query Group, so the hourly sample kept one of the stage an
+		// hour, and a second term within the hour had no baseline line.
+		return true
+	case StageRealtimePieceSourceUnsettled, StageRealtimePieceSourcesTruncated:
+		// Once a piece's first Slot takes up a source past the wait, or a Plan
+		// merges more sources than its bound keeps (016 B9 sections 4 and
+		// 6b-2b: a line each).
+		return true
+	default:
+		return false
+	}
+}
+
 // readAtLimitRound is the slot_completed line of a round read at its read
 // hold limit (Observation.ReadAtLimit, set on no other line). Its result is
 // success and it is not routine: the round was decided before its data was
@@ -1885,6 +1938,19 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 	case StageRealtimeEarlyFailed:
 		return []slog.Attr{slog.String("realtime_early_cause", facts.Detail), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
 			slog.Int("realtime_repeats", facts.Repeats)}
+	case StageRealtimeStallEntered, StageRealtimeVMReadConcluded:
+		return []slog.Attr{slog.String("realtime_topic", facts.Topic), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_vm_read", facts.Detail)}
+	case StageRealtimeIdentityIncomparable:
+		return []slog.Attr{slog.String("realtime_result_table_id", facts.ResultTableID), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.String("realtime_identity_check", facts.Detail)}
+	case StageRealtimeIdentityMismatchConfirmed, StageRealtimeIdentityMismatchCleared:
+		return []slog.Attr{slog.String("realtime_result_table_id", facts.ResultTableID), slog.String("realtime_identity_side", facts.Detail),
+			slog.Any("realtime_identity_names", facts.Names), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli)}
+	case StageRealtimeStallLeft:
+		return []slog.Attr{slog.String("realtime_topic", facts.Topic), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
+			slog.Int64("realtime_since_ms", facts.SinceUnixMilli), slog.Int("realtime_judged_on_vm", facts.JudgedOnVM),
+			slog.Int("realtime_unjudged", facts.Unjudged)}
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),
 			slog.Int64("realtime_source_next_slot", facts.SourceNextSlot), slog.Int64("realtime_boundary", facts.Boundary)}

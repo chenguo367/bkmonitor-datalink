@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 )
 
 type Event struct {
@@ -34,6 +35,9 @@ type Converter struct {
 	Now            func() time.Time
 	Pods           PodResolver
 	PluginID       string
+	// Language is the language an event's name and description are written in, read as each event is converted;
+	// nil is Chinese (i18n.Provider).
+	Language i18n.Provider
 }
 
 type strategyConfig struct {
@@ -157,6 +161,8 @@ func (c *Converter) convertAll(ctx context.Context, events []contract.TriggerEve
 		snapshots: make([]Snapshot, 0), snapshotOf: make([]int, len(events)),
 	}
 	pods := NewBatchPodResolver(c.Pods)
+	// One language for the batch: the events of one write are written alike.
+	language := c.Language.Current()
 	for index, event := range events {
 		judged.snapshotOf[index] = -1
 		if event.StrategyRef != nil || event.LegacyOutput == nil || event.LegacyOutput.Configuration == nil {
@@ -184,7 +190,7 @@ func (c *Converter) convertAll(ctx context.Context, events []contract.TriggerEve
 			continue
 		}
 		judged.snapshotOf[index] = entry.snapshot
-		judged.events[index], judged.failures[index] = convertEvent(ctx, event, entry.strategy, now.Unix(), pods, c.PluginID)
+		judged.events[index], judged.failures[index] = convertEvent(ctx, event, entry.strategy, now.Unix(), pods, c.PluginID, language)
 	}
 	return judged
 }
@@ -281,7 +287,9 @@ func (err *SnapshotStoreError) RetryableOutputDependency() {}
 // this package free of the observation types).
 func (err *SnapshotStoreError) OutputFailureKind() string { return "snapshot_store" }
 
-func convertEvent(ctx context.Context, event contract.TriggerEventV1, frozen preparedStrategy, now int64, pods PodResolver, pluginID string) (Event, error) {
+func convertEvent(ctx context.Context, event contract.TriggerEventV1, frozen preparedStrategy, now int64, pods PodResolver, pluginID string,
+	language i18n.Language,
+) (Event, error) {
 	if pluginID == "" {
 		pluginID = "bkmonitor"
 	}
@@ -377,13 +385,13 @@ func convertEvent(ctx context.Context, event contract.TriggerEventV1, frozen pre
 		// value under its own name, and taking that for the observed value
 		// would put a 1 on an alert that says there is no data.
 		value = nil
-		description = noDataMessage(itemName, event.Observed.Values[contract.NoDataPeriodFactField])
+		description = noDataMessage(language, itemName, event.Observed.Values[contract.NoDataPeriodFactField])
 	} else {
 		valueText, err := contract.PythonScalarText(value)
 		if err != nil {
 			return Event{}, err
 		}
-		description = fmt.Sprintf("alarmd %s: %s / %s, level=%s, value=%s", event.EventKind, s.Name, itemName, level, valueText)
+		description = i18n.AnomalyDescription(language, event.EventKind, s.Name, itemName, level, valueText)
 	}
 	projection, err := frozen.target.Project(ctx, TargetScope{TenantID: event.TenantID, BusinessID: s.BusinessID}, event.RecordRef.Dimensions, dimensionFields, pods)
 	if err != nil {
@@ -416,7 +424,7 @@ func convertEvent(ctx context.Context, event contract.TriggerEventV1, frozen pre
 	status, anomalyTime := contract.TriggerEventAbnormal, times[0]
 	name := s.Name
 	if _, ok := projection.Dimensions["__NO_DATA_DIMENSION__"]; ok {
-		name = "[无数据] " + name
+		name = i18n.NoDataName(language, name)
 	}
 	dedupe, err := contract.MonitorDedupeMD5(event.PlanRef.StrategyID, event.BusinessID, event.RecordRef.Dimensions, contract.MonitorOutputIdentity{DimensionFields: dimensionFields})
 	if err != nil {
@@ -484,14 +492,14 @@ func convertEvent(ctx context.Context, event contract.TriggerEventV1, frozen pre
 // window is not late. The wait alarmd already did is exactly the lateness the
 // backend would be reporting, and printing it would name a condition this
 // system does not have.
-func noDataMessage(itemName string, periods json.RawMessage) string {
+func noDataMessage(language i18n.Language, itemName string, periods json.RawMessage) string {
 	count := int64(1)
 	if len(periods) != 0 {
 		if parsed, err := strconv.ParseInt(string(periods), 10, 64); err == nil && parsed > 0 {
 			count = parsed
 		}
 	}
-	return fmt.Sprintf("当前指标(%s)已经有%d个周期无数据上报", itemName, count)
+	return i18n.NoDataDescription(language, itemName, count)
 }
 
 // noDataDimensionFields is a no-data point's field list: every key its

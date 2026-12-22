@@ -162,14 +162,21 @@ func (err *OutputRejectedError) OutputRejectionDetail() string {
 type OutputDeferredError struct {
 	Remaining time.Duration
 	Needed    time.Duration
+	// Short is what left the lease short, nil when it is not known. Said and
+	// not unwrapped (execution.LeaseShortError).
+	Short *execution.LeaseShortError
 }
 
 func (err *OutputDeferredError) Error() string {
 	if err == nil {
 		return "kafka trigger event sink: output deferred"
 	}
-	return fmt.Sprintf("kafka trigger event sink: %s: the lease has %s left and one batch needs %s to land",
+	text := fmt.Sprintf("kafka trigger event sink: %s: the lease has %s left and one batch needs %s to land",
 		contract.ReasonOutputLeaseExpiring, err.Remaining.Round(time.Millisecond), err.Needed)
+	if err.Short != nil {
+		text += ": " + err.Short.Error()
+	}
+	return text
 }
 
 // OutputDeferralReason is how a caller tells a deferral from every other
@@ -190,18 +197,11 @@ func admitAgainstLease(ctx context.Context, now func() time.Time) error {
 	if !ok {
 		return nil
 	}
-	needed := OutputAdmissionMargin + OutputBatchBound
-	remaining := authority.Deadline().Sub(now())
-	if remaining < needed {
-		// A lease held under a session is moved on by a confirmation: one
-		// asked for here, once, before the batch is deferred. A refused
-		// confirmation stops the lease, and the batch defers as it would.
-		if confirmer, ok := authority.(execution.LeaseConfirmer); ok && confirmer.Confirm(ctx, now()) == nil {
-			remaining = authority.Deadline().Sub(now())
-		}
-	}
-	if remaining < needed {
-		return &OutputDeferredError{Remaining: remaining, Needed: needed}
+	// A lease held under a session is moved on by a confirmation: HoldLease
+	// asks for one, once, before the batch is deferred. A refused confirmation
+	// stops the lease, and the batch defers as it would.
+	if short := execution.HoldLease(ctx, authority, now, OutputAdmissionMargin+OutputBatchBound); short != nil {
+		return &OutputDeferredError{Remaining: short.Remaining, Needed: short.Needed, Short: short}
 	}
 	return nil
 }

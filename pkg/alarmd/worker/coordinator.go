@@ -196,6 +196,9 @@ type SlotExecutionCoordinator struct {
 	// members unwritten and whose segments' write did not land: its next
 	// attempt writes every member whole (segment_shadow.go).
 	segmentWriteFailures segmentWriteFailures
+	// noDataEndWatch is the no-data end indexes this process brings every
+	// round's word to (no_data_end_proof.go).
+	noDataEndWatch noDataEndWatch
 	// segmentDegradations is each Query Group's Plans degraded to the
 	// permanent class in its owner's term, and the ones stopped by it
 	// (segment_shadow.go).
@@ -3715,7 +3718,8 @@ func storedStateLabel(status execution.StateLoadStatus) observability.StateWrite
 }
 
 func gapExtensionFacts(marker execution.GapGuardSnapshot, mutation execution.PlanGapMutation) *observability.GapExtensionFacts {
-	facts := &observability.GapExtensionFacts{StrategyID: mutation.Identity.Plan.StrategyID, MarkerRevision: marker.MarkerRevision}
+	facts := &observability.GapExtensionFacts{StrategyID: mutation.Identity.Plan.StrategyID, MarkerRevision: marker.MarkerRevision,
+		Piece: gapPiece(mutation.Identity.Shard)}
 	for _, scope := range marker.Scopes {
 		facts.Persisted = append(facts.Persisted, observability.GapScopeFacts{LevelID: scope.Scope.LevelID, HasLevel: scope.Scope.HasLevel,
 			Status: string(scope.Status), Reason: string(scope.ReasonCode), Required: scope.RequiredFullSlots, Observed: scope.ObservedFullSlots})
@@ -3725,6 +3729,14 @@ func gapExtensionFacts(marker execution.GapGuardSnapshot, mutation execution.Pla
 			Kind: string(scope.Kind), Status: string(execution.GapStatusGapped), Reason: string(scope.ReasonCode), Required: scope.RequiredFullSlots})
 	}
 	return facts
+}
+
+// gapPiece is a gap marker's piece as its evidence names it: "<dimension>:<index>/<count>", empty for a Plan not split.
+func gapPiece(shard execution.ShardRef) string {
+	if shard.IsZero() {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d/%d", shard.Dimension, shard.Index, shard.Count)
 }
 
 // oneIf is one for true, zero for false: a Slot's flag on its completion row.

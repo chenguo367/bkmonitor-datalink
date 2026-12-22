@@ -514,6 +514,21 @@ func TestAcknowledgedReturnsWhatChangesTheEpisodeRecord(t *testing.T) {
 	if changed := c.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, 1)}); len(changed) != 1 {
 		t.Fatalf("an ABNORMAL after the RECOVERY changed %v", changed)
 	}
+	// A close for its series' absence ends the alert at every Level, so
+	// what the copy knows of its Levels does not matter: fp(3), never sent,
+	// and fp(2), a search hit the copy then holds no more.
+	link.active = map[string]linkdmanage.Alert{}
+	for _, n := range []int{3, 2} {
+		gone := event(contract.TriggerEventRecovery, n)
+		gone.LevelResults = []contract.LevelResultV1{{LevelID: 5, Result: contract.LevelResultRecovery}}
+		gone.LevelResults[0].DecisionWindow.Recovery.EndedBy = contract.RecoveryEndedBySeriesAbsent
+		if changed := c.Acknowledged([]contract.TriggerEventV1{gone}); len(changed) != 1 || changed[0].DedupeMD5 != fp(n) {
+			t.Fatalf("fp(%d)'s close for its series' absence changed %v, want it", n, changed)
+		}
+		if held, _ := c.Holds("t", "1", fp(n)); held {
+			t.Fatalf("the copy holds fp(%d) after its close", n)
+		}
+	}
 }
 
 // A question first asked while the link is unsupported is queued all the

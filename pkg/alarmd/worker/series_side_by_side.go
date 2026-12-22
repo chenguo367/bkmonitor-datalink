@@ -166,6 +166,7 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	if openAlerts := stream.coordinator.ports.OpenAlerts; openAlerts != nil {
 		openAlerts.TrackPlans(stream.header.Contract.Slot.QueryGroup, []execution.PlanIdentity{due.Identity})
 		job.request.OpenAlerts = openAlerts
+		job.request.AbsenceHeld = stream.absenceHeld[due.Identity]
 		if entry.closing {
 			job.request.OpenAlerts = oneTimeClose{}
 		}

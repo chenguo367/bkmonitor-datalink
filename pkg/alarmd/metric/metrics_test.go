@@ -360,8 +360,8 @@ func TestCustomMetricFamilySeriesDevelopmentLimits(t *testing.T) {
 		"alarmd_redis_script_total":            65 * 3 * 2 * 3,
 		"alarmd_redis_script_duration_seconds": 65 * 2 * (12 + 1 + 2),
 		"alarmd_redis_script_bytes_total":      65 * 2,
-		"alarmd_redis_caller_duration_seconds": (len(redisClientNames) + 1) * 25 * 2 * (12 + 1 + 2),
-		"alarmd_redis_bytes_total":             (len(redisClientNames) + 1) * 25 * (len(redisCommandNames) + 1) * 2,
+		"alarmd_redis_caller_duration_seconds": (len(redisClientNames) + 1) * (len(redisfailure.Callers) + 2) * 2 * (12 + 1 + 2),
+		"alarmd_redis_bytes_total":             (len(redisClientNames) + 1) * (len(redisfailure.Callers) + 2) * (len(redisCommandNames) + 1) * 2,
 		"alarmd_lease_renewal_total":           4 * 14,
 	} {
 		if got := bounds[family]; got != want {
@@ -743,7 +743,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("cmdb_host_index_age_seconds"):           3,
 		fqName("cmdb_host_index_publish_seconds"):       2,
 		fqName("cmdb_host_index_degraded"):              len(cmdbIndexReasons),
-		fqName("cmdb_host_index_reads_total"):           3,
+		fqName("cmdb_host_index_reads_total"):           len(cmdbIndexReadResults),
+		fqName("cmdb_host_index_read_reasons_total"):    len(cmdbIndexReadReasons),
 		// Every combination is created at construction, so these are exact rather
 		// than an upper bound: a series that has never happened still publishes a
 		// zero, which is what lets "no violations" be told apart from "not wired".
@@ -793,6 +794,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("access_query_answer_phase_seconds"): histogramSeries(len(observability.PhysicalQueryOutcomes)*len(QueryAnswerPhases), len(QueryAnswerBuckets)),
 		fqName("slot_decision_lag_seconds"):         18,
 		fqName("access_query_failure_total"):        7,
+		fqName("access_query_refusal_total"):        len(execution.QueryRefusals),
 		// one series a reason, observability.PointDropReasons
 		fqName("access_query_points_dropped_total"): len(observability.PointDropReasons),
 		// one series a side, SharedFrameWaitSides
@@ -946,6 +948,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_early_event_mismatches_total"): len(observability.RealtimeEarlyMismatchReasons()),
 		fqName("realtime_early_events_compared_total"):  len(observability.RealtimeEarlyComparedResults()),
 		fqName("realtime_early_points_total"):           len(observability.RealtimeEarlyPointResults()),
+		// One series: the batches those points were taken in (016 B5 section 10).
+		fqName("realtime_early_batches_total"): 1,
 		// One series a (result, cause) cell of an early point counted judge_failed or refused_no_lease (016 B5 section 9.5).
 		fqName("realtime_early_failures_total"): len(observability.RealtimeEarlyFailureCells()),
 		// One series a holding result, and one an outcome of a point, of the realtime input runtime (016 B6).
@@ -965,6 +969,9 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("realtime_partition_refreshes_total"): len(realtimeruntime.RefreshResults()),
 		fqName("realtime_salt_widened_total"):        len(realtimeruntime.SaltWidenReasons()),
 		fqName("realtime_slots_refused_total"):       len(realtimeperiod.RefusalDetails()),
+		fqName("realtime_vm_reads_total"):            len(realtimeperiod.VMReadTriggers()) * len(realtimeperiod.VMReadResults()),
+		fqName("realtime_vm_read_failures_total"):    len(realtimeperiod.VMReadFailures()),
+		fqName("realtime_identity_checks_total"):     len(realtimeperiod.IdentityResults()),
 		fqName("realtime_route_switches_total"):      len(controlplane.RealtimeRouteDirections()),
 		// One series a reason a realtime Query Group is split further by (016 B9 section 11, 3c).
 		fqName("realtime_piece_splits_total"): len(controlplane.RealtimePieceSplitReasons()),
@@ -1084,6 +1091,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("lookback_handover_slots_total")] = len(lookback.HandoverSlotResults)
 	bounds[fqName("lookback_handover_series_late_total")] = len(lookback.HandoverLateResults)
 	bounds[fqName("lookback_restored_dedup_series_total")] = len(lookback.RestoredDedupSources)
+	bounds[fqName("lease_short_total")] = len(execution.LeaseShortCauses())
 	bounds[fqName("handover_ledger_open_alerts_total")] = len(handoverLedgerOwnDirections)
 	// Every stage of the closed list, _other among them, written and limited.
 	bounds[fqName("log_lines_total")] = 2 * len(observability.AllStages())
@@ -1161,6 +1169,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("no_data_close_requests_total")] = 8
 	bounds[fqName("linkd_filter_close_total")] = len(filterclose.Outcomes)
 	bounds[fqName("open_episode_record_total")] = len(openepisodes.Outcomes)
+	bounds[fqName("open_episode_gate_total")] = len(openepisodes.GateOutcomes)
 	bounds[fqName("new_opens_total")] = len(newopens.Outcomes)
 	bounds[fqName("front_refused_total")] = len(obchannel.FrontRefusalCodes)
 	bounds[fqName("process_resident_bytes")] = 1
@@ -1171,7 +1180,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("process_memory_read_failed_total")] = 2
 	bounds[fqName("strategy_scope_close_total")] = 11
 	bounds[fqName("target_scope_close_total")] = len(scopeclose.Outcomes)
-	bounds[fqName("absent_strategy_round_total")] = len(absentalerts.Refusals)
+	bounds[fqName("absent_strategy_round_total")] = len(absentalerts.Triggers) * len(absentalerts.Refusals)
 	bounds[fqName("absent_strategy_difference")] = len(differenceSides)
 	// covered and short.
 	bounds[fqName("fleet_tracker_dropped_total")] = len(fleet.TrackerDroppedKinds)

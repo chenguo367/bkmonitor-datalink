@@ -375,6 +375,16 @@ func cloneRealtimeItem(item *contract.RealtimeItemV2) *contract.RealtimeItemV2 {
 			}
 		}
 	}
+	if item.Scope != nil {
+		cloned.Scope = make([][]contract.RealtimeConditionV2, len(item.Scope))
+		for index, group := range item.Scope {
+			cloned.Scope[index] = make([]contract.RealtimeConditionV2, len(group))
+			for at, condition := range group {
+				condition.Values = append([]string(nil), condition.Values...)
+				cloned.Scope[index][at] = condition
+			}
+		}
+	}
 	return &cloned
 }
 

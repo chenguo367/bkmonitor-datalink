@@ -62,6 +62,15 @@ func TestOwnPassesOnlyWhatThisProcessOpenedUntilItsRecovery(t *testing.T) {
 	if !own.Contains("t", "1", "a") {
 		t.Fatal("an ABNORMAL after a RECOVERY opens the alert again, with no grace running")
 	}
+	// A close for its series' absence ends the alert at every level, the standing one not among those it names.
+	gone := event(contract.TriggerEventRecovery, "a")
+	gone.LevelResults[0].LevelID = 2
+	gone.LevelResults[0].DecisionWindow.Recovery.EndedBy = contract.RecoveryEndedBySeriesAbsent
+	own.Acknowledged([]contract.TriggerEventV1{gone})
+	if own.Contains("t", "1", "a") {
+		t.Fatal("a close for its series' absence ends the alert whatever level it stands at")
+	}
+	own.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, "a")})
 	// A strategy tracked again after a gap starts from nothing.
 	own.Track(StrategyKey{TenantID: "t", StrategyID: "1"})
 	now = now.Add(untrackedGap + time.Second)

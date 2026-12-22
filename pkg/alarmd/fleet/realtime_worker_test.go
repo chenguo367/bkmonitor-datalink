@@ -43,6 +43,21 @@ func TestAWorkersRealtimeInputIsOnItsRowAndAStandingOnlyAfterThreeReports(t *tes
 		{name: "refused three reports, twelve groups", facts: &RealtimeWorkerFacts{Refused: map[string]int{"realtime=cluster_unconfigured": 12},
 			RefusedStanding: refused(12), RefusedStandingCount: 12},
 			want: []DegradationKind{DegradationRealtimeHoldRefused}, says: []string{"12 groups refused", "qg-a (realtime=cluster_unconfigured, 3 reports)", "and 2 more"}},
+		// A topic whose stream fell short within the window, whole again now, is on the row and no standing; one short
+		// of a group's period now is (016 B13 section 8).
+		{name: "stalled in the window, whole now", facts: &RealtimeWorkerFacts{Held: 2,
+			Stalls: []RealtimeTopicStall{{Topic: "t1", JudgedOnVM: 4}}, StallsCount: 1}},
+		{name: "stalled now", facts: &RealtimeWorkerFacts{Held: 2, Stalls: []RealtimeTopicStall{
+			{Topic: "t1", StalledGroups: 2, SinceUnix: 1_797_000_000, JudgedOnVM: 7, Unjudged: 1}, {Topic: "t2", JudgedOnVM: 1}},
+			StallsCount: 3},
+			want: []DegradationKind{DegradationRealtimeStalled},
+			says: []string{"t1: 2 groups since 2026-12-11T14:40:00Z", "7 periods judged on the aggregation link and 1 not judged", "and 1 more topics"}},
+		// A table whose series the stream and the aggregation link name differently, confirmed (016 B14).
+		{name: "identity mismatch", facts: &RealtimeWorkerFacts{Held: 2, IdentityMismatches: []RealtimeIdentityMismatch{
+			{TenantID: "tenant", ResultTableID: "rt-a", Side: "vm_extra", Names: []string{"__bk_x__", "zone"}, SinceUnix: 60}},
+			IdentityMismatchesCount: 2},
+			want: []DegradationKind{DegradationRealtimeIdentityMismatch},
+			says: []string{"rt-a (the aggregation link holds, __bk_x__,zone)", "two identities", "and 1 more tables"}},
 	} {
 		t.Run(arm.name, func(t *testing.T) {
 			snapshots := healthySnapshots()

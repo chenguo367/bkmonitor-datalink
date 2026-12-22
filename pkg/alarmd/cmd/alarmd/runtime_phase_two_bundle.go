@@ -546,8 +546,21 @@ func openProductionPhaseTwoBundleAssembly(
 	fleetTracker.SetPlatformNoDataHorizon(func() int64 {
 		return platformSettings.Current().NoDataTrackingHorizonSeconds
 	})
+	spaceRoute, closeSpaceRoute, err := openSpaceRoute(ctx, cfg, wait, recorder, sourceConnection, runtimeConnection,
+		redisForCaller(controlClient, redisfailure.CallerSpaceRoute), redisForCaller(runtimeClient, redisfailure.CallerSpaceRoute))
+	if err != nil {
+		return nil, err
+	}
+	sharing.spaceRouteSharedWith = spaceRoute.sharedWith
+	if closeSpaceRoute != nil {
+		defer func() {
+			if resultErr != nil {
+				resultErr = errors.Join(resultErr, closeSpaceRoute())
+			}
+		}()
+	}
 	core, err := openPhaseTwoCoreResources(ctx, cfg, recorder, observer, controlClient, runtimeClient, platformSettings, external.Now,
-		wait, observationMemory, newStrategySource, func() error { controlClosed = true; return controlClient.Close() })
+		wait, observationMemory, newStrategySource, func() error { controlClosed = true; return controlClient.Close() }, spaceRoute)
 	if err != nil {
 		return nil, err
 	}
@@ -665,6 +678,11 @@ func openProductionPhaseTwoBundleAssembly(
 	// One runtime, one measured post-query tail: its shaper publishes it, its
 	// access source sizes query deadlines from it.
 	liveReserve := newRuntimeLiveReserve(flights, recorder)
+	// The salt switchovers held: a polled round reading across one is skipped, and a realtime period the stream fell
+	// short of within one is not read from the aggregation link (016 section 5.7, B13 section 7).
+	saltSwitchovers := saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
+		cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, external.Now,
+		saltSwitchoverReadObserver(recorder, logger, external.Now))
 	accessConfig := access.Config{
 		MinReadyDelay:             cfg.PhaseTwo.Access.MinReadyDelay.Duration(),
 		Now:                       external.Now,
@@ -680,9 +698,7 @@ func openProductionPhaseTwoBundleAssembly(
 		Lookback:                  lookbackEngine,
 		LiveReserve:               liveReserve,
 		PlanSkips: &saltswitch.Skips{
-			Reader: saltswitch.NewReader(redisForCaller(controlClient, redisfailure.CallerStrategySource),
-				cfg.PhaseTwo.Control.StrategyCachePrefix, saltSwitchoverReadInterval, external.Now,
-				saltSwitchoverReadObserver(recorder, logger, external.Now)),
+			Reader:  saltSwitchovers,
 			Observe: recorder.ObserveSaltSwitchoverRound,
 			Skipped: saltSwitchoverSkipLogger(logger, external.Now),
 		},
@@ -699,7 +715,8 @@ func openProductionPhaseTwoBundleAssembly(
 	// The worker's realtime input (016 B6 section 7b): the query port reads a realtime Slot by its period source, the
 	// polled source reading every other as before; its runtime when the worker is configured with a cluster.
 	realtime, err := newPhaseTwoRealtime(phaseTwoRealtimeInputs{Config: cfg, Polled: querySource, Access: accessConfig,
-		Plans: frozen, Channels: redisForCaller(controlClient, redisfailure.CallerStrategySource), Presence: queryClient,
+		Plans: frozen, Channels: redisForCaller(controlClient, redisfailure.CallerStrategySource), Presence: queryClient, Periods: queryClient,
+		Permits: productionQueryPermitAcquirer{flights: flights}, Switchovers: saltSwitchovers,
 		Detect: detector, Admission: seriesAdmission, Recorder: recorder, Observer: observer, Now: external.Now,
 		OpenReader: external.OpenRealtimeReader, OpenCatchUp: external.OpenRealtimeCatchUp})
 	if err != nil {
@@ -796,6 +813,7 @@ func openProductionPhaseTwoBundleAssembly(
 			SnapshotPrefix: cfg.Kafka.LegacyAdapter.SnapshotPrefix,
 			Now:            external.Now,
 			PluginID:       cfg.Kafka.LegacyAdapter.PluginID,
+			Language:       alertLanguage(cfg, platformSettings),
 		}
 		if podConfig := cfg.Kafka.LegacyAdapter.PodCache; podConfig != nil {
 			// Enrichment is optional: do not require a successful cache Ping to start.
@@ -814,6 +832,7 @@ func openProductionPhaseTwoBundleAssembly(
 		if standardErr != nil {
 			return nil, standardErr
 		}
+		standard.Language = alertLanguage(cfg, platformSettings)
 		if err := events.ConfigureStandardOutput(standard); err != nil {
 			return nil, err
 		}
@@ -859,6 +878,10 @@ func openProductionPhaseTwoBundleAssembly(
 		writeHandoverLedger, holdLookbackHandover = handoverLedger.handOver, handoverLedger.holdLookback
 	}
 	episodeWriter, err := newEpisodeWriter(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)
+	if err != nil {
+		return nil, err
+	}
+	episodeGate, err := newEpisodeGate(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -914,7 +937,8 @@ func openProductionPhaseTwoBundleAssembly(
 		// Linked only with the link's control plane: without it the copy is
 		// never refreshed and can never judge, and the worker keeps no
 		// no-data end index.
-		OpenAlerts: &openAlertCopyPort{copy: openAlertCopy, own: ownOpens, record: episodeWriter, opens: newOpens, handover: handoverLedger},
+		OpenAlerts: &openAlertCopyPort{copy: openAlertCopy, own: ownOpens, record: episodeWriter, episodes: episodeGate, opens: newOpens,
+			handover: handoverLedger},
 		// The horizon the platform settings copy resolves now, read per Slot:
 		// runtime state lives at most this long past a series' last write.
 		StateHorizon:          func() int64 { return platformSettings.Current().NoDataTrackingHorizonSeconds },
@@ -1039,6 +1063,7 @@ func openProductionPhaseTwoBundleAssembly(
 		QueryCooldowns:       newProductionQueryCooldownStore(cfg, redisForCaller(runtimeClient, redisfailure.CallerQueryCooldown), recorder, observer),
 		ReadHolds:            readHolds,
 		HandoverLedger:       handoverLedger,
+		LeaseShort:           newLeaseShortLines(recorder.RecordLeaseShort, observer, cfg.PhaseTwo.Worker.ID, external.Now),
 		DropRuntimeWitnesses: dropWitnesses,
 		ForgetQueryGroup:     func(queryGroup execution.QueryGroupIdentity) { worker.ForgetQueryGroup(coordinator, queryGroup) },
 		Traces:               traces,
@@ -1419,6 +1444,9 @@ func openProductionPhaseTwoBundleAssembly(
 			if episodeWriter != nil {
 				go episodeWriter.Run(runCtx)
 			}
+			if episodeGate != nil {
+				go episodeGate.Run(runCtx)
+			}
 			// Without the copy nothing is counted; with it, quiet strategies'
 			// counts are let go once a minute.
 			go newOpens.Run(runCtx)
@@ -1454,6 +1482,9 @@ func openProductionPhaseTwoBundleAssembly(
 			}
 			if dynamicConfigClientOwned {
 				closers = append(closers, shutdownStep("close dynamic config client", dynamicConfigClient.Close()))
+			}
+			if closeSpaceRoute != nil {
+				closers = append(closers, shutdownStep("close space route client", closeSpaceRoute()))
 			}
 			if targetGroupClientOwned {
 				closers = append(closers, shutdownStep("close target group client", targetGroupClient.Close()))
@@ -1512,7 +1543,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// is the strategies the link's search finds alerts of minus the
 	// snapshot, and a deployment without it can neither find nor close them.
 	if absentCloseWired(cfg, route != nil) {
-		absentClose := newAbsentStrategyClose(bundle, reconciler, route)
+		absentClose := newAbsentStrategyCloseOf(bundle, core, route)
 		absentClose.documents, _ = strategySource.(controlplane.StrategyDocumentPresence)
 		absentClose.logger = logger
 		if statement, ok := strategySource.(controlplane.PublicationStatementSource); ok {
@@ -1533,7 +1564,7 @@ func openProductionPhaseTwoBundleAssembly(
 		recorder.SetStrategyScopeCloseSource(scopeCloseOutcomes, absentClose.scopes.Stats)
 		absentPage.bind(absentClose)
 		bundle.dependencies.RunAbsentClose = absentClose.run
-		recorder.SetAbsentCloseSource(absentClose.Stats, absentClose.Rounds, absentClose.Difference)
+		recorder.SetAbsentCloseSource(absentClose.Stats, absentClose.RoundsOf, absentClose.Difference)
 	}
 	recorder.SetEffectiveCloseSource(maintenance.Stats)
 	// The walk's counts, from the same published facts the verdict page reads.

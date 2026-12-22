@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sort"
 	"sync/atomic"
 	"time"
 
@@ -299,6 +300,11 @@ type SourceReconciler struct {
 	// (RealtimeRouteSwitches). Round-owned: a new term, a stepped-down
 	// round's or ForgetTerm's, starts it over.
 	realtimeRoutes map[contract.RealtimeItemKey]bool
+	// realtimeSpaces is the spaces the last build's REAL_TIME items of a strategy scoped to a space named
+	// (RealtimeSpaces). Round-owned, as realtimeRoutes: read by the round's own realtime input.
+	realtimeSpaces []RealtimeSpaceKey
+	// realtimeTables is the names those items read their tables by (RealtimeTables), round-owned as realtimeSpaces.
+	realtimeTables []RealtimeTableKey
 	// namedWithheld is the withheld objects this process has already written
 	// out, so a round reports only what changed since it last said something.
 	//
@@ -423,6 +429,55 @@ func (reconciler *SourceReconciler) ConfigureRealtimeInput(input func(context.Co
 	}
 	reconciler.realtime = input
 	return nil
+}
+
+// RealtimeSpaces is the spaces the last build's REAL_TIME items of a strategy scoped to a space named: the spaces a
+// round's realtime input reads the route of (RealtimeInput.SpaceRoutes). An item whose space this list did not name
+// yet - new this build - is read on the next round, and polled for its route until then unless it was published
+// with a filter (016 B15). Called by the round's own realtime input, on the round's goroutine.
+func (reconciler *SourceReconciler) RealtimeSpaces() []RealtimeSpaceKey {
+	if reconciler == nil {
+		return nil
+	}
+	return append([]RealtimeSpaceKey(nil), reconciler.realtimeSpaces...)
+}
+
+// RealtimeTables is the names the last build's REAL_TIME items of a strategy scoped to a space read their tables by,
+// under their tenant: the next round reads each one's data label, and for a name of two parts whether it is a result
+// table, as the unified query reads the name before it reads the space's route of it (016 B15).
+func (reconciler *SourceReconciler) RealtimeTables() []RealtimeTableKey {
+	if reconciler == nil {
+		return nil
+	}
+	return append([]RealtimeTableKey(nil), reconciler.realtimeTables...)
+}
+
+func sortedRealtimeTables(tables map[RealtimeTableKey]struct{}) []RealtimeTableKey {
+	sorted := make([]RealtimeTableKey, 0, len(tables))
+	for table := range tables {
+		sorted = append(sorted, table)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Tenant != sorted[j].Tenant {
+			return sorted[i].Tenant < sorted[j].Tenant
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	return sorted
+}
+
+func sortedRealtimeSpaces(spaces map[RealtimeSpaceKey]struct{}) []RealtimeSpaceKey {
+	sorted := make([]RealtimeSpaceKey, 0, len(spaces))
+	for space := range spaces {
+		sorted = append(sorted, space)
+	}
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Tenant != sorted[j].Tenant {
+			return sorted[i].Tenant < sorted[j].Tenant
+		}
+		return sorted[i].Space < sorted[j].Space
+	})
+	return sorted
 }
 
 func (reconciler *SourceReconciler) effectiveRealtime(ctx context.Context) RealtimeInput {
@@ -670,6 +725,8 @@ func (reconciler *SourceReconciler) Refresh(
 		return SourceRefreshResult{}, exitAt(SourceRefreshExitBuildCatalog, err)
 	}
 	removals = catalog.removals
+	reconciler.realtimeSpaces = sortedRealtimeSpaces(catalog.realtimeSpaces)
+	reconciler.realtimeTables = sortedRealtimeTables(catalog.realtimeTables)
 	retainedStaleRevisions = catalog.RetainedStaleRevisions
 	catalog, err = retainRuntimeExecutableCatalog(ctx, catalog, current, reconciler.compiler, reconciler.stateSemantics)
 	if err != nil {

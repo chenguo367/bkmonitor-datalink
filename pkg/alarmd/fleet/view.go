@@ -2754,6 +2754,9 @@ type PlatformSettingField struct {
 	Source  string `json:"source"`
 	Enabled *bool  `json:"enabled,omitempty"`
 	Entries *int   `json:"entries,omitempty"`
+	// Value is a field's effective value where it is one short word: the
+	// default language alarmd writes its alert texts in.
+	Value string `json:"value,omitempty"`
 }
 
 // PlatformSettingFieldsFacts is the platform's settings as the deployment
@@ -2965,6 +2968,19 @@ const (
 	// not configured, its cluster not configured, the frozen Plan not held.
 	// The text names them and why.
 	DegradationRealtimeHoldRefused DegradationKind = "REALTIME_HOLD_REFUSED"
+	// DegradationRealtimeStalled: the stream of a worker's realtime input
+	// falls short of its groups' periods now - the input stalled whole or in
+	// part (016 B13). Each such period is judged on the aggregation link, or,
+	// the link not answering, read PARTIAL. The text names the topics, how
+	// many groups, since when, and how many periods were judged and not.
+	DegradationRealtimeStalled DegradationKind = "REALTIME_STALLED"
+	// DegradationRealtimeIdentityMismatch: a worker confirmed tables whose
+	// series the stream and the aggregation link name differently - a label
+	// one side holds the other does not (016 B14). The polled and the
+	// realtime read of the table would open an alert of one series under two
+	// identities, and a stall read on the aggregation link delivers a series
+	// twice. The text names the tables, the side and the labels.
+	DegradationRealtimeIdentityMismatch DegradationKind = "REALTIME_IDENTITY_MISMATCH"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -2975,7 +2991,7 @@ var DegradationKinds = []DegradationKind{
 	DegradationOutputNotReady, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
 	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
-	DegradationRealtimeHoldRefused,
+	DegradationRealtimeHoldRefused, DegradationRealtimeStalled, DegradationRealtimeIdentityMismatch,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.

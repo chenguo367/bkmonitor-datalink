@@ -1071,6 +1071,13 @@ type RecoveryWindowEvidenceV1 struct {
 // own value is a count of zero that is no observation.
 const RecoveryEndedByNoData = "no_data"
 
+// RecoveryEndedBySeriesAbsent: the series has not reported through the
+// platform's tolerance and its alert is closed, every level at once, whatever
+// its levels are written to end as (016 B16; the platform's
+// checker/close.py:267-326, "告警已失效"). Only on an absent series' event,
+// and always closed.
+const RecoveryEndedBySeriesAbsent = "series_absent"
+
 // RecoveryEndClose: the Level's alert ends closed, not resolved.
 const RecoveryEndClose = "close"
 

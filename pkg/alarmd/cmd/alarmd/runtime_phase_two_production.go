@@ -412,6 +412,11 @@ type productionPhaseTwoControlDependencies struct {
 	// SaltSwitchovers is what the Leader reads of the tables' salt switchovers each round, for the fleet to name the
 	// ones open past an hour and the records refused (016 section 5.7); nil reads none.
 	SaltSwitchovers func(ctx context.Context, now time.Time) saltswitch.Health
+	// WakeAbsentClose is told when a source round's publication took a
+	// strategy out on the writer's word (removedByWriter), so the absent
+	// close runs its fast path now rather than on its next tick
+	// (absentCloseWake). Nil tells nothing.
+	WakeAbsentClose func()
 
 	// ControlCandidate is a process without the control role that stands as
 	// a fallback Control Leader candidate: its rounds refresh and publish
@@ -621,6 +626,9 @@ func (runtime *productionPhaseTwoControl) refresh(
 	runtime.observeRealtimeSwitches(ctx, result.RealtimeSwitches)
 	runtime.observeRealtimePieceSplits(ctx, result.PieceSplits)
 	observeSourceDepartures(runtime.dependencies.Recorder, result)
+	if removedByWriter(result.Removals) && runtime.dependencies.WakeAbsentClose != nil {
+		runtime.dependencies.WakeAbsentClose()
+	}
 	if result.Status == controlplane.SourceRefreshPublished {
 		runtime.observeRealtimeSaltModes(result.SaltModes)
 	}
@@ -1367,6 +1375,9 @@ type productionPhaseTwoOwnershipDependencies struct {
 	// where the recovery gate answers from the link's copy, which keeps
 	// nothing a process would hand over.
 	HandoverLedger *productionHandoverLedger
+	// LeaseShort hears each write held back because its Query Group's lease
+	// was short. Optional.
+	LeaseShort *leaseShortLines
 	// DropRuntimeWitnesses lets go of the preflight witnesses a released
 	// Query Group left in the execution store, up to the last Slot the
 	// releasing session ran. Nil drops none: they leave by the cache's bounds.
@@ -2974,6 +2985,11 @@ func (runtime *productionPhaseTwoOwnership) OpenQueryGroup(
 		holds.bind(queryGroup, session)
 		release = func() { holds.forget(queryGroup, session) }
 	}
+	if lines := runtime.dependencies.LeaseShort; lines != nil {
+		session.ObserveLeaseShort(func(short *execution.LeaseShortError) { lines.observe(queryGroup, short) })
+		previousRelease := release
+		release = func() { previousRelease(); lines.forget(queryGroup) }
+	}
 	if ledger := runtime.dependencies.HandoverLedger; ledger != nil {
 		ledger.bind(queryGroup, session)
 		previousRelease := release
@@ -4004,13 +4020,14 @@ func (runtime *productionPhaseTwoControl) forgetSaltModes() {
 // observeRealtimePieceSplits counts each realtime Query Group a successful publication split into more pieces, and
 // writes it as a line of its own naming the group, the pieces it had and has, and why
 // (controlplane.RealtimePieceSplit): a split is not joined back, and the line is what says later why a group has the
-// pieces it has.
+// pieces it has. The line is under the group's own Query Group, each group a line of its own.
 func (runtime *productionPhaseTwoControl) observeRealtimePieceSplits(ctx context.Context, splits []controlplane.RealtimePieceSplit) {
 	for _, split := range splits {
 		runtime.dependencies.Recorder.ObserveRealtimePieceSplit(split.Reason)
 		observeRuntime(ctx, runtime.dependencies.Observer, observability.Observation{
 			Component: observability.ComponentControlPlane, Stage: observability.StageRealtimePieceSplit,
 			Result: observability.ResultSuccess, Operation: observability.OperationTransition,
+			Trace: observability.TraceFields{QueryGroupKey: string(split.QueryGroup)},
 			RealtimePieceSplit: &observability.RealtimePieceSplitFacts{QueryGroup: string(split.QueryGroup), From: split.From,
 				To: split.To, Reason: split.Reason},
 		})

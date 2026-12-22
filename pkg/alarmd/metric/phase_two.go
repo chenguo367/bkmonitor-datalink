@@ -205,6 +205,7 @@ type phaseTwoMetrics struct {
 	realtimeEarlyMismatches         *prometheus.CounterVec
 	realtimeEarlyCompared           *prometheus.CounterVec
 	realtimeEarlyPoints             *prometheus.CounterVec
+	realtimeEarlyBatches            prometheus.Counter
 	realtimeEarlyFailures           *prometheus.CounterVec
 	realtimeHolds                   *prometheus.CounterVec
 	realtimePeriodCloses            *prometheus.CounterVec
@@ -221,6 +222,9 @@ type phaseTwoMetrics struct {
 	realtimeDecodeFallbacks         *prometheus.CounterVec
 	realtimeDecodeFailingTopics     prometheus.Gauge
 	realtimeSlotsRefused            *prometheus.CounterVec
+	realtimeVMReads                 *prometheus.CounterVec
+	realtimeVMReadFailures          *prometheus.CounterVec
+	realtimeIdentityChecks          *prometheus.CounterVec
 	realtimeRouteSwitches           *prometheus.CounterVec
 	realtimePieceSplits             *prometheus.CounterVec
 	realtimeSaltGroups              prometheus.Gauge
@@ -269,6 +273,7 @@ type phaseTwoMetrics struct {
 	noDataCloseAPI                  *outcomeCounterCollector
 	linkdFilterClose                *outcomeCounterCollector
 	openEpisodeRecord               *outcomeCounterCollector
+	openEpisodeGate                 *outcomeCounterCollector
 	newOpens                        *outcomeCounterCollector
 	frontRefused                    *outcomeCounterCollector
 	processMemory                   *processMemoryCollector
@@ -341,6 +346,7 @@ type phaseTwoMetrics struct {
 	cmdbIndexPublish                *prometheus.GaugeVec
 	cmdbIndexDegraded               *prometheus.GaugeVec
 	cmdbIndexReads                  *prometheus.CounterVec
+	cmdbIndexReadReasons            *prometheus.CounterVec
 	dueIndex                        dueIndexMetrics
 	handover                        handoverMetrics
 	slotProgress                    slotProgressMetrics
@@ -1959,6 +1965,10 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, result := range observability.RealtimeEarlyPointResults() {
 		metrics.realtimeEarlyPoints.WithLabelValues(result)
 	}
+	metrics.realtimeEarlyBatches = prometheus.NewCounter(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_early_batches_total",
+		Help: "Batches the early writer took its points in: the points of one Query Group's period that arrived together, read for, judged and written together (016 B5 section 10). realtime_early_points_total less its queue_full, which are in none, over this is the points a batch; near 1 while many series cross at once says they are not taken together.",
+	})
 	metrics.realtimeEarlyFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_early_failures_total",
 		Help: "Realtime points the early writer counted judge_failed or refused_no_lease (alarmd_realtime_early_points_total), by why (016 B5 section 9.5). judge_failed by the step of the judgement that failed: period_slot (its period's Slot, the frozen Plan, could not be read), delivery, revision, bindings, inputs (not built, or not whole), activation (could not be read), state_item, effective_time, evaluation (not asked, or no result known), event, record (the point's record could not be formed), verdict (the judge answered a reason or an event the writer does not take) or other (an error naming no step). refused_no_lease by how the lease refused the write: not_held (not held here), confirm_refused (past its deadline, and a confirmation did not move it on) or sink_deferred (too near it for the batch). Each failure has a line, the first of a result and cause in a minute, the rest of that minute counted on its next (stage realtime_early_failed). Every point counted here is judged by its period's Slot as it closes.",
@@ -2027,7 +2037,9 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 		Help: "Periods of realtime Query Groups handed over read PARTIAL, by each reason one of its Plans read it by (016 " +
 			"section 8): over_quota, plan_changed, plan_added, period_closed_by_clock, coverage_gap, decode_failed (a " +
 			"message of its topic that could not be decoded may have held some of its points), phase_not_ok_vm_present, " +
-			"topic_silent_vm_present or crosscheck_failed. A period of several reasons counts " +
+			"topic_silent_vm_present, crosscheck_failed, vm_read_failed (its stream fell short and the aggregate path, " +
+			"read for it, did not answer whole: 016 B13) or salt_switchover (its stream fell short within a salt " +
+			"switchover of its table, the aggregate path not read). A period of several reasons counts " +
 			"once under each; one its group reads PARTIAL counts under the group's reason for all its Plans.",
 	}, []string{"reason"})
 	for _, reason := range realtimeperiod.PeriodPartialReasons() {
@@ -2035,7 +2047,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	}
 	metrics.realtimePoints = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_points_total",
-		Help: "Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), salt_invalid (the point of a group split by salt has no salt, or one outside 0 to 127), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).",
+		Help: "Realtime points by what became of each for a group its topic hands it to, once a group (016 B6 section 4): accepted, late_after_close, replay_skipped, over_quota, not_held or plan_revised as its buckets filed it for the Plans of the group that admitted it; otherwise, for the first Plan reading its metric, not_referenced (no Plan of the group reads its metric; a row of a metric no group on the topic reads is not projected and counts once a group, so a flat plugin row is one count, not one a host), not_owned (its series is another piece's of a split group), salt_invalid (the point of a group split by salt has no salt, or one outside 0 to 127), scope_rejected (its series is outside the space its strategy is scoped to: the space route's filter on its table, as the unified query filters the polled read; judged before the conditions), condition_rejected (its labels pass no condition group of the item), target_rejected (the admission chain the point stream runs turns it away: its monitoring target where facts the point has decide it, or its host's status; a host the CMDB cache does not hold yet is left to the Slot) or dimensions_conflict (two labels of it are one dimension).",
 	}, []string{"outcome"})
 	for _, outcome := range realtimeruntime.PointOutcomes() {
 		metrics.realtimePoints.WithLabelValues(outcome)
@@ -2204,6 +2216,29 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	for _, detail := range realtimeperiod.RefusalDetails() {
 		metrics.realtimeSlotsRefused.WithLabelValues(detail)
 	}
+	metrics.realtimeVMReads = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_vm_reads_total",
+		Help: "Periods of realtime Query Groups read from the aggregation link as they were handed over (016 B13), once a period as it was concluded, by why: trigger=phase_not_ok or topic_silent (the channel not healthy), series_drop (the stream carried fewer series than the group's baseline, the most its last five judged periods were judged on) or take_over (the first period a worker closed after taking the group over, read to seed the baseline); and by what it was judged on: result=vm_judged (the aggregation link held a series the stream did not carry, and the period was judged on the stream's records merged with its points), realtime_kept (it held none the stream did not: the stream's own), vm_absent (it held none: the stream's own, no data when the stream carried none) failed (it did not answer whole: the period read PARTIAL vm_read_failed, or, a take_over read, judged on the stream's own) or switchover_skipped (the period reaches into a salt switchover of its table: not read, the period read PARTIAL salt_switchover). A healthy group whose stream is whole is read for nothing and counts nothing.",
+	}, []string{"trigger", "result"})
+	for _, trigger := range realtimeperiod.VMReadTriggers() {
+		for _, result := range realtimeperiod.VMReadResults() {
+			metrics.realtimeVMReads.WithLabelValues(trigger, result)
+		}
+	}
+	metrics.realtimeVMReadFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_vm_read_failures_total",
+		Help: "Reads of the aggregation link for a realtime period (016 B13) that did not answer whole, each read once, by why: reason=permit_unavailable (no query permit of the process's by the read's deadline, or its queue full: nothing sent), timeout (the read's own deadline - ten seconds, its permit wait included - passed, or the query service answered 504 or 408), unavailable (the request or its body failed in transport, or another error status), rejected (the query service refused the read as written), partial (the answer said it is partial, or not whether), status (the answer named a status in place of series), response_limit (a series, or the answer, past the query client's response limits), retained_refused (holding a series it read was refused by the Slot's retained share or the pool, as a polled series is), malformed (not an answer to the read) or invalid_request (the read could not be asked). A first read short of a permit is read again at the period's start + 150; every other concludes its period, counted in realtime_vm_reads_total as result=failed.",
+	}, []string{"reason"})
+	for _, reason := range realtimeperiod.VMReadFailures() {
+		metrics.realtimeVMReadFailures.WithLabelValues(reason)
+	}
+	metrics.realtimeIdentityChecks = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "realtime_identity_checks_total",
+		Help: "Comparisons of a realtime group's series as the stream carried them and as the aggregation link holds them, named by the identity the group's facts derive, made on every read of the aggregation link that answered whole (016 B14): result=consistent (every series alike, or one side short of series altogether), mismatch_structural (no series alike, every pair differing by the same labels the same way, every series of the side with more carrying them), mismatch (pairs differing by labels short of that shape), incomparable_no_realtime, incomparable_no_vm (a side held no series) or incomparable_leftover (series of both sides left and none pairing), or incomparable_label_sets (the series left of a side in more label-name sets than a comparison pairs by, which bounds its cost). A mismatch is the polled and the realtime read naming one series twice.",
+	}, []string{"result"})
+	for _, result := range realtimeperiod.IdentityResults() {
+		metrics.realtimeIdentityChecks.WithLabelValues(result)
+	}
 	metrics.realtimeCoverageGaps = prometheus.NewCounter(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "realtime_coverage_gaps_total",
 		Help: "Coverage gaps realtime Query Groups carried in as they were taken over: what a catch-up could not read of a partition - data the topic no longer held where it was placed, or the span a failed partition did not reach - kept in the group's progress so a period it overlaps reads PARTIAL (coverage_gap). Each is also a line with the group, partition and span.",
@@ -2246,8 +2281,20 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 			"source could not be shown alive; the entry stays, " +
 			"nothing is sent, the next round asks again), level_not_open (absent series none of whose due levels is " +
 			"the level the alert is at, the lowest open level id: the consumer ends an alert only on its own level, " +
-			"so nothing is sent and the entries are removed). Counted in series or entries, per round. Every outcome " +
-			"exists from start.",
+			"so nothing is sent and the entries are removed); and, of an alert closed because its series is gone, " +
+			"stale_closed (alerts whose close the sink took), source_fallback (entries closed a day past their " +
+			"last point with the source still not shown alive), seeded (alerts open before the index kept them, timed " +
+			"from the round that finds no series of theirs), seen_since (due entries whose series' own State says it " +
+			"reported since: the index was behind; set right, nothing closed), state_unread (due entries held because " +
+			"that State could not be read), across_pieces (due entries a piece of a split strategy holds because " +
+			"another piece may be reading a series of their alert: such an alert is not closed while its strategy is " +
+			"split), record_missing (absent entries of open alerts that alarmd's own record of its open alerts lacks), " +
+			"closed_unrecorded (of the alerts of stale_closed, those that record did not hold as they were closed: it " +
+			"lacked them, or it was not known), " +
+			"retimed (entries timed anew after a round whose word of their alert is missing - this process's first of " +
+			"the Plan, or one the index did not get - the alert seeded or possibly of several series, so that no " +
+			"series' State answers for it). " +
+			"Counted in series or entries, per round. Every outcome exists from start.",
 	}, []string{"outcome"})
 	for _, outcome := range observability.NoDataEndOutcomes {
 		metrics.noDataEnd.WithLabelValues(outcome)
@@ -2303,6 +2350,7 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	metrics.linkdFilterClose = newLinkdFilterCloseCollector()
 	metrics.linkdFilterCloseRequests = newLinkdFilterCloseRequests()
 	metrics.openEpisodeRecord = newOpenEpisodeRecordCollector()
+	metrics.openEpisodeGate = newOpenEpisodeGateCollector()
 	metrics.newOpens = newNewOpensCollector()
 	metrics.frontRefused = newFrontRefusedCollector()
 	metrics.processMemory = newProcessMemoryCollector()
@@ -2495,7 +2543,9 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 			"data and no status; the shape a source that stopped should have, not yet confirmed by a real sample, so not " +
 			"called silent). unsupported: no probe is expressed for this source in this version, and the Level ends as it " +
 			"did before: promql, bkdata, apm, multi_table, data_label, event_sparse (an event source: a quiet event " +
-			"table and a broken one answer the probe alike). Counted per Level per round, so a probe that serves " +
+			"table and a broken one answer the probe alike), realtime (a realtime Query Group's Plan, read from its " +
+			"table's topic: no query to probe with, and a series present in the round is the source alive; a stale " +
+			"close on any unsupported source goes ahead only on a round with a series present). Counted per Level per round, so a probe that serves " +
 			"many Levels counts once for each; probes themselves are source_liveness_check_seconds. A Level held unknown " +
 			"for longer than its bound is on the fleet's SOURCE_UNKNOWN_HELD line. Every cell exists from start.",
 	}, []string{"source_kind", "result", "reason"})
@@ -2778,12 +2828,29 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 	metrics.cmdbIndexReads = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "cmdb_host_index_reads_total",
 		Help: "Refreshes of the CMDB index, by how they read the cache: full, every hash read into a new " +
-			"index; unchanged, the writer's publish time was where the held index has it and the held index " +
-			"was kept without reading the hashes (only for a writer that publishes whole snapshots with a " +
-			"publish time for every hash read, the service instance hash's included, and no second writer); failed, a read that failed and kept the held index.",
+			"index; service_instances, the hosts kept - the writer's publish time for them was where the held index " +
+			"has it, and there is no second writer - and the service instance hash alone read again; unchanged, " +
+			"neither read; failed, a read that failed and kept the held index. A business mapping the last read " +
+			"could not read (cmdb_index_business_mappings) is read again beside any of them. Why each did is " +
+			"cmdb_host_index_read_reasons_total.",
 	}, []string{"result"})
-	for _, result := range []string{"full", "unchanged", "failed"} {
+	for _, result := range cmdbIndexReadResults {
 		metrics.cmdbIndexReads.WithLabelValues(result)
+	}
+	metrics.cmdbIndexReadReasons = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Subsystem: metricSubsystem, Name: "cmdb_host_index_read_reasons_total",
+		Help: "Refreshes of the CMDB index, by why they read what they read, one reason each. Every hash was read " +
+			"for: first, no index was held; published, the writer published the hosts again; no_publish_time, it " +
+			"publishes no time for them; other_writer, another writer's refresh time is there; agents_unreadable, the " +
+			"held index could not read the agent hash; marks_unreadable, the publish times could not be read. The " +
+			"service instance hash alone was read for: service_instances_published, it was published again; " +
+			"service_instances_no_publish_time, it is there, or was, with no publish time, and is read every refresh. " +
+			"Nothing was read for: service_instances_absent, it has no publish time and is not there - where the " +
+			"deployment has service instances, their writer is failing; none, both were published and neither moved. " +
+			"other is a reason this list does not have.",
+	}, []string{"reason"})
+	for _, reason := range cmdbIndexReadReasons {
+		metrics.cmdbIndexReadReasons.WithLabelValues(reason)
 	}
 	// Publish every class from the first scrape, at zero. A class created only
 	// on its first increment is absent until then, and absent and zero read the
@@ -2965,7 +3032,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 	return append(append(m.workflow.collectors(), []prometheus.Collector{
 		m.shortPeriod.completed, m.shortPeriod.duration, m.shortPeriod.lag,
 		m.queryStatus.responses,
-		m.flow.queryDuration, m.flow.answerBytes, m.flow.answerSeries, m.flow.answerRecords, m.flow.answerSeconds, m.flow.answerPhaseSeconds, m.flow.sharedFrameWait, m.flow.queryFailures, m.flow.decisionLag, m.flow.outputRejectedAll, m.flow.pointsDropped, m.flow.requestEnd,
+		m.flow.queryDuration, m.flow.answerBytes, m.flow.answerSeries, m.flow.answerRecords, m.flow.answerSeconds, m.flow.answerPhaseSeconds, m.flow.sharedFrameWait, m.flow.queryFailures, m.flow.decisionLag, m.flow.outputRejectedAll, m.flow.queryRefusals, m.flow.pointsDropped, m.flow.requestEnd,
 		m.queryCodec.responses,
 		m.queryTruncation.truncated,
 		m.queryUnavailable.attributions,
@@ -2986,15 +3053,15 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 		m.queryFailures,
 		m.objectCatalogObjects, m.catalogRenewals, m.objectCatalogRedis, m.objectCatalogManifestBytes, m.objectCatalogWrittenBytes, m.objectReads, m.stateGenerationSkew, m.stateCarry,
 		m.undrainedDrainingQueryGroups, m.drainingCursorPrunedQueryGroups, m.rebalancePlannedMoves, m.shardUnawareReadyReplicas, m.segmentSkipAsked, m.segmentSkipHeld, m.segmentSkipUnawareReplicas, m.rebalanceGap, m.assignmentMoves, m.byteOverloadedWorkers, m.byteMostLoadedShare, m.byteUnreadGroups, m.placementUnfit, m.rebalancePaused, m.controlReadRoundTrips, m.controlReadKeys, m.controlRecordReads, m.controlRecordMismatches, m.controlRecordConflicts, m.controlReadDuration, m.assignmentIndexStaleRounds, m.assignmentIndexWrites, m.assignmentSweeps, m.assignmentSweepScanPages, m.assignmentIndexReads, m.assignmentIndexConfirm, m.assignmentRecordReads, m.scheduleCursorAdvances, m.activationHeldQueryGroups, m.activationHeldAgeSecondsMax,
-		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.sourceStrategiesRemoved, m.sourceDepartedMarkLookups, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
+		m.algorithmEvaluations, m.algorithmInputs, m.levelAbnormal, m.levelOutcomes, m.historyCoverageRejected, m.historyCoverageUnsummarised, m.recoveryBeside, m.recoveryWithheld, m.multiDetectRecoveryHeld, m.realtimePartialUnavailable, m.realtimeEarlyMismatches, m.realtimeEarlyCompared, m.realtimeEarlyPoints, m.realtimeEarlyBatches, m.realtimeEarlyFailures, m.realtimeHolds, m.realtimeChannelReads, m.realtimeEarlySlotReads, m.realtimeLatency, m.realtimeLatencyClockSkews, m.realtimePeriodCloses, m.realtimePartialPeriods, m.realtimePoints, m.realtimeCatchUps, m.realtimeCoverageGaps, m.realtimeRefreshes, m.realtimeSaltWidened, m.realtimeDecodeFallbacks, m.realtimeDecodeFailingTopics, m.realtimeSlotsRefused, m.realtimeVMReads, m.realtimeVMReadFailures, m.realtimeIdentityChecks, m.realtimeRouteSwitches, m.realtimePieceSplits, m.realtimeSaltGroups, m.realtimeSaltHeld, m.realtimeSaltEntered, m.realtimeSaltLeft, m.realtimeSaltAcksWrites, m.realtimeMetricFieldsOmitted, m.realtimeSeriesPlanReads, m.realtimePieceInherited, m.realtimePieceNoDataCross, m.realtimePieceCrossBehind, m.realtimePieceCrossConfirmations, m.saltSwitchoverReads, m.saltSwitchoverRounds, m.sourceStrategiesRemoved, m.sourceDepartedMarkLookups, m.realtimePieceConsumedReads, m.multiDetectUndecided, m.noDataEnd, m.openAlertGate,
 	}...), append(append(append(append(m.redisCalls.collectors(), m.dueIndex.collectors()...), append(append(m.handover.collectors(), m.slotProgress.collectors()...), m.sreActions.actions, m.sreActions.rollouts, m.sreActions.watched, m.sreActions.receipts, m.cliAuth.total, m.cliAuth.rosterApplied)...), append(append(m.controlFacts.collectors(), m.traceExport.collectors()...), m.segmentShadow.collectors()...)...),
-		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
+		m.startupDependencyWaits, m.liveness, m.controlCache, m.dispatchRotation, m.localView, m.viewStream, m.viewClient, m.activeCopy, m.realtimeCrosscheck, m.realtimeInput, m.fleetTracker, m.effectiveTimeRefresh, m.activationRebuild, m.timelineRepair, m.activationSkippedTimelines, m.timelineUnreadableReports, m.activationHeader, m.activationBlocked, m.liveReserve, m.roundMemory, m.stateSeriesHeld, m.targetGroup, m.effectiveClose, m.logLines, m.observerPanics, m.absentClose, m.editClose, m.noDataCloseAPI, m.linkdFilterClose, m.linkdFilterCloseRequests, m.openEpisodeRecord, m.openEpisodeGate, m.newOpens, m.frontRefused, m.processMemory, m.strategyScopeClose, m.targetScopeClose, m.controlSourceRounds, m.apmCarried, m.apmCarriedBytes, m.sourceLivenessChecks, m.sourceLivenessSeconds, m.sourceLivenessDeferred, m.sourceLivenessEvicted, m.sourceLivenessHeldEvicted, m.strategiesReturnedAfterRemoval, m.queryCooldownSaves, m.controlFactsWrites, m.planCarriesReads, m.planSegmentsReads, m.queryCooldownLoads, m.eventBusinessAttribution, m.detectionSnapshots, m.detectionSnapshotStates, m.diagnosticRedisFailures, m.diagnosticRedisDialRetries, m.leaderForward, m.controlSource, m.leaderRound, m.lookback,
 		m.controlSourceRetainedStale, m.controlSourceLastGoodIdentity, m.platformSettings,
 		m.redisPool, m.renewalGate, m.stateCache, m.stateWitness, m.stateRedisReads, m.canonicalEncoding, m.datasetRecordIDs, m.legacyPodCache,
 		m.seriesAdmission, m.cmdbAddressDiffers, m.cmdbPlacedByHostID, m.cmdbIndexHosts, m.cmdbIndexServiceInstances, m.cmdbIndexBusinessMappings, m.cmdbIndexRecordsRefused, m.hostDisableMonitorStates, m.cmdbIndexAge, m.cmdbIndexPublish,
 		m.fleetSnapshotBytes, m.fleetViewSnapshotLoads, m.fleetViewSnapshotBytes,
 		m.fleetSummaryBytes, m.fleetViewSummaryLoads, m.fleetViewSummaryBytes, m.fleetViewOwnedLoads, m.fleetViewOwnedBytes, m.retainedPeakCensusGroups, m.retainedPeakCensusOverflow,
-		m.cmdbIndexDegraded, m.cmdbIndexReads, m.catalogComposition, m.noDataMemoryReads, m.noDataMemoryRenewals,
+		m.cmdbIndexDegraded, m.cmdbIndexReads, m.cmdbIndexReadReasons, m.catalogComposition, m.noDataMemoryReads, m.noDataMemoryRenewals,
 		m.queryFreeCompletions, m.executionEvidenceWrites, m.poolOverReleases, m.outputEventsByWireFormat, m.outputEventsWithoutMessage, m.outputEventsByKind, m.outputEventsRejected, m.outputRejectedStrategyOverflow, m.frozenStateRenewals, m.frozenStateCensus, m.inputSeriesDiscarded)...)
 }
 
@@ -4292,6 +4359,35 @@ func (r *Recorder) ObserveRealtimeSlotRefused(detail string) {
 	r.phaseTwo.realtimeSlotsRefused.WithLabelValues(detail).Inc()
 }
 
+// ObserveRealtimeVMRead counts a realtime period read from the aggregation link as it was concluded, by why and what it
+// was judged on (realtimeperiod's SourceConfig.ObserveVMRead); a trigger or result outside its closed set is not
+// counted.
+func (r *Recorder) ObserveRealtimeVMRead(trigger, result string) {
+	if r == nil || r.phaseTwo.realtimeVMReads == nil || !slices.Contains(realtimeperiod.VMReadTriggers(), trigger) ||
+		!slices.Contains(realtimeperiod.VMReadResults(), result) {
+		return
+	}
+	r.phaseTwo.realtimeVMReads.WithLabelValues(trigger, result).Inc()
+}
+
+// ObserveRealtimeVMReadFailure counts a read of the aggregation link for a realtime period that did not answer whole, by
+// why (realtimeperiod's SourceConfig.ObserveVMReadFailure); a reason outside its closed set is not counted.
+func (r *Recorder) ObserveRealtimeVMReadFailure(reason string) {
+	if r == nil || r.phaseTwo.realtimeVMReadFailures == nil || !slices.Contains(realtimeperiod.VMReadFailures(), reason) {
+		return
+	}
+	r.phaseTwo.realtimeVMReadFailures.WithLabelValues(reason).Inc()
+}
+
+// ObserveRealtimeIdentityCheck counts a comparison of a realtime group's series by what it came to; a result outside
+// the closed set is not counted.
+func (r *Recorder) ObserveRealtimeIdentityCheck(result string) {
+	if r == nil || r.phaseTwo.realtimeIdentityChecks == nil || !slices.Contains(realtimeperiod.IdentityResults(), result) {
+		return
+	}
+	r.phaseTwo.realtimeIdentityChecks.WithLabelValues(result).Inc()
+}
+
 // ObservePieceInherited counts how a piece's Slot that read its sources took
 // them up (worker's Ports.ObservePieceInherited); a kind or result outside
 // its closed set is not counted.
@@ -4493,6 +4589,15 @@ func (r *Recorder) ObserveRealtimeEarlyPoint(result string) {
 		return
 	}
 	r.phaseTwo.realtimeEarlyPoints.WithLabelValues(result).Inc()
+}
+
+// ObserveRealtimeEarlyBatch counts one batch of points the early writer took
+// together (realtimeperiod's EarlyWriterConfig.ObserveBatch).
+func (r *Recorder) ObserveRealtimeEarlyBatch() {
+	if r == nil || r.phaseTwo.realtimeEarlyBatches == nil {
+		return
+	}
+	r.phaseTwo.realtimeEarlyBatches.Inc()
 }
 
 // ObserveRealtimeEarlyMismatches counts the records an event was written

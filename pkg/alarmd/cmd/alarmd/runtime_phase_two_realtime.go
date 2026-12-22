@@ -128,12 +128,20 @@ type phaseTwoRealtimeInputs struct {
 	// Plans resolves a Slot's frozen Plans, the worker's own.
 	Plans access.FrozenPlanSource
 	// Channels reads the strategy cache's channel records; Presence asks the query service whether a table's metrics
-	// have points (the channel crosscheck).
-	Channels  controlplane.RealtimeChannelFieldsReader
-	Presence  realtimecrosscheck.Presence
-	Detect    *detect.Evaluator
-	Admission realtimeruntime.Admission
-	Recorder  *metric.Recorder
+	// have points (the channel crosscheck); Periods reads a realtime period's points from it, where the stream fell
+	// short (016 B13).
+	Channels controlplane.RealtimeChannelFieldsReader
+	Presence realtimecrosscheck.Presence
+	Periods  realtimecrosscheck.PeriodReads
+	// Permits are the process's query permits, the polled source's: a read of a realtime period from the query
+	// service takes one, as every query does (016 B13).
+	Permits access.PhysicalQueryPermitAcquirer
+	// Switchovers are the salt switchovers held, shared with the polled source: a period within one is not read from
+	// the aggregation link. Nil skips none.
+	Switchovers realtimecrosscheck.Switchovers
+	Detect      *detect.Evaluator
+	Admission   realtimeruntime.Admission
+	Recorder    *metric.Recorder
 	// Observer is where the holding lines are written.
 	Observer observability.Observer
 	Now      func() time.Time
@@ -158,6 +166,10 @@ type phaseTwoRealtime struct {
 	periodLines *realtimePeriodLines
 	// earlyFailures counts and writes the early points counted judge_failed or refused_no_lease, by cause.
 	earlyFailures *realtimeEarlyFailureLines
+	// stalls is where the stream falls short of its groups' periods: its lines, and its topics for each fleet publish.
+	stalls *realtimeStalls
+	// identities is where the stream and the aggregation link name a table's series differently (016 B14).
+	identities *realtimeIdentities
 	// early is the early judge as it is shown each realtime Slot's contract, bound as the realtime input starts.
 	early atomic.Pointer[earlyContractsBox]
 	// omitted counts a host basic topic's metric fields left out of the registration, by why.
@@ -201,6 +213,8 @@ func (realtime *phaseTwoRealtime) showEarlyContract(ctx context.Context, contrac
 func (realtime *phaseTwoRealtime) forget(queryGroup execution.QueryGroupIdentity) {
 	realtime.router.Forget(queryGroup)
 	realtime.periodLines.forget(queryGroup)
+	realtime.stalls.forget(queryGroup)
+	realtime.identities.forget(queryGroup)
 	if box := realtime.early.Load(); box != nil {
 		box.judge.Forget(queryGroup)
 	}
@@ -210,10 +224,10 @@ func (realtime *phaseTwoRealtime) forget(queryGroup execution.QueryGroupIdentity
 var errRealtimeUnbound = errors.New("alarmd: the realtime input is not bound to its bundle yet")
 
 func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
-	if in.Polled == nil || in.Plans == nil || in.Channels == nil || in.Presence == nil || in.Detect == nil ||
-		in.Admission == nil || in.Now == nil {
+	if in.Polled == nil || in.Plans == nil || in.Channels == nil || in.Presence == nil || in.Periods == nil || in.Permits == nil ||
+		in.Detect == nil || in.Admission == nil || in.Now == nil {
 		return nil, errors.New("alarmd: the realtime input is built by the polled source, frozen Plans, channel records, " +
-			"presence, detection, admission and a clock")
+			"presence, period reads and their query permits, detection, admission and a clock")
 	}
 	realtime := &phaseTwoRealtime{omitted: in.Recorder.ObserveRealtimeMetricFieldsOmitted}
 	realtime.buckets = realtimeperiod.NewPeriodBuckets(realtimeperiod.BucketsConfig{Now: in.Now,
@@ -293,10 +307,18 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 	}
 	closed := newRealtimePeriodLines(realtimeLines{observer: in.Observer, recorder: in.Recorder, workerID: in.Config.PhaseTwo.Worker.ID})
 	realtime.periodLines = closed
+	realtime.identities = newRealtimeIdentities(realtimeLines{observer: in.Observer, recorder: in.Recorder,
+		workerID: in.Config.PhaseTwo.Worker.ID}, in.Recorder.ObserveRealtimeIdentityCheck)
+	realtime.stalls = newRealtimeStalls(realtimeLines{observer: in.Observer, recorder: in.Recorder, workerID: in.Config.PhaseTwo.Worker.ID}, in.Now)
 	realtime.earlyFailures = newRealtimeEarlyFailureLines(realtimeLines{observer: in.Observer, recorder: in.Recorder,
 		workerID: in.Config.PhaseTwo.Worker.ID}, in.Now)
 	periods, err := realtimeperiod.NewSource(realtime.buckets, realtimeperiod.SourceConfig{Plans: in.Plans, Progress: progress,
 		Access: in.Access, Now: in.Now, Channels: channels, Crosscheck: crosscheck, Holdings: holdings,
+		// A period the stream fell short of is read from the aggregation link and judged on the two together (016 B13);
+		// the crosscheck is the channel's health alone.
+		VMReader: realtimecrosscheck.NewVMReader(in.Periods, in.Switchovers), Permits: in.Permits, Health: crosscheck,
+		ObserveVMRead: in.Recorder.ObserveRealtimeVMRead, ObserveVMReadFailure: in.Recorder.ObserveRealtimeVMReadFailure,
+		ObserveStall: realtime.stalls.observe, ObserveIdentity: realtime.identities.observeCheck,
 		ObserveRefused: func(_ execution.QueryGroupIdentity, detail string) { in.Recorder.ObserveRealtimeSlotRefused(detail) },
 		ObservePeriod: func(facts realtimeperiod.PeriodFacts) {
 			in.Recorder.ObserveRealtimePeriod(facts)
@@ -332,7 +354,8 @@ func (realtime *phaseTwoRealtime) fleetFacts() func() *fleet.RealtimeWorkerFacts
 	if realtime == nil || realtime.runtime == nil || realtime.counts == nil {
 		return nil
 	}
-	return newRealtimeFleetFacts(realtime.runtime.Census, realtime.counts.Snapshot, realtimeperiod.ClockLag).read
+	return newRealtimeFleetFacts(realtime.runtime.Census, realtime.counts.Snapshot, realtimeperiod.ClockLag, realtime.stalls.facts,
+		realtime.identities.facts).read
 }
 
 // decodeFailing reads the topics the runtime reads failing to decode, as the worker's registration names them (016
@@ -447,7 +470,7 @@ func (realtime *phaseTwoRealtime) start(bundle *phaseTwoWorkerBundle, evaluator 
 	realtime.early.Store(&earlyContractsBox{judge: judge})
 	writer, err := realtimeperiod.NewEarlyWriter(realtime.buckets, realtimeperiod.EarlyWriterConfig{Leases: bundle,
 		Judge: judge, Sink: events, Observe: recorder.ObserveRealtimeEarlyPoint, ObserveFailure: realtime.earlyFailures.observe,
-		ObserveLatency: recorder.ObserveRealtimeLatency, Now: bundle.dependencies.Now})
+		ObserveBatch: recorder.ObserveRealtimeEarlyBatch, ObserveLatency: recorder.ObserveRealtimeLatency, Now: bundle.dependencies.Now})
 	if err != nil {
 		return err
 	}

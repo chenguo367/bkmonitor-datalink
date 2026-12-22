@@ -160,7 +160,7 @@ func (o *Own) Acknowledged(events []contract.TriggerEventV1) {
 		case contract.TriggerEventRecovery:
 			switch {
 			case !ok:
-			case recoversAt(event, record.standing):
+			case closesTheAlert(event), recoversAt(event, record.standing):
 				delete(o.opened, m)
 			case record.recoveredAt.IsZero():
 				record.recoveredAt = now

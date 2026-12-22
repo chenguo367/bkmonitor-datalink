@@ -55,6 +55,9 @@ type realtimeInputRound struct {
 	// acks writes the Leader's confirmations to metadata (saltAcks.write), each round whatever the admission: a
 	// table's turning salt off waits on them; nil writes none.
 	acks func(context.Context) error
+	// spaceRoutes reads the space route for the spaces the last build named (016 B15); nil reads none, and every item
+	// of a strategy scoped to a space keeps the filter it was published with.
+	spaceRoutes func(context.Context) controlplane.RealtimeSpaceRoutes
 
 	mu       sync.Mutex
 	channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel
@@ -175,6 +178,9 @@ func (round *realtimeInputRound) read(ctx context.Context) controlplane.Realtime
 	}
 	if round.now != nil {
 		input.Now = round.now()
+	}
+	if round.spaceRoutes != nil {
+		input.SpaceRoutes = round.spaceRoutes(ctx)
 	}
 	return input
 }

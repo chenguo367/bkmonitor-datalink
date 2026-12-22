@@ -62,10 +62,15 @@ func openProductionControlRoleBundle(
 		return nil, err
 	}
 	var ownedClients []redis.UniversalClient
+	// ownedClosers close what was opened for this process and handed back only as its close (openSpaceRoute).
+	var ownedClosers []func() error
 	closeOwned := func() error {
 		var errs []error
 		for _, client := range ownedClients {
 			errs = append(errs, client.Close())
+		}
+		for _, closeOne := range ownedClosers {
+			errs = append(errs, closeOne())
 		}
 		return errors.Join(errs...)
 	}
@@ -133,8 +138,16 @@ func openProductionControlRoleBundle(
 		return nil, err
 	}
 	recorder.SetPlatformSettingsSource(settings.Stats)
+	spaceRoute, closeSpaceRoute, err := openSpaceRoute(ctx, cfg, wait, recorder, sourceConnection, runtimeConnection,
+		redisForCaller(controlClient, redisfailure.CallerSpaceRoute), redisForCaller(runtimeClient, redisfailure.CallerSpaceRoute))
+	if err != nil {
+		return nil, err
+	}
+	if closeSpaceRoute != nil {
+		ownedClosers = append(ownedClosers, closeSpaceRoute)
+	}
 	core, err := openPhaseTwoCoreResources(ctx, cfg, recorder, observer, controlClient, runtimeClient,
-		settings, external.Now, wait, observationMemory, newStrategySource, closeSource)
+		settings, external.Now, wait, observationMemory, newStrategySource, closeSource, spaceRoute)
 	if err != nil {
 		return nil, err
 	}
@@ -160,7 +173,8 @@ func openProductionControlRoleBundle(
 	}
 	ownedClients = append(ownedClients, serviceClient)
 	converter := &legacyoutput.Converter{Store: legacyoutput.RedisSnapshotStore{Client: redisForCaller(serviceClient, redisfailure.CallerLegacyOutput)},
-		SnapshotPrefix: cfg.Kafka.LegacyAdapter.SnapshotPrefix, Now: external.Now, PluginID: cfg.Kafka.LegacyAdapter.PluginID}
+		SnapshotPrefix: cfg.Kafka.LegacyAdapter.SnapshotPrefix, Now: external.Now, PluginID: cfg.Kafka.LegacyAdapter.PluginID,
+		Language: alertLanguage(cfg, nil)}
 	if podConfig := cfg.Kafka.LegacyAdapter.PodCache; podConfig != nil {
 		podClient := redis.NewUniversalClient(productionRedisOptions(podConfig.Connection))
 		podClient.AddHook(recorder.RedisHook("legacy_pod_cache"))
@@ -177,6 +191,7 @@ func openProductionControlRoleBundle(
 	if err != nil {
 		return nil, err
 	}
+	standard.Language = alertLanguage(cfg, nil)
 	if err := events.ConfigureStandardOutput(standard); err != nil {
 		return nil, err
 	}
@@ -373,7 +388,7 @@ func openProductionControlRoleBundle(
 		return nil, err
 	}
 	if route != nil {
-		closeLoop := newAbsentStrategyClose(bundle, core.Reconciler, route)
+		closeLoop := newAbsentStrategyCloseOf(bundle, core, route)
 		closeLoop.documents, _ = core.StrategySource.(controlplane.StrategyDocumentPresence)
 		closeLoop.logger = logger
 		if statement, ok := core.StrategySource.(controlplane.PublicationStatementSource); ok {
@@ -383,7 +398,7 @@ func openProductionControlRoleBundle(
 		recorder.SetEditCloseSource(closeLoop.edits.Stats)
 		absentPage.bind(closeLoop)
 		bundle.dependencies.RunAbsentClose = closeLoop.run
-		recorder.SetAbsentCloseSource(closeLoop.Stats, closeLoop.Rounds, closeLoop.Difference)
+		recorder.SetAbsentCloseSource(closeLoop.Stats, closeLoop.RoundsOf, closeLoop.Difference)
 	}
 	profile, err := phaseTwoRuntimeProfile(cfg, "container_derived", runtime.GOMAXPROCS(0))
 	if err != nil {

@@ -396,10 +396,11 @@ const ReasonRecoveryStatusSetterDefaulted = "RECOVERY_STATUS_SETTER_DEFAULTED"
 
 // ReasonRecoveryDisabledByConfig names a Level whose recovery_config states
 // disable_recovery: its alerts are not recovered - neither on the recovery
-// window nor on no data - and end only by a control-plane close (the
-// strategy deleted or disabled, its target removed, a capability refusal,
-// the effective-time close). The level runs as its owner wrote it; the note
-// says alarmd honours the switch.
+// window nor on no data - and end only by a close (the strategy deleted or
+// disabled, its target removed, a capability refusal, the effective-time
+// close, its series gone past the platform's tolerance - 016 B16 - which the
+// platform's close checker makes whatever the switch). The level runs as its
+// owner wrote it; the note says alarmd honours the switch.
 const ReasonRecoveryDisabledByConfig = "RECOVERY_DISABLED_BY_CONFIG"
 
 // The item fields a strategy cannot be compiled without, each refused under
@@ -569,6 +570,12 @@ type Catalog struct {
 	// reconciler compares it with the last one it published
 	// (RealtimeRouteSwitches).
 	realtimeRoutes map[contract.RealtimeItemKey]bool
+	// realtimeSpaces are the spaces this build's REAL_TIME items of a strategy scoped to a space are scoped to: the
+	// spaces the next round reads the route of (SourceReconciler.RealtimeSpaces).
+	realtimeSpaces map[RealtimeSpaceKey]struct{}
+	// realtimeTables are the names those items read their tables by, under their tenant: what the next round reads
+	// the data labels and the result table details of (SourceReconciler.RealtimeTables).
+	realtimeTables map[RealtimeTableKey]struct{}
 	// pieceSplits are the realtime Query Groups this build split into more
 	// pieces than the last publication had (RealtimePieceSplit).
 	pieceSplits []RealtimePieceSplit
@@ -874,7 +881,22 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 				catalog.realtimeRoutes = make(map[contract.RealtimeItemKey]bool)
 			}
 			catalog.realtimeRoutes[candidate.realtime.key] = route.realtime
+			if !candidate.facts.GlobalBusiness && candidate.facts.SpaceScope != "" {
+				if catalog.realtimeSpaces == nil {
+					catalog.realtimeSpaces = make(map[RealtimeSpaceKey]struct{})
+				}
+				catalog.realtimeSpaces[RealtimeSpaceKey{Tenant: candidate.facts.TenantID, Space: candidate.facts.SpaceScope}] = struct{}{}
+				if candidate.realtime.resultTable != "" {
+					if catalog.realtimeTables == nil {
+						catalog.realtimeTables = make(map[RealtimeTableKey]struct{})
+					}
+					catalog.realtimeTables[RealtimeTableKey{Tenant: candidate.facts.TenantID, Name: candidate.realtime.resultTable}] = struct{}{}
+				}
+			}
 			if route.realtime {
+				if route.scopeNarrowed != "" {
+					notes = append(notes, realtimeScopeNarrowedNote(source.SourceID, route.scopeNarrowed))
+				}
 				// Split into the pieces the round decided for its group, each
 				// piece a Query Group of its own (016 B9 section 4).
 				base, count, partitions, held, err := pieces.of(route.facts)
@@ -981,7 +1003,8 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 		schedules := make([]execution.FrozenPlanSchedule, len(group.Plans))
 		for i, plan := range group.Plans {
 			identities[i] = plan.Identity
-			schedules[i] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec}
+			schedules[i] = execution.FrozenPlanSchedule{Identity: plan.Identity, ScheduleRevision: plan.ScheduleRevision, Spec: plan.ScheduleSpec,
+				Shard: plan.Shard}
 		}
 		digest, err := contract.DeriveCanonicalDigestV2("alarmd-query-group-membership-v1", identities)
 		if err != nil {

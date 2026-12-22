@@ -1001,10 +1001,7 @@ func shortPeriodCohort(schedule execution.FrozenQueryGroupSchedule, slot executi
 // effect, and the Query Group would never catch up. Replays run under the
 // lease alone, as they always have.
 func declaredContentScope(segment execution.ScheduleSegmentFact) string {
-	if segment.End != nil {
-		return ""
-	}
-	return string(segment.ObjectDigest)
+	return segment.DeclaredContentScope()
 }
 
 // projectionContentScope is declaredContentScope for a Slot rebuilt from

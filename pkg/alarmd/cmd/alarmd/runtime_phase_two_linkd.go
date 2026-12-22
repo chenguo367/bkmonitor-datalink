@@ -10,6 +10,7 @@
 package main
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"time"
@@ -119,12 +120,40 @@ type openAlertCopyPort struct {
 	// record hears what each acknowledged batch opened and ended, as the
 	// copy judges it (openepisodes); nil without the link's control plane.
 	record *openepisodes.Writer
+	// episodes is the record as a round's stale closes read it
+	// (execution.OpenEpisodeWord); nil without the link's control plane, and
+	// every round tracks every series.
+	episodes *openepisodes.Gate
 	// opens counts each strategy's opens in the hour, as the copy judges
 	// them (newopens); nil in tests that need only the copy.
 	opens *newopens.Counter
 	// handover hears which strategies each Query Group's Slots evaluate, to
 	// hand own's alerts of them over with the Query Group; nil beside a copy.
 	handover *productionHandoverLedger
+}
+
+// OpenEpisodes is the record's word on the strategy's open episodes
+// (execution.OpenEpisodeWord): not known without the gate.
+func (port openAlertCopyPort) OpenEpisodes(tenantID, strategyID string) (map[string]struct{}, bool) {
+	return port.episodes.Word(openepisodes.Key{TenantID: tenantID, StrategyID: strategyID})
+}
+
+// ForgetEpisodes takes episodes the consumer's set judged not open out of the
+// record (execution.OpenEpisodeForgetter).
+func (port openAlertCopyPort) ForgetEpisodes(tenantID, strategyID string, fingerprints []string) {
+	port.episodes.Forget(openepisodes.Key{TenantID: tenantID, StrategyID: strategyID}, fingerprints...)
+}
+
+// EpisodeDetail is what the link holds of an open episode, as the gate read
+// it (execution.OpenEpisodeDetails).
+func (port openAlertCopyPort) EpisodeDetail(tenantID, strategyID, fingerprint string) (map[string]json.RawMessage, string, bool) {
+	detail, ok := port.episodes.Detail(openepisodes.Key{TenantID: tenantID, StrategyID: strategyID}, fingerprint)
+	return detail.Dimensions, detail.BusinessID, ok
+}
+
+// WantEpisodeDetails asks the gate to read open episodes' details.
+func (port openAlertCopyPort) WantEpisodeDetails(tenantID, strategyID string, fingerprints []string) {
+	port.episodes.WantDetails(openepisodes.Key{TenantID: tenantID, StrategyID: strategyID}, fingerprints...)
 }
 
 // Linked says whether a link stands behind the copy (execution.OpenAlertLink).
@@ -152,6 +181,13 @@ func (port openAlertCopyPort) TrackPlans(qg execution.QueryGroupIdentity, plans 
 	}
 	port.copy.Track(keys...)
 	port.own.Track(keys...)
+	if port.episodes != nil {
+		episodeKeys := make([]openepisodes.Key, 0, len(keys))
+		for _, key := range keys {
+			episodeKeys = append(episodeKeys, openepisodes.Key{TenantID: key.TenantID, StrategyID: key.StrategyID})
+		}
+		port.episodes.Track(episodeKeys...)
+	}
 	port.handover.notePlans(qg, keys)
 	if port.registerOwned != nil {
 		port.registerOwned(qg, plans)

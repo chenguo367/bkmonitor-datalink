@@ -555,6 +555,12 @@ var AlwaysReportedNoted = []string{
 	ReasonRealtimeRuleRefused,
 	ReasonRealtimeChannelPending,
 	ReasonRealtimeChannelMissing,
+	ReasonRealtimeSpaceRouteUnread,
+	ReasonRealtimeSpaceTableAbsent,
+	ReasonRealtimeSpaceFilterUnsupported,
+	ReasonRealtimeSpaceTablesUndecided,
+	// "No REAL_TIME item here had its space filter narrowed over no-data groups it cannot decide" (016 B15 section 8).
+	ReasonRealtimeScopeNarrowedNoDataUndecided,
 	// "No realtime Query Group here waits for a ready worker to be split
 	// further" (016 B9 section 11, 3c).
 	ReasonPieceSplitHeld,

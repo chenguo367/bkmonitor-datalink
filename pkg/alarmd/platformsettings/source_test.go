@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/i18n"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/redistest"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/testwait"
 )
@@ -69,10 +70,12 @@ func TestRedisSourceReadsPlatformDomainSettings(t *testing.T) {
 		root + "{system}:base_config.domains.strategy.bkdata_cmdb_level_tables": `["system.cpu_summary"]`,
 		diskKey: `["tmpfs"]`,
 		root + "{tenant-a}:base_config.metadata.host_disable_monitor_states": `["other-tenant"]`,
+		root + "{system}:base_config.domains.kac.i18n.default_language":      `"en"`,
 	})
 	want := Settings{HostDisableMonitorStates: []string{"maintenance"}, IsAccessBKData: true,
 		BKDataCMDBLevelTables: []string{"system.cpu_summary"}, FileSystemTypeIgnore: []string{"tmpfs"},
-		NoDataTrackingHorizonSeconds: DefaultNoDataTrackingHorizonSeconds, NoDataTrackingHorizonSource: HorizonSourceDefault}
+		NoDataTrackingHorizonSeconds: DefaultNoDataTrackingHorizonSeconds, NoDataTrackingHorizonSource: HorizonSourceDefault,
+		DefaultLanguage: i18n.English}
 	if got := cache.Current(); !reflect.DeepEqual(got, want) || cache.Stats().Mode != ModeAuthoritative {
 		t.Fatalf("published settings = %+v (%s), want %+v", got, cache.Stats().Mode, want)
 	}

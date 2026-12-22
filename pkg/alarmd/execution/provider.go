@@ -336,6 +336,18 @@ const (
 	RejectionClassQueryTooLong = "QUERY_TOO_LONG"
 )
 
+// What a refused query is counted by beside the classes above: a refusal
+// whose body no rule knows, HTTP_<status> on its line, and one the provider
+// answered as a status code in a whole answer, whose code is on its line.
+const (
+	RefusalUnrecognized = "UNRECOGNIZED"
+	RefusalAnswerStatus = "ANSWER_STATUS"
+)
+
+// QueryRefusals is the closed list a refused query is counted under.
+var QueryRefusals = []string{RejectionClassVMSampleLimit, RejectionClassPromQLParse, RejectionClassInvalidQuery, RejectionClassQueryTooLong,
+	RefusalAnswerStatus, RefusalUnrecognized}
+
 type ProviderRejection struct {
 	Class   string `json:"class"`
 	TraceID string `json:"trace_id,omitempty"`

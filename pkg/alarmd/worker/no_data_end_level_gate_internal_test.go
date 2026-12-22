@@ -61,8 +61,9 @@ func TestAnAbsentSeriesEndGoesOnlyForTheLevelTheAlertIsAt(t *testing.T) {
 			coordinator := &SlotExecutionCoordinator{ports: Ports{Events: sink, OpenAlerts: copy}}
 			request := execution.SlotExecutionRequest{Operation: execution.OperationNormal}
 			request.Contract.Slot.EvaluationTime = execution.EvaluationTime(now)
-			sent, held, failed := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
-				map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}})
+			sends := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
+				map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}}, nil)
+			sent, held, failed := sends.sent, sends.held, sends.failed
 			if failed != 0 {
 				t.Fatalf("failed %d", failed)
 			}

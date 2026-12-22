@@ -62,10 +62,10 @@ func TestThereIsNoSilentInTheFirstVersion(t *testing.T) {
 }
 
 // The reasons are closed and the same everywhere they are read: five for an
-// unknown source, six for an unsupported one.
+// unknown source, seven for an unsupported one.
 func TestTheReasonSetsAreClosed(t *testing.T) {
 	unknown := []sourceliveness.Reason{"status", "partial", "timeout", "error", "empty_without_status"}
-	unsupported := []sourceliveness.Reason{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse"}
+	unsupported := []sourceliveness.Reason{"promql", "bkdata", "apm", "multi_table", "data_label", "event_sparse", "realtime"}
 	for _, test := range []struct {
 		got, want []sourceliveness.Reason
 	}{{sourceliveness.UnknownReasons, unknown}, {sourceliveness.UnsupportedReasons, unsupported}} {

@@ -58,6 +58,10 @@ type phaseTwoCoreResources struct {
 	// alerts (decision-024): the runtime-state store workers read them from.
 	// Nil for a process without the control role.
 	NoDataCloses *state.ExecutionStore
+	// AbsentCloseWake is the source's word to the absent close that a round
+	// took a strategy out on the writer's departure mark: the control runtime
+	// sends it, the absent close's loop takes it (absentCloseWake).
+	AbsentCloseWake absentCloseWake
 }
 
 // executionStoreOptions is what a deployment's configuration gives an
@@ -116,6 +120,7 @@ func logNoDataGroupBound(logger *observability.Logger, cfg config.Config) {
 func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder *metric.Recorder, observer observability.Observer,
 	controlClient, runtimeClient redis.UniversalClient, platformSettings *platformsettings.Cache, now func() time.Time,
 	wait startupWaiter, observationMemory *memoryline.Line, newStrategySource productionStrategySourceFactory, closeControl func() error,
+	spaceRoute spaceRouteReader,
 ) (*phaseTwoCoreResources, error) {
 	compiler, err := newPlanCompiler(cfg)
 	if err != nil {
@@ -377,6 +382,9 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 			return salt.input(ctx, workers, channels, now())
 		}
 		realtimeInput.now = now
+		realtimeInput.spaceRoutes = func(ctx context.Context) controlplane.RealtimeSpaceRoutes {
+			return spaceRoute.read(ctx, reconciler.RealtimeSpaces(), reconciler.RealtimeTables())
+		}
 		if err := reconciler.ConfigureRealtimeInput(realtimeInput.read); err != nil {
 			return nil, err
 		}
@@ -486,6 +494,7 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 	// timeline for.
 	timelineRepairs := &controlplane.TimelineRepairRequests{}
 	activator.WithTimelineRepairs(timelineRepairs)
+	absentWake := newAbsentCloseWake()
 	control, err := newProductionPhaseTwoControl(productionPhaseTwoControlDependencies{
 		Roles:            cfg.EffectiveRoles(),
 		ControlCandidate: candidacy == ownership.ControlCandidacyFallback,
@@ -496,6 +505,7 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		Now:      now, MaxReplayAge: cfg.PhaseTwo.Scheduler.MaxReplayAge.Duration(),
 		SaltSwitchovers: saltSwitchovers,
 		Close:           closeControl,
+		WakeAbsentClose: absentWake.departed,
 	})
 	if err != nil {
 		return nil, err
@@ -519,5 +529,6 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 		ExecutionStore:    executionStore,
 		StrategySource:    strategySource,
 		NoDataCloses:      noDataCloses,
+		AbsentCloseWake:   absentWake,
 	}, nil
 }

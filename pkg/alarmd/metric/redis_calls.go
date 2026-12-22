@@ -38,7 +38,7 @@ import (
 // series nobody notices. The values match the pool metrics so command load and
 // connection load join on the same label.
 var redisClientNames = map[string]struct{}{
-	"source": {}, "runtime": {}, "cmdb": {}, "dynamic_config": {}, "target_group": {}, "legacy_output": {}, "legacy_pod_cache": {}, "diagnostics": {},
+	"source": {}, "runtime": {}, "cmdb": {}, "dynamic_config": {}, "space_route": {}, "target_group": {}, "legacy_output": {}, "legacy_pod_cache": {}, "diagnostics": {},
 	"linkd": {},
 }
 

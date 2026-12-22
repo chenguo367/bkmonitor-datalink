@@ -220,6 +220,8 @@ func TestTargetGroupAndDynamicConfigUseConfiguredKeys(t *testing.T) {
 			value = "false"
 		case platformsettings.FieldNoDataTrackingHorizonSeconds:
 			value = "86400"
+		case platformsettings.FieldDefaultLanguage:
+			value = `"en"`
 		}
 		_ = client.Set(ctx, platformsettings.ConfigKey(prefix, platformsettings.Tenant, field.DBKey()), value, 0).Err()
 	}
@@ -230,7 +232,8 @@ func TestTargetGroupAndDynamicConfigUseConfiguredKeys(t *testing.T) {
 	}
 	log.assertBounded(t)
 	text = encoded(t, r)
-	if !strings.Contains(text, `"publication_present":true`) || !strings.Contains(text, `"value":false`) || !strings.Contains(text, `"value":86400`) {
+	if !strings.Contains(text, `"publication_present":true`) || !strings.Contains(text, `"value":false`) || !strings.Contains(text, `"value":86400`) ||
+		!strings.Contains(text, `"value":"en"`) {
 		t.Fatal(text)
 	}
 	// A field is shown invalid exactly when the runtime refuses it: the

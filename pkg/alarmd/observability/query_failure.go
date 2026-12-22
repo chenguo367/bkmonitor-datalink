@@ -406,6 +406,9 @@ type PhysicalQueryAnswer struct {
 	// frame reader, a frame parsed, for the Slot to take it, and the Slot for
 	// the next frame. Zero for any other answer.
 	FrameWaitConsumer, FrameWaitReader time.Duration
+	// Refusal is what a rejected query was refused for
+	// (execution.QueryRefusals), "" for any other outcome.
+	Refusal string
 }
 
 // How a physical query ended, closed. A timeout is split by whose deadline

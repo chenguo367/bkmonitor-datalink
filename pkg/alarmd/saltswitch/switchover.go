@@ -110,6 +110,11 @@ type Window struct {
 	Applied bool
 }
 
+// Covers says the window and [start, end] share a second.
+func (window Window) Covers(start, end int64) bool {
+	return window.covers(start, end)
+}
+
 // covers says the window and [start, end] share a second.
 func (window Window) covers(start, end int64) bool {
 	to := window.To

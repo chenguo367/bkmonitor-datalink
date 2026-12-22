@@ -17,6 +17,7 @@ import (
 	"sort"
 	"unsafe"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/admission"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/nodata"
@@ -211,7 +212,9 @@ type segmentedNoDataRound struct {
 	// read (nodata.HistoryHostCandidate).
 	history bool
 	hosts   execution.HostBusiness
-	absent  map[[sha256.Size]byte]string
+	// scope is the Plan's space filter (noDataScopeOf); a group out of it is named as a host of another business is.
+	scope  *admission.RealtimeScope
+	absent map[[sha256.Size]byte]string
 	// extra is what the round holds beside its delta - the absent names and
 	// the absence starts - and charged what it has reserved for both,
 	// against the share.
@@ -304,7 +307,7 @@ func (stream *streamedExecution) decideNoDataRound(
 		return noDataRound{}, outputFailed(err)
 	}
 	reading := &segmentedNoDataRound{stream: stream, due: due, identity: identity, source: identity, header: snapshot,
-		round: round, view: view, version: version, emit: emit}
+		round: round, view: view, version: version, emit: emit, scope: noDataScopeOf(due)}
 	if carried, carriedFrom := stream.noDataCarried[identity]; carriedFrom {
 		reading.source, reading.header = carried.Identity, carried
 	}
@@ -499,6 +502,10 @@ func (reading *segmentedNoDataRound) takePage(ctx context.Context, groups []exec
 // round resolved from the memory before judging it (resolveNoDataHosts), here
 // resolved group by group as the memory is read.
 func (reading *segmentedNoDataRound) resolveHost(group execution.NoDataGroupMemory) {
+	if outOfScope(reading.scope, group.GroupKey) {
+		reading.round.MarkOutOfBusiness(group.GroupKey)
+		return
+	}
 	if !reading.history || group.LastSeen == 0 {
 		return
 	}

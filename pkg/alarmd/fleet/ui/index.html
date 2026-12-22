@@ -915,6 +915,8 @@ var DEGRADATION = {
   ACTIVATION_TIMELINE_UNREPAIRED: '激活里有 QG 的时间轴不见了或解不开，修复一直没成功、超过设计允许的时间：其余 QG 照常检测，这些 QG 保留在激活里但一个计划都不执行；是哪些 QG、为什么、多久见说明，时间轴恢复后自行消失',
   REALTIME_LAGGING: '副本的实时输入读者落后超过时钟兜底的时限（ClockLag，60 秒），连续 3 次上报：这期间它持有的 QG 每个周期都按时钟关、读成 PARTIAL；落后多少、最落后的分区见说明，追上后自行消失',
   REALTIME_HOLD_REFUSED: '副本上有实时 QG 的持有连续 3 次上报都被拒：这些 QG 的实时 Slot 按拒绝原因直接读成不可用（实时输入或其集群没配置、冻结的 Plan 持有不了）；是哪些 QG、什么原因见说明，配置补上或 QG 不再读实时后自行消失',
+  REALTIME_STALLED: '副本上有实时 QG 的输入流现在缺数（整条断流或部分卡住）：这些周期改按汇聚链路（VM）判，VM 也答不全的周期读成 PARTIAL；是哪些 topic、几个 QG、从什么时候开始、最近 10 分钟按 VM 判了几个周期、几个没判见说明，输入恢复后自行消失',
+  REALTIME_IDENTITY_MISMATCH: '副本确认有表的序列在实时输入和汇聚链路（VM）里身份不一样：一边多带了另一边没有的标签，同一条序列走轮询和走实时会是两个身份（换路由时告警换身份重开，断流按 VM 判时会多投一份）；是哪些表、哪一边多、多了哪些标签见说明，存储或清洗那边标签对齐后自行消失',
 };
 
 // What each line owes past its sentence, per check and held to the Go list:
@@ -1016,7 +1018,7 @@ var NEXT = {
   SERIES_CHURNING:       '交策略侧：序列活不过检测窗口，通常是聚合维度太细',
   NEW_ALERTS_BURST:      '交策略负责人：去掉或收敛行上点名的维度（请求名、ID 这类取值没有上限的维度不宜作告警分组）；alarmd 不限流也不关闭这些告警，已开的由策略负责人处理',
   SERIES_SPARSER_THAN_WINDOW: '不用处理：告警照常触发，恢复按已落定的空缺算作无异常、与 Python 一致；策略侧若想要完整窗口（NORMAL），把检测周期或窗口调到不短于序列的上报间隔',
-  PLAN_UNEVALUABLE:      '交策略侧：按现在的定义算不了，改策略；分组为 VM_SAMPLE_LIMIT 时，是单次查询要读的样本超过存储上限：策略负责人缩小查询，多条策略同时出现时先请存储负责人核对上限；原因码为 DETECT_INTERVAL_STORAGE_NOT_SLIDING 时，是该指标的存储不支持按检测周期滑动，请去掉检测周期；原因码为 QUERY_NAMED_OUTPUT_DUPLICATE_KEY 时，是命名输出有一项在同一时刻同一组标签下有两个点，请把各输出聚合到检测输出的标签；原因码为 RESOURCE_SHARE_EXCEEDED 或 QG_BUDGET_SHARE_EXCEEDED 时，是这个对象单个 Slot 自己的留存就超过单对象份额（副本留存池的四分之三），等待和扩副本都不会让它装下，需要拆分策略（缩小分组或拆成多条）；拆分前这个对象的每个 Slot 都按缺口跳过，不出恢复也不判无数据',
+  PLAN_UNEVALUABLE:      '交策略侧：按现在的定义算不了，改策略；分组为 VM_SAMPLE_LIMIT 时，是单次查询要读的样本超过存储上限：策略负责人加过滤条件，减少查询命中的序列，多条策略同时出现时先请存储负责人核对上限；原因码为 DETECT_INTERVAL_STORAGE_NOT_SLIDING 时，是该指标的存储不支持按检测周期滑动，请去掉检测周期；原因码为 QUERY_NAMED_OUTPUT_DUPLICATE_KEY 时，是命名输出有一项在同一时刻同一组标签下有两个点，请把各输出聚合到检测输出的标签；原因码为 RESOURCE_SHARE_EXCEEDED 或 QG_BUDGET_SHARE_EXCEEDED 时，是这个对象单个 Slot 自己的留存就超过单对象份额（副本留存池的四分之三），等待和扩副本都不会让它装下，需要拆分策略（缩小分组或拆成多条）；拆分前这个对象的每个 Slot 都按缺口跳过，不出恢复也不判无数据',
   QUERY_TARGET_MISSING:  '按策略核引用的表与字段是否真不存在（对元数据）：是就改策略或接入数据，不是就是查询构造或元数据问题回 alarmd；已降级的对象修好后会自动重试',
   READ_BEFORE_COMPLETE: '交策略负责人把策略的 time_delay 改到对象行的建议值（或更大）；这是整窗读早，服务会按确认到齐的样本自动推后首读，当前等待见 read_hold_ms；自动等待已达上限仍读早时需调整策略。改完新配置发布后，下一次抽样仍读早会继续留在这一行',
   READ_HELD: '交策略负责人把策略的 time_delay 改到对象行的建议值（或更大）。不改也照常检测，只是首读一直比 time_delay 写的晚',
@@ -3457,6 +3459,7 @@ var ENDPOINT = {
   cmdb_cache: 'CMDB 主机缓存（平台写、alarmd 读）',
   dynamic_config: '平台动态配置（平台写、alarmd 读）',
   target_group: '目标分组成员缓存（平台写、alarmd 读）',
+  space_route: '空间路由（平台写、alarmd 编译实时项时读）',
   query_backend: '查询后端（unify-query）',
   output_kafka: '告警输出 Kafka（topic 在前缀列）',
   compat_output_redis: '兼容输出用的服务 Redis（策略快照）'

@@ -183,8 +183,8 @@ func strategyRefusal(facts controlplane.StrategyPlanFacts, found bool) string {
 
 func planOf(facts controlplane.StrategyPlanFacts) editclose.Plan {
 	return editclose.Plan{Revision: facts.Revision, DimensionFields: facts.DimensionFields, DynamicDimensions: facts.DynamicDimensions,
-		RecordFields: facts.RecordDimensionFields,
-		Levels:       facts.Levels, LevelsWhole: facts.LevelsWhole,
+		RecordFields: facts.RecordDimensionFields, DynamicDimensionsExclude: facts.DynamicDimensionsExclude,
+		Levels: facts.Levels, LevelsWhole: facts.LevelsWhole,
 		NoData: facts.NoData, NoDataDimensions: facts.NoDataAggDimension, NoDataSuspended: facts.NoDataSuspended,
 		Facts: facts.StrategyFacts}
 }

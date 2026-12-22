@@ -84,6 +84,8 @@ type lifecycleStrategy struct {
 	// disableRecovery writes every level's recovery_config.disable_recovery
 	// as true.
 	disableRecovery bool
+	// checkWindow is every level's trigger_config.check_window; zero is 1.
+	checkWindow int
 	// global makes it a global business strategy (is_global_strategy).
 	global bool
 }
@@ -325,7 +327,7 @@ func (fixture *lifecycleFixture) install(strategy lifecycleStrategy) {
 		item["no_data_config"] = section
 	}
 	for _, detect := range document["detects"].([]any) {
-		detect.(map[string]any)["trigger_config"].(map[string]any)["check_window"] = 1
+		detect.(map[string]any)["trigger_config"].(map[string]any)["check_window"] = max(1, strategy.checkWindow)
 		if strategy.statusSetter != "" {
 			detect.(map[string]any)["recovery_config"].(map[string]any)["status_setter"] = strategy.statusSetter
 		}
@@ -706,6 +708,20 @@ func (fixture *lifecycleFixture) publishOpenAlert(dedupeMD5 string) {
 	fixture.published = append(fixture.published, dedupeMD5)
 }
 
+// publishOpenAlertOf makes one alert active in the link as alarmd's own event opened it there: its strategy version
+// label and its dimensions, which a backfill of alarmd's record and a seeded entry read (016 B16 section 7).
+func (fixture *lifecycleFixture) publishOpenAlertOf(dedupeMD5, version string, dimensions map[string]any) {
+	fixture.t.Helper()
+	meta, err := json.Marshal(map[string]any{"strategy_version": version, "dimensions": dimensions})
+	if err != nil {
+		fixture.t.Fatal(err)
+	}
+	if err := fixture.redis.HSet(context.Background(), lifecycleLinkPrefix+":meta", dedupeMD5, meta).Err(); err != nil {
+		fixture.t.Fatal(err)
+	}
+	fixture.publishOpenAlert(dedupeMD5)
+}
+
 // withdrawOpenAlert ends one alert in the link, as a close by hand does: the
 // search no longer finds it.
 func (fixture *lifecycleFixture) withdrawOpenAlert(dedupeMD5 string) {
@@ -920,8 +936,21 @@ func lifecycleLinkSearch(ctx context.Context, client *redis.Client, tenant strin
 			if !allowed("fingerprint", fingerprint) {
 				continue
 			}
-			items = append(items, map[string]any{"alert_id": "alert-" + fingerprint, "bk_tenant_id": tenant, "event_source_id": "built_in_bk",
-				"fingerprint": fingerprint, "status": "active", "severity": "warning", "labels": map[string]any{"strategy_id": strategy}})
+			item := map[string]any{"alert_id": "alert-" + fingerprint, "bk_tenant_id": tenant, "event_source_id": "built_in_bk",
+				"fingerprint": fingerprint, "status": "active", "severity": "warning", "labels": map[string]any{"strategy_id": strategy}}
+			// An alert published with what alarmd's own events carry (publishOpenAlertOf): its strategy version
+			// and dimensions.
+			if raw, err := client.HGet(ctx, lifecycleLinkPrefix+":meta", fingerprint).Result(); err == nil {
+				var meta struct {
+					Version    string         `json:"strategy_version"`
+					Dimensions map[string]any `json:"dimensions"`
+				}
+				if json.Unmarshal([]byte(raw), &meta) == nil {
+					item["labels"].(map[string]any)["strategy_version"] = meta.Version
+					item["dimensions"] = meta.Dimensions
+				}
+			}
+			items = append(items, item)
 		}
 	}
 	return items

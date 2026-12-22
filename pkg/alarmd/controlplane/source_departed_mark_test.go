@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/absentalerts"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 )
 
@@ -449,6 +450,36 @@ func TestUnderTheWritersStatementAnAbsenceReadsNoMark(t *testing.T) {
 	if calls := harness.calls.take(); len(calls) != 0 {
 		t.Fatalf("commands on the marks under the writer's statement = %v, want none", calls)
 	}
+	// The production shape the absent close is woken on: the round's one removal is the writer's, the observation it
+	// stands on carries the statement - so the absent close's round over it is not refused - and the fast path,
+	// reading the mark the Catalog did not, closes 1002 on that observation.
+	if !rounds[0].Removals[0].ByWriter() {
+		t.Fatalf("the removal under the statement %+v is not the writer's: it would not wake the absent close", rounds[0].Removals[0])
+	}
+	observed, ok := harness.reconciler.ObservedSnapshot()
+	if !ok || !observed.HoldsLastGood {
+		t.Fatalf("the observation the removal stands on = %+v, %v, want it under the writer's statement", observed, ok)
+	}
+	marks, _, err := harness.legacy.DepartedMarks(harness.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mark, found := marks["1002"]
+	if !found {
+		t.Fatalf("marks %+v, want 1002's", marks)
+	}
+	key := absentalerts.Key{TenantID: mark.TenantID, StrategyID: "1002"}
+	round := absentalerts.Round{LinkRead: true, RosterComplete: true, Roster: map[absentalerts.Key]int{key: 1},
+		SnapshotStrategies: map[absentalerts.Key]struct{}{}, SnapshotUsable: true, SnapshotObservation: observed.Observation,
+		WriterHoldsLastGood: observed.HoldsLastGood, Now: harness.clock,
+		Marks: map[string]absentalerts.Mark{"1002": {TenantID: mark.TenantID, State: mark.State, Revision: mark.Revision}}}
+	for _, entry := range observed.Strategies {
+		round.SnapshotStrategies[absentalerts.Key{TenantID: entry.TenantID, StrategyID: entry.StrategyID}] = struct{}{}
+	}
+	if result := absentalerts.Departed(round, absentalerts.Bounds{MaxCloseStrategies: 8}); result.Refusal != absentalerts.RefusalNone ||
+		len(result.Close) != 1 || result.Close[0].Key != key || result.Close[0].Mark.State != "disabled" {
+		t.Fatalf("the fast path on the observation under the statement = %+v, want 1002 closed as disabled", result)
+	}
 }
 
 // The marks cost nothing while nothing is absent: the deployment that needs
@@ -771,6 +802,9 @@ func TestAMarkFromAWriterThatLeavesNoRoundCompletionServesTheGrace(t *testing.T)
 	}
 	if !reflect.DeepEqual(endRounds[0].Removals, []controlplane.StrategyRemoval{{StrategyID: "1002", Cause: controlplane.RemovalCauseGraceExpired}}) {
 		t.Fatalf("removals at the grace's end = %+v, want 1002 for its grace", endRounds[0].Removals)
+	}
+	if endRounds[0].Removals[0].ByWriter() {
+		t.Fatalf("a removal at the grace's end %+v reads as the writer's: it would wake the absent close", endRounds[0].Removals[0])
 	}
 }
 

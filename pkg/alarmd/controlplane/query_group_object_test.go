@@ -313,8 +313,14 @@ func TestPublishedPlanFieldsAreEachPlacedInOneDigest(t *testing.T) {
 			// removals is which strategies the build took out and what took
 			// each out, for the round to count: what it says is the
 			// Dispositions' REMOVED records, and nothing persists it.
+			// realtimeSpaces is which spaces the build's REAL_TIME items are
+			// scoped to, and realtimeTables the names they read their tables
+			// by, for the next round to read the route and the data labels
+			// of: what each read gives is in the Plans' scopes, which are
+			// digested, and nothing persists them.
 			neither: []string{"ObservationID", "SnapshotRevision", "Dispositions", "RetainedStaleRevisions", "LastGoodIdentityChanged",
-				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits", "saltModes", "removals"},
+				"Retention", "ObjectRetention", "GlobalStrategies", "realtimeMissingAt", "realtimeRoutes", "pieceSplits", "saltModes", "removals",
+				"realtimeSpaces", "realtimeTables"},
 		},
 		reflect.TypeOf(controlplane.QueryGroup{}): {
 			execution: []string{"Identity", "QueryPlan", "MembershipDigest", "ScheduleRevision"},

@@ -447,7 +447,8 @@ func (c *Copy) queue(m member) bool {
 // severe of them or leaves none open; one whose open Levels the copy does
 // not know (after a restart, or a series it learned of by a search) keeps
 // the episode, the direction the record may err in, which a close that
-// settles prunes.
+// settles prunes. A close at every Level (closesTheAlert) ends it whatever
+// the copy knows of its Levels.
 func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.TriggerEventV1 {
 	if c == nil || len(events) == 0 {
 		return nil
@@ -480,6 +481,13 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 			}
 			delete(c.queued, m)
 		case contract.TriggerEventRecovery:
+			if closesTheAlert(event) {
+				// Closed at every Level, whichever are open: the episode is
+				// over, known to this process or not.
+				c.forget(m)
+				changed = append(changed, event)
+				continue
+			}
 			if levels == nil {
 				// Which Levels are open is not known: the episode stays.
 				continue
@@ -493,6 +501,16 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 		}
 	}
 	return changed
+}
+
+// closesTheAlert is whether a RECOVERY closes its alert at every Level: the
+// close of an alert whose series is gone (016 B16), which the link takes
+// whatever Level the alert is at.
+func closesTheAlert(event contract.TriggerEventV1) bool {
+	return slices.ContainsFunc(event.LevelResults, func(result contract.LevelResultV1) bool {
+		return result.Result == contract.LevelResultRecovery &&
+			result.DecisionWindow.Recovery.EndedBy == contract.RecoveryEndedBySeriesAbsent
+	})
 }
 
 // OpenLevels is the Levels of the series' own send still open

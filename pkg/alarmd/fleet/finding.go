@@ -423,13 +423,22 @@ const gapRestoredWithoutCause = "RESTORED_WITHOUT_CAUSE"
 // The window words themselves never reach here: checkOf reads them through
 // windowCheck first, which decides every guarded shape. And a CONFIG_DRIFT
 // on a round whose revisions actually moved is this round's own drift, not
-// a carried one, however the window is guarded.
+// a carried one, however the window is guarded; nor is a query failure this
+// round met itself.
 func guardHeld(anomaly Anomaly) (held bool, line bool) {
 	coverage := anomaly.Coverage
 	if coverage == nil || coverage.Levels == 0 || coverage.Guarded == 0 || anomaly.CauseReason == "" {
 		return false, false
 	}
 	if anomaly.CauseReason == "CONFIG_DRIFT" && anomaly.ConfigChanged {
+		return false, false
+	}
+	// So is a guard whose reason is the query failure of this very round: a
+	// history read refused every round raises the guard again every round,
+	// and the window never fills because of it. Read as a window waiting to
+	// fill, strategies whose week-old read the storage refused for hours sat
+	// under SERIES_SPARSE, sent to the data owner for points nobody lost.
+	if anomaly.Failure != nil && anomaly.Failure.Code == anomaly.CauseReason && failureThisRound(anomaly) {
 		return false, false
 	}
 	if coverage.Short == 0 {

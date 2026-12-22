@@ -1469,6 +1469,11 @@ type EvaluationRequest struct {
 	// OpenAlerts is the consumer's open alert set the recovery gate asks. The worker passes it on every request; nil is a caller with no
 	// gate and is counted as such, see OpenAlertGateCounts.NotConfigured.
 	OpenAlerts contract.OpenAlertSet
+	// AbsenceHeld is the fingerprints of the alerts the Plan's no-data end index holds a stale close's entry of, as the
+	// Slot read it. A series of one of them is said to the index every round it reports, whatever alarmd's record of
+	// its open episodes says (OpenEpisodeWord): the record saves work and may miss an episode, and a round that skipped
+	// a reporting series would leave the entry its alert's absence is timed from standing. Nil where it holds none.
+	AbsenceHeld map[string]struct{}
 }
 
 type StateMutation struct {

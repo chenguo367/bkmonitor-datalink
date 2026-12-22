@@ -197,9 +197,12 @@ const (
 	EndpointCMDBCache     = "cmdb_cache"
 	EndpointDynamicConfig = "dynamic_config"
 	EndpointTargetGroup   = "target_group"
-	EndpointOutputKafka   = "output_kafka"
-	EndpointQueryBackend  = "query_backend"
-	EndpointCompatOutput  = "compat_output_redis"
+	// EndpointSpaceRoute is the space route the Control Leader reads a realtime item's space filter from (016 B15):
+	// its last success and failure are its connection's, which on a client of its own is that read's alone.
+	EndpointSpaceRoute   = "space_route"
+	EndpointOutputKafka  = "output_kafka"
+	EndpointQueryBackend = "query_backend"
+	EndpointCompatOutput = "compat_output_redis"
 )
 
 // EndpointRoles is the closed list, in the order the page shows them: the
@@ -207,5 +210,5 @@ const (
 // consumer's, then where its work goes and where its queries go.
 var EndpointRoles = []string{
 	EndpointStateRedis, EndpointStrategyCache, EndpointCMDBCache, EndpointDynamicConfig, EndpointTargetGroup,
-	EndpointQueryBackend, EndpointOutputKafka, EndpointCompatOutput,
+	EndpointSpaceRoute, EndpointQueryBackend, EndpointOutputKafka, EndpointCompatOutput,
 }

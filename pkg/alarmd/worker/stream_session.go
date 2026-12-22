@@ -289,7 +289,13 @@ type slotStream struct {
 	// noDataEndCarries is the entries each Plan's index took this Slot from
 	// the generation its activation carries it from.
 	noDataEndCarries map[execution.PlanIdentity]noDataEndCarry
-	effective        map[execution.ConsumerRef]strategy.EffectiveTimeFact
+	// noDataEndsUntaken is the Plans whose end index this Slot could not take up from their sources
+	// (carryPieceNoDataEnds): they consume no source this round (sourcesFact), and take them up next round.
+	noDataEndsUntaken map[execution.PlanIdentity]bool
+	// absenceHeld is, per Plan, the alerts its no-data end index as read holds a stale close's entry of
+	// (execution.EvaluationRequest.AbsenceHeld): set once the indexes are loaded, before any series is evaluated.
+	absenceHeld map[execution.PlanIdentity]map[string]struct{}
+	effective   map[execution.ConsumerRef]strategy.EffectiveTimeFact
 	// evaluated is the Slot's results: every Plan merged, its disposition,
 	// gap statements and coverage, without what a window holds of it
 	// (sliceWindow.results). It and summary change only under mergeMu.

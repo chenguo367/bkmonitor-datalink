@@ -42,7 +42,7 @@ const (
 	// the six the strategy page offers (contract.RealtimeConditionMethods).
 	ReasonRealtimeConditionUnsupported = "REALTIME_CONDITION_UNSUPPORTED"
 	// ReasonRealtimeConditionInvalid: a regular-expression condition whose
-	// values do not compile as the whole-string match it is judged by.
+	// values do not compile as the match it is judged by.
 	ReasonRealtimeConditionInvalid = "REALTIME_CONDITION_INVALID"
 	// ReasonRealtimeShapeUnsupported: functions, an expression over the query,
 	// more than one query config, or aggregation dimensions.
@@ -89,7 +89,8 @@ func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
 		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported, ReasonRealtimeRuleRefused,
-		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing}
+		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing, ReasonRealtimeSpaceRouteUnread, ReasonRealtimeSpaceTableAbsent,
+		ReasonRealtimeSpaceFilterUnsupported, ReasonRealtimeSpaceTablesUndecided}
 }
 
 // RealtimeChannelMissingAfter is how long after its strategy's update an item
@@ -192,9 +193,16 @@ type RealtimeInput struct {
 	// switchovers and readings are judged at, one for the key and the Catalog alike.
 	Salt RealtimeSaltInput
 	Now  time.Time
+	// SpaceRoutes is the round's read of the space route, for the spaces the last build's REAL_TIME items of a
+	// strategy scoped to a space named (SourceReconciler.RealtimeSpaces): the filter each such item reads under
+	// (016 B15).
+	SpaceRoutes RealtimeSpaceRoutes
 
 	// pieces is the round's decision, made before its key (decided).
 	pieces realtimePieces
+	// publishedScopes is the filter each item read in process was last published with (decided): what it keeps
+	// reading under while the route is not read for it.
+	publishedScopes map[contract.RealtimeItemKey][][]contract.RealtimeConditionV2
 }
 
 // readsInProcess is whether the input may read an item in process at all:
@@ -213,6 +221,7 @@ func (input RealtimeInput) decided(lastGood *PublishedSnapshot) (RealtimeInput, 
 		return RealtimeInput{}, err
 	}
 	input.pieces = pieces
+	input.publishedScopes = publishedRealtimeScopes(lastGood)
 	return input, nil
 }
 
@@ -414,6 +423,9 @@ type realtimeRoute struct {
 	reason    string
 	detail    string
 	missingAt time.Time
+	// scopeNarrowed is a filter this round introduces or narrows on a Plan whose no-data groups it cannot decide
+	// (realtimeScopeNarrowedNote), empty otherwise: the table it is on.
+	scopeNarrowed string
 }
 
 // route decides candidate's item for this round. polledFacts are its polled
@@ -467,9 +479,25 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	if err != nil {
 		return realtimeRoute{}, err
 	}
+	// The space's filter on the table, as the unified query puts it on the polled read (016 B15): one this round
+	// cannot have is a polled read.
+	space := RealtimeSpaceKey{Tenant: polledFacts.TenantID, Space: polledFacts.SpaceScope}
+	scope := input.scopeOf(candidate, space, polledFacts.GlobalBusiness)
+	if scope.reason != "" {
+		return realtimeRoute{reason: scope.reason, detail: scope.detail}, nil
+	}
+	plan, err := withRealtimeScope(candidate.plan, scope.scope)
+	if err != nil {
+		return realtimeRoute{}, err
+	}
+	route := realtimeRoute{realtime: true, plan: plan, facts: facts}
+	previous, published := input.publishedScopes[candidate.key]
+	if realtimeScopeNarrows(previous, published, scope.scope) && !realtimeScopeDecidesNoData(plan, scope.scope) {
+		route.scopeNarrowed = candidate.resultTable
+	}
 	// The Plan carries no query facts of its own: a threshold compiles no
 	// data requirement, so its Query Group's facts are the only input it has.
-	return realtimeRoute{realtime: true, plan: candidate.plan, facts: facts}, nil
+	return route, nil
 }
 
 // realtimeFieldLacking is the workers of reports whose topic's schemas do not read field as a metric: each worker
@@ -583,7 +611,7 @@ func (input RealtimeInput) key() string {
 	if err != nil {
 		digest = "undigestable:" + err.Error()
 	}
-	return input.Admission.key() + ":" + digest + ":" + input.pieces.key()
+	return input.Admission.key() + ":" + digest + ":" + input.pieces.key() + ":" + input.SpaceRoutes.key()
 }
 
 // earliestOf is the earlier of two moments, a zero one standing for none.

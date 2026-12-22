@@ -16,6 +16,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/strategy"
 )
 
 // The strategy drawer: one strategy as the admin page opens it. Its
@@ -281,6 +282,7 @@ func comparisonWords(config StrategyPlanConfig) []string {
 func expectedItemOf(config StrategyPlanConfig) ExpectedItem {
 	item := ExpectedItem{Interval: intervalWord(config.Schedule.IntervalSeconds), DataSource: sourceWord(config.Query.SourceSemantics),
 		DataUnit: dataUnitWord(config), Comparison: comparisonWords(config), Algorithms: []string{}, Recovery: []string{}, NoData: "不检测无数据", Target: targetWord(config.Target), EffectiveTime: "全天生效"}
+	signal := signalOf(config.Query.SourceSemantics)
 	for _, level := range config.Levels {
 		names := make([]string, 0, len(level.Algorithms))
 		for _, algorithm := range level.Algorithms {
@@ -298,7 +300,11 @@ func expectedItemOf(config StrategyPlanConfig) ExpectedItem {
 			joiner = " 或 "
 		}
 		item.Algorithms = append(item.Algorithms, levelWord(level.LevelID)+"："+strings.Join(names, joiner))
-		item.Recovery = append(item.Recovery, levelWord(level.LevelID)+"："+recoveryWord(level.Recovery, level.Trigger, config.Schedule.IntervalSeconds, level.ZeroCountIsNoObservation))
+		word := recoveryWord(level.Recovery, level.Trigger, config.Schedule.IntervalSeconds, level.ZeroCountIsNoObservation)
+		if stale := staleCloseWord(level, signal, config.Schedule.IntervalSeconds); stale != "" && word != "未知" {
+			word += "；" + stale
+		}
+		item.Recovery = append(item.Recovery, levelWord(level.LevelID)+"："+word)
 	}
 	if config.NoData != nil {
 		item.NoData = fmt.Sprintf("连续 %d 个周期无数据时告警（%s）", config.NoData.Continuous, levelWord(config.NoData.Level))
@@ -366,6 +372,59 @@ func periodsDuration(periods, intervalSeconds int64) string {
 		return fmt.Sprintf("（约 %d 分钟）", seconds/60)
 	}
 	return fmt.Sprintf("（约 %d 秒）", seconds)
+}
+
+// signalOf is the signal type the Plan's sources are of (contract.SignalTypeForDataTypes over the data type half of
+// each source semantics, "source/data_type"); a Plan naming none reads the legacy time series.
+func signalOf(semantics []string) string {
+	if len(semantics) == 0 {
+		semantics = []string{controlplane.LegacyTimeSeriesSemantics}
+	}
+	labels := make([]string, 0, len(semantics))
+	for _, semantic := range semantics {
+		_, label, _ := strings.Cut(semantic, "/")
+		labels = append(labels, label)
+	}
+	return contract.SignalTypeForDataTypes(labels)
+}
+
+// staleCloseWord is how long a level's series is gone before its alert is closed (016 B16): the span the worker
+// closes it after, as this strategy's windows and period make it (strategy.StaleCloseSpanSeconds), whatever its
+// recovery is set to - the platform's close checker closes an expired alert whatever the recovery says. Nothing for a
+// level written to end on no data, which its own words say, for an event strategy, and where a window or the period
+// is not known.
+func staleCloseWord(level StrategyLevelConfig, signal string, intervalSeconds int64) string {
+	recovery, trigger := level.Recovery, level.Trigger
+	if recovery.MissingData == contract.RecoveryMissingDataEvaluateAsZero || trigger.WindowSize == nil || intervalSeconds <= 0 {
+		return ""
+	}
+	step := intervalSeconds
+	if trigger.StepSeconds != nil && *trigger.StepSeconds > 0 {
+		step = int64(*trigger.StepSeconds)
+	}
+	windows := int64(0)
+	if recovery.ConsecutiveWindows != nil {
+		windows = int64(*recovery.ConsecutiveWindows)
+	}
+	span := strategy.StaleCloseSpanSeconds(signal, int64(*trigger.WindowSize), windows, step)
+	if span <= 0 {
+		return ""
+	}
+	return "序列不再上报满 " + durationWord(span) + "关闭告警"
+}
+
+// durationWord is a span in the largest whole unit it is, "5 天", "50 分钟".
+func durationWord(seconds int64) string {
+	switch {
+	case seconds%86400 == 0:
+		return fmt.Sprintf("%d 天", seconds/86400)
+	case seconds%3600 == 0:
+		return fmt.Sprintf("%d 小时", seconds/3600)
+	case seconds%60 == 0:
+		return fmt.Sprintf("%d 分钟", seconds/60)
+	default:
+		return fmt.Sprintf("%d 秒", seconds)
+	}
 }
 
 func intervalWord(seconds int64) string {
