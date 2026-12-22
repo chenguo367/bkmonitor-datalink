@@ -637,7 +637,7 @@ func historyFirstWorld() int64 {
 
 func TestWhatIsDecidedFromSettledPointsIsWhatTheHistoryReadBackDecides(t *testing.T) {
 	var mu sync.Mutex
-	decided, served := 0, 0
+	played, decided, served := 0, 0, 0
 	t.Run("worlds", func(t *testing.T) {
 		for seed := historyFirstWorld(); seed < historyFirstWorld()+historyWorlds(); seed++ {
 			t.Run(strconv.FormatInt(seed, 10), func(t *testing.T) {
@@ -664,6 +664,7 @@ func TestWhatIsDecidedFromSettledPointsIsWhatTheHistoryReadBackDecides(t *testin
 				}
 				mu.Lock()
 				defer mu.Unlock()
+				played++
 				served += settled.points[historystore.PointServed]
 				for round := range maps.Keys(settled.raised) {
 					decided += settled.raised[round]
@@ -671,6 +672,9 @@ func TestWhatIsDecidedFromSettledPointsIsWhatTheHistoryReadBackDecides(t *testin
 			})
 		}
 	})
+	if !t.Failed() && played == 0 {
+		t.Skip("no world was played: each was skipped for want of a Redis")
+	}
 	if !t.Failed() && (served == 0 || decided == 0) {
 		t.Fatalf("%d points served and %d alerts raised over all worlds: the case holds the store to nothing", served, decided)
 	}
