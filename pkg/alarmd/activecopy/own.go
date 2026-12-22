@@ -61,15 +61,18 @@ var Gates = []string{GateOwn, GateCopy}
 // the record goes: the bound the self-maintained index (openalerts
 // indexGate, PolicySelfMaintain, with no Console) put on every alert.
 //
-// A strategy tracked again after untrackedGap starts from nothing, as the
-// Copy does: another owner may have opened or closed its alerts meanwhile.
+// Nothing is let go of because a strategy went untracked for a while, as the
+// Copy lets go: there is no link to ask again, so its open alerts would hold
+// their RECOVERYs for good, and one another owner ended meanwhile costs one
+// RECOVERY the consumer takes for an orphan.
 // At MaxEntries the alert whose grace runs goes first, then the one sent
 // longest ago.
 type Own struct {
-	now     func() time.Time
-	mu      sync.Mutex
-	opened  map[member]ownRecord
-	tracked map[StrategyKey]time.Time
+	now    func() time.Time
+	mu     sync.Mutex
+	opened map[member]ownRecord
+	// tracked is how often each strategy is evaluated, for graceOver.
+	tracked map[StrategyKey]Tracking
 	// pruned is when Track last let the expired records go: at most once a
 	// minute, not once a Slot.
 	pruned time.Time
@@ -79,7 +82,8 @@ type Own struct {
 // RECOVERY after the broker took the first one that did not carry its
 // standing level: the rounds of the grace give the standing level's
 // RECOVERY its turn. The self-maintained index's grace, its calibration
-// interval.
+// interval; a strategy evaluated less often is given untrackedPeriods of its
+// periods (graceOver).
 const RecoveredGrace = 30 * time.Minute
 
 type ownRecord struct {
@@ -103,7 +107,13 @@ func NewOwn(now func() time.Time) *Own {
 	if now == nil {
 		now = time.Now
 	}
-	return &Own{now: now, opened: map[member]ownRecord{}, tracked: map[StrategyKey]time.Time{}}
+	return &Own{now: now, opened: map[member]ownRecord{}, tracked: map[StrategyKey]Tracking{}}
+}
+
+// graceOver says the alert's grace, if one runs, is over. Called with the
+// lock held.
+func (o *Own) graceOver(key StrategyKey, record ownRecord, now time.Time) bool {
+	return !record.recoveredAt.IsZero() && now.Sub(record.recoveredAt) > max(RecoveredGrace, untrackedPeriods*o.tracked[key].period)
 }
 
 // Contains is the recovery gate's question (contract.OpenAlertSet).
@@ -119,7 +129,7 @@ func (o *Own) Contains(tenantID, strategyID, fingerprint string) bool {
 	if !ok {
 		return false
 	}
-	if !record.recoveredAt.IsZero() && now.Sub(record.recoveredAt) > RecoveredGrace {
+	if o.graceOver(m.key, record, now) {
 		delete(o.opened, m)
 		return false
 	}
@@ -191,33 +201,25 @@ func recoversAt(event contract.TriggerEventV1, standing standingLevel) bool {
 	return false
 }
 
-// Track notes the strategies this process evaluates; see Own.
-func (o *Own) Track(keys ...StrategyKey) {
+// Track notes strategies this process evaluates, every period; see Own.
+func (o *Own) Track(period time.Duration, keys ...StrategyKey) {
 	if o == nil {
 		return
 	}
 	now := o.now()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	var dropped map[StrategyKey]bool
 	for _, key := range keys {
-		if last, ok := o.tracked[key]; ok && now.Sub(last) > untrackedGap {
-			if dropped == nil {
-				dropped = map[StrategyKey]bool{}
-			}
-			dropped[key] = true
-		}
-		o.tracked[key] = now
+		o.tracked[key] = o.tracked[key].Again(period, now)
 	}
-	expire := now.Sub(o.pruned) >= time.Minute
-	if dropped == nil && !expire {
+	if now.Sub(o.pruned) < time.Minute {
 		return
 	}
-	if expire {
-		o.pruned = now
-	}
+	o.pruned = now
 	for m, record := range o.opened {
-		if dropped[m.key] || (expire && !record.recoveredAt.IsZero() && now.Sub(record.recoveredAt) > RecoveredGrace) {
+		// A strategy just taken over is not timed before its first round here
+		// says how often it is evaluated.
+		if _, tracked := o.tracked[m.key]; tracked && o.graceOver(m.key, record, now) {
 			delete(o.opened, m)
 		}
 	}
@@ -240,7 +242,7 @@ func (o *Own) evictStalestLocked(now time.Time) {
 	var at ownRecord
 	found := false
 	for m, record := range o.opened {
-		if !record.recoveredAt.IsZero() && now.Sub(record.recoveredAt) > RecoveredGrace {
+		if o.graceOver(m.key, record, now) {
 			delete(o.opened, m)
 			return
 		}
@@ -306,9 +308,7 @@ func (o *Own) Export(keys []StrategyKey) []OwnRecord {
 
 // Import takes the alerts the previous owner of a Query Group handed over:
 // each joins the record as if this process had sent it, unless the record
-// holds one sent later; and their strategies count as tracked now, so the
-// next Track does not take them for strategies tracked again after
-// untrackedGap and let them go. Says how many it took.
+// holds one sent later. Says how many it took.
 func (o *Own) Import(records []OwnRecord) int {
 	if o == nil || len(records) == 0 {
 		return 0
@@ -329,14 +329,12 @@ func (o *Own) Import(records []OwnRecord) int {
 			record.recoveredAt = time.UnixMilli(imported.RecoveredAtMs)
 		}
 		if held, ok := o.opened[m]; ok && !held.lastSent.Before(record.lastSent) {
-			o.tracked[key] = now
 			continue
 		}
 		if _, ok := o.opened[m]; !ok && len(o.opened) >= MaxEntries {
 			o.evictStalestLocked(now)
 		}
 		o.opened[m] = record
-		o.tracked[key] = now
 		taken++
 	}
 	return taken

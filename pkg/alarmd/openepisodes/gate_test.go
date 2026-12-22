@@ -84,7 +84,7 @@ func gateFixture(t *testing.T, link *pagedLink) (*openepisodes.Gate, *openepisod
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate.Track(gateKey)
+	gate.Track(time.Minute, gateKey)
 	return gate, store, client, clk
 }
 
@@ -197,7 +197,7 @@ func TestOnlyAStrategyThatAsksTheLinkTakesAPlaceInThePass(t *testing.T) {
 		return openepisodes.Key{TenantID: "tenant-a", StrategyID: name + strconv.Itoa(n)}
 	}
 	for n := range ready - 1 {
-		gate.Track(key("9", n))
+		gate.Track(time.Minute, key("9", n))
 	}
 	passAt(gate, clk, 0)
 	if got := gate.Stats()[openepisodes.GateBackfillWaiting]; got != ready {
@@ -205,7 +205,7 @@ func TestOnlyAStrategyThatAsksTheLinkTakesAPlaceInThePass(t *testing.T) {
 	}
 	// Strategies ordered before the ready ones: one half new, one half held by another process.
 	for n := range waiting {
-		gate.Track(key("1", n))
+		gate.Track(time.Minute, key("1", n))
 		if n%2 == 0 {
 			if err := client.Set(context.Background(), store.KeyOf(key("1", n))+":backfill", "worker-2", time.Hour).Err(); err != nil {
 				t.Fatal(err)
@@ -284,5 +284,54 @@ func TestTheDetailsARoundWantsAreReadOnTheNextPass(t *testing.T) {
 	gate.Forget(gateKey, fp(1))
 	if _, ok := gate.Detail(gateKey, fp(1)); ok {
 		t.Fatal("a detail kept past its episode's forgetting")
+	}
+}
+
+// A strategy evaluated every hour is read between its rounds like any other: the round finds the word the passes since
+// the last one read, and the details it wanted then. Dropped ten minutes after each round, both were gone at every one.
+func TestTheWordOfAStrategyOfALongPeriodIsThereAtItsNextRound(t *testing.T) {
+	link := &pagedLink{pages: [][]linkdmanage.Alert{{linkAlert("fp-1", "3")}}}
+	gate, _, _, clk := gateFixture(t, link)
+	gate.Track(time.Hour, gateKey)
+	hour := func() {
+		for minute := 0; minute < 60; minute++ {
+			passAt(gate, clk, time.Minute)
+		}
+		gate.Track(time.Hour, gateKey)
+	}
+	hour()
+	if open, known := gate.Word(gateKey); !known || len(open) != 1 {
+		t.Fatalf("an hour after the first round the word is %v known %t, want the link's one alert", open, known)
+	}
+	gate.WantDetails(gateKey, "fp-1")
+	hour()
+	if _, read := gate.Detail(gateKey, "fp-1"); !read {
+		t.Fatal("the details wanted in one round are not there for the next")
+	}
+}
+
+// More strategies than a pass reads take turns, the one read longest ago first: every record of three passes' worth
+// is reached by the third, though all of them are due at each.
+func TestTheStrategiesReadLongestAgoAreReadFirst(t *testing.T) {
+	gate, store, _, clk := gateFixture(t, &pagedLink{})
+	keys := []openepisodes.Key{gateKey}
+	for id := 1000; len(keys) < 3*openepisodes.GateReadsPerPass; id++ {
+		keys = append(keys, openepisodes.Key{TenantID: "tenant-a", StrategyID: strconv.Itoa(id)})
+	}
+	for pass := 0; pass < 3; pass++ {
+		gate.Track(time.Minute, keys...)
+		passAt(gate, clk, openepisodes.GateReadEvery)
+	}
+	missed := 0
+	for _, key := range keys {
+		// The first read of a strategy with no record starts it.
+		if record, err := store.Load(context.Background(), key); err != nil {
+			t.Fatal(err)
+		} else if !record.Exists {
+			missed++
+		}
+	}
+	if missed > 0 {
+		t.Fatalf("%d of %d strategies not read in three passes", missed, len(keys))
 	}
 }

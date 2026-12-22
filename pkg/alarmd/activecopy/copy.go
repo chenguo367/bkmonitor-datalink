@@ -38,6 +38,14 @@
 // (alert-search.md "搜索可见性受现有 ES refresh 周期影响"), so one miss right
 // after the alert opened is not "not open", and the no-data end, which
 // deletes its record on "not open", is only ever answered not-open on two.
+//
+// The next question may come an hour or a day after the one an answer was
+// asked for - a strategy evaluated every hour, a series with a point now and
+// then - so an answer that an alert is open answers past its life too: the
+// question it answers then has the link asked again, for the next one.
+// Gone at the end of its life, an answer to a question asked less often than
+// that was never there for the next one: asked again, held again, and the
+// alert never recovered.
 package activecopy
 
 import (
@@ -47,6 +55,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,22 +82,32 @@ const (
 	// passTimeout bounds one pass; what it did not reach waits for the
 	// next.
 	passTimeout = 8 * time.Second
-	// HitLife is how long a search hit answers. Past it the gate holds and
-	// the no-data end does not judge until a new search.
+	// HitLife is the life of a search hit: past it the next question has the
+	// fingerprint asked again.
 	HitLife = 5 * time.Minute
-	// MissLife is how long a judged miss answers; past it the fingerprint
-	// is asked again. It bounds how long an alert opened elsewhere - by
-	// another owner around a handover - is held.
+	// MissLife is the life of a miss. It bounds how long an alert opened
+	// elsewhere - by another owner around a handover - is held.
 	MissLife = time.Hour
 	// MissMinAge is how long a run of misses must last before it is the
 	// link's word: several of the store's refresh periods.
 	MissMinAge = 2 * time.Minute
-	// OwnLife is how long a send of this process answers without a search.
+	// OwnLife is the life of a send of this process.
 	OwnLife = 24 * time.Hour
+	// HitWaits is how long a hit waits for the next question:
+	// untrackedPeriods of the longest period a strategy may have, a day. The
+	// points of a series evaluated every minute may be as far apart.
+	HitWaits = untrackedPeriods * 24 * time.Hour
 	// untrackedGap is how long a strategy may go without being tracked
 	// before what the copy knows of it is dropped: another owner may have
-	// opened or closed its alerts meanwhile.
-	untrackedGap = 10 * time.Minute
+	// opened or closed its alerts meanwhile. One evaluated less often is
+	// given untrackedPeriods of its periods (UntrackedAfter).
+	untrackedGap     = 10 * time.Minute
+	untrackedPeriods = 4
+	// HeldReportEvery is how often the recoveries held past their round are
+	// told (Options.Held), while there are any.
+	HeldReportEvery = 10 * time.Minute
+	// MaxHeldSamples bounds the held recoveries named in one reading.
+	MaxHeldSamples = 8
 	// MaxEntries bounds the fingerprints the copy knows and has queued.
 	MaxEntries = 1 << 20
 	// UnsupportedRetryMin and UnsupportedRetryMax bound the wait before the
@@ -99,6 +118,13 @@ const (
 	UnsupportedRetryMin = time.Minute
 	UnsupportedRetryMax = 10 * time.Minute
 )
+
+// UntrackedAfter is how long a strategy evaluated every period may go
+// untracked before it is taken for one another owner held meanwhile: two
+// rounds lost in a row, and the third late, are still this owner's.
+func UntrackedAfter(period time.Duration) time.Duration {
+	return max(untrackedGap, untrackedPeriods*period)
+}
 
 // Answer is how a lookup was answered. Closed: a metric label.
 type Answer string
@@ -180,6 +206,9 @@ type Options struct {
 	// Refused is told once each time the link starts refusing the
 	// credential (401, 403), until a search is answered again.
 	Refused func(error)
+	// Held is told the recoveries held past the round the gate means to
+	// hold, every HeldReportEvery while there are any.
+	Held func(HeldRecoveries)
 }
 
 // StrategyKey names one strategy.
@@ -210,6 +239,75 @@ type word struct {
 	// ABNORMAL results this process acknowledged, removed by RECOVERY ones.
 	// Nil is not known - a word from a search, or one from before a restart.
 	levels []uint32
+	// recoveredAt is when the broker took a RECOVERY of the alert a search
+	// found, zero for none.
+	recoveredAt time.Time
+}
+
+// life is how long a word is current; past it the next question has the
+// fingerprint asked again.
+func (w word) life() time.Duration {
+	switch w.kind {
+	case kindOwnSent:
+		return OwnLife
+	case kindHit:
+		return HitLife
+	}
+	return MissLife
+}
+
+// stands says the word on m still answers. A hit waits HitWaits, but once a
+// RECOVERY of its alert was taken no more than its life: that alert is over,
+// or open at another Level, which the link is asked. The others wait for
+// their life, or for the next rounds of a strategy evaluated less often: there
+// is a miss of every series asked about, and a send of every event that opened
+// an alert nothing ends, and a longer wait would keep them all.
+func (c *Copy) stands(m member, w word, now time.Time) bool {
+	waits := HitWaits
+	switch {
+	case w.kind != kindHit:
+		waits = max(w.life(), untrackedPeriods*c.tracked[m.key].period)
+	case !w.recoveredAt.IsZero():
+		waits = w.life()
+	}
+	return now.Sub(w.at) <= waits
+}
+
+// judgedMiss is a miss that is the link's word: its run lasted MissMinAge.
+func (w word) judgedMiss() bool {
+	return w.kind == kindMiss && w.at.Sub(w.firstMiss) >= MissMinAge
+}
+
+// Tracking is when a strategy was last tracked, and how often it is evaluated:
+// the longest period of its items', each of which tracks it by its own.
+type Tracking struct {
+	at, longestAt time.Time
+	period        time.Duration
+}
+
+// Again is the tracking of the strategy once an item of it evaluated every
+// period is evaluated now.
+func (t Tracking) Again(period time.Duration, now time.Time) Tracking {
+	if period >= t.period || now.Sub(t.longestAt) > UntrackedAfter(t.period) {
+		t.period, t.longestAt = period, now
+	}
+	t.at = now
+	return t
+}
+
+// Gone says the strategy went untracked for UntrackedAfter.
+func (t Tracking) Gone(now time.Time) bool { return now.Sub(t.at) > UntrackedAfter(t.period) }
+
+// heldRecovery is a RECOVERY the gate holds for want of the link's answer:
+// kept until one passes, an ABNORMAL or a close of the series is sent, a
+// search finds no alert of it, or its strategy is evaluated here no more. It
+// is kept apart from the words, so that an answer lost before it was used
+// still shows as a recovery held, and since when.
+type heldRecovery struct {
+	since, last time.Time
+	rounds      int
+	// open is set once a search found its alert active.
+	open bool
 }
 
 // Copy is the copy. Its lookups are memory only.
@@ -222,8 +320,11 @@ type Copy struct {
 	// current or not: a screen, never an answer.
 	open    map[StrategyKey]int
 	queued  map[member]struct{}
-	tracked map[StrategyKey]time.Time
-	batch   int
+	tracked map[StrategyKey]Tracking
+	held    map[member]heldRecovery
+	// heldTold is when Options.Held was last told.
+	heldTold time.Time
+	batch    int
 	// unsupported is set while the link answers it cannot search: from its
 	// first such answer to the next search it answers. retryAt is when the
 	// copy asks again, retryWait the wait that set it.
@@ -247,8 +348,8 @@ func New(options Options) (*Copy, error) {
 	if options.Now == nil {
 		options.Now = time.Now
 	}
-	return &Copy{options: options, words: map[member]word{}, open: map[StrategyKey]int{}, queued: map[member]struct{}{}, tracked: map[StrategyKey]time.Time{},
-		batch: BatchSize, answers: map[Answer]uint64{}, outcomes: map[string]uint64{}}, nil
+	return &Copy{options: options, words: map[member]word{}, open: map[StrategyKey]int{}, queued: map[member]struct{}{}, tracked: map[StrategyKey]Tracking{},
+		held: map[member]heldRecovery{}, batch: BatchSize, answers: map[Answer]uint64{}, outcomes: map[string]uint64{}}, nil
 }
 
 // Linked says a link stands behind the copy (execution.OpenAlertLink).
@@ -261,11 +362,34 @@ func (c *Copy) Contains(tenantID, strategyID, fingerprint string) bool {
 		return false
 	}
 	m := member{key: StrategyKey{TenantID: tenantID, StrategyID: strategyID}, fingerprint: fingerprint}
+	now := c.options.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	answer, open := c.lookup(m, c.options.Now())
+	answer, open := c.lookup(m, now)
 	c.answers[answer]++
-	return open && (answer == AnswerOwnSent || answer == AnswerSearchHit)
+	switch answer {
+	case AnswerUnknown, AnswerFull, AnswerLinkUnsupported:
+		c.hold(m, now)
+	default:
+		// Passed, or a search found no alert of it to recover.
+		delete(c.held, m)
+	}
+	return open
+}
+
+// hold notes a RECOVERY the gate holds for want of an answer. Called with
+// the lock held.
+func (c *Copy) hold(m member, now time.Time) {
+	held, ok := c.held[m]
+	if !ok {
+		if len(c.held) >= MaxEntries {
+			return
+		}
+		held.since = now
+	}
+	held.last = now
+	held.rounds++
+	c.held[m] = held
 }
 
 // Holds is the no-data end's question (execution.OpenAlertJudge): judged
@@ -304,12 +428,12 @@ func (c *Copy) Known(tenantID, strategyID, fingerprint string) (held, judged boo
 	switch {
 	case !ok:
 		return false, false
-	case w.kind == kindOwnSent && now.Sub(w.at) <= OwnLife, w.kind == kindHit && now.Sub(w.at) <= HitLife:
+	case !c.stands(m, w, now):
+		return false, false
+	case w.kind != kindMiss:
 		return true, true
-	case w.kind == kindMiss && w.at.Sub(w.firstMiss) >= MissMinAge && now.Sub(w.at) <= MissLife:
-		return false, true
 	}
-	return false, false
+	return false, w.judgedMiss()
 }
 
 // KnowsOpen says the copy holds a send or a hit, current or not, for some
@@ -329,8 +453,9 @@ func (c *Copy) KnowsOpen(tenantID, strategyID string) bool {
 // process let go of: given back after another owner held it, an alert that
 // owner opened would otherwise read as missed for up to MissLife, its
 // RECOVERY held and its no-data end let go of. Sends and hits stay - they
-// say an alert is open, which a later search confirms or ends. Says how
-// many it let go of.
+// say an alert is open, which a later search confirms or ends. The
+// recoveries held of the strategies are the next owner's to send, and are
+// let go of too. Says how many misses it let go of.
 func (c *Copy) ForgetMisses(strategyIDs []string) int {
 	if c == nil || len(strategyIDs) == 0 {
 		return 0
@@ -346,6 +471,11 @@ func (c *Copy) ForgetMisses(strategyIDs []string) int {
 		if _, ours := strategies[m.key.StrategyID]; ours && w.kind == kindMiss {
 			c.forget(m)
 			forgotten++
+		}
+	}
+	for m := range c.held {
+		if _, ours := strategies[m.key.StrategyID]; ours {
+			delete(c.held, m)
 		}
 	}
 	c.forgotten += uint64(forgotten)
@@ -376,33 +506,26 @@ func (c *Copy) forget(m member) {
 	}
 }
 
-// lookup answers m and queues it when the answer is not current. Called
-// with the lock held.
+// lookup answers m by its word, and queues it when it has none that answers,
+// or one whose life since it was learned is over: that one answers this
+// question, and the next has the link's new answer. Called with the lock
+// held.
 func (c *Copy) lookup(m member, now time.Time) (Answer, bool) {
-	w, ok := c.words[m]
-	if ok {
-		switch w.kind {
-		case kindOwnSent:
-			if now.Sub(w.at) <= OwnLife {
-				return AnswerOwnSent, true
-			}
-		case kindHit:
-			if now.Sub(w.at) <= HitLife {
-				return AnswerSearchHit, true
-			}
-		case kindMiss:
-			if now.Sub(w.at) <= MissLife {
-				if w.at.Sub(w.firstMiss) >= MissMinAge {
-					return AnswerSearchMiss, false
-				}
-				// Asked again only once a search can see what the first
-				// could not.
-				if now.Sub(w.firstMiss) >= MissMinAge {
-					c.queue(m)
-				}
-				return AnswerYoungMiss, false
-			}
+	if w, ok := c.words[m]; ok && c.stands(m, w, now) {
+		// A young miss is asked again only once a search can see what the
+		// first could not.
+		if now.Sub(w.at) > w.life() || w.kind == kindMiss && !w.judgedMiss() && now.Sub(w.firstMiss) >= MissMinAge {
+			c.queue(m)
 		}
+		switch {
+		case w.kind == kindOwnSent:
+			return AnswerOwnSent, true
+		case w.kind == kindHit:
+			return AnswerSearchHit, true
+		case w.judgedMiss():
+			return AnswerSearchMiss, false
+		}
+		return AnswerYoungMiss, false
 	}
 	if !c.queue(m) {
 		return AnswerFull, false
@@ -427,8 +550,9 @@ func (c *Copy) queue(m member) bool {
 
 // Acknowledged takes the envelopes the broker acknowledged: an ABNORMAL is
 // the copy's own word that the alert is open; a RECOVERY makes the copy
-// forget the fingerprint, so the next question about it is asked of the
-// link. Only envelopes the link sees count: a compatibility-protocol one
+// forget it, so the next question about the fingerprint is asked of the
+// link, and has the link asked again about an alert a search found. Only
+// envelopes the link sees count: a compatibility-protocol one
 // goes elsewhere, and one without a fingerprint opens nothing.
 //
 // It returns the envelopes that change alarmd's record of the episodes it
@@ -462,6 +586,7 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 			continue
 		}
 		m := member{key: StrategyKey{TenantID: event.TenantID, StrategyID: event.PlanRef.StrategyID}, fingerprint: event.DedupeMD5}
+		delete(c.held, m)
 		old, known := c.words[m]
 		var levels []uint32
 		if known && old.kind == kindOwnSent {
@@ -485,11 +610,19 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 				// Closed at every Level, whichever are open: the episode is
 				// over, known to this process or not.
 				c.forget(m)
+				delete(c.queued, m)
 				changed = append(changed, event)
 				continue
 			}
 			if levels == nil {
-				// Which Levels are open is not known: the episode stays.
+				// Which Levels are open is not known: the episode stays, and
+				// the link is asked whether the alert does. Until it says so,
+				// the RECOVERY is sent again for no longer than a hit's life.
+				if known && old.kind == kindHit {
+					old.recoveredAt = now
+					c.set(m, old)
+					c.queue(m)
+				}
 				continue
 			}
 			if remaining := openLevels(levels, event.LevelResults); len(remaining) > 0 && !recoversAt(event, mostSevere(levels)) {
@@ -497,6 +630,7 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 				continue
 			}
 			c.forget(m)
+			delete(c.queued, m)
 			changed = append(changed, event)
 		}
 	}
@@ -557,10 +691,10 @@ func openLevels(open []uint32, results []contract.LevelResultV1) []uint32 {
 	return next
 }
 
-// Track notes the strategies this process evaluates. A strategy tracked
-// again after untrackedGap starts from nothing: what it knew may be another
-// owner's to change since.
-func (c *Copy) Track(keys ...StrategyKey) {
+// Track notes strategies this process evaluates, every period. A strategy
+// tracked again after UntrackedAfter starts from nothing: what it knew may be
+// another owner's to change since.
+func (c *Copy) Track(period time.Duration, keys ...StrategyKey) {
 	if c == nil {
 		return
 	}
@@ -569,23 +703,29 @@ func (c *Copy) Track(keys ...StrategyKey) {
 	defer c.mu.Unlock()
 	var dropped map[StrategyKey]bool
 	for _, key := range keys {
-		if last, ok := c.tracked[key]; ok && now.Sub(last) > untrackedGap {
+		if last, ok := c.tracked[key]; ok && last.Gone(now) {
 			if dropped == nil {
 				dropped = map[StrategyKey]bool{}
 			}
 			dropped[key] = true
 		}
-		c.tracked[key] = now
+		c.tracked[key] = c.tracked[key].Again(period, now)
 	}
 	if dropped != nil {
 		c.dropLocked(func(key StrategyKey) bool { return dropped[key] })
 	}
 }
 
+// dropLocked lets go of what the copy knows of the strategies, but for the
+// hits: one is the link's answer to the last question, and dropped it would be
+// asked for and lost again every round of a strategy evaluated further apart
+// than the gap. Another owner may have ended its alert since: that is one
+// RECOVERY the link has no alert for, and the question it answers has the link
+// asked again.
 func (c *Copy) dropLocked(drop func(StrategyKey) bool) {
 	n := 0
-	for m := range c.words {
-		if drop(m.key) {
+	for m, w := range c.words {
+		if drop(m.key) && w.kind != kindHit {
 			c.forget(m)
 			n++
 		}
@@ -594,6 +734,11 @@ func (c *Copy) dropLocked(drop func(StrategyKey) bool) {
 		if drop(m.key) {
 			delete(c.queued, m)
 			n++
+		}
+	}
+	for m := range c.held {
+		if drop(m.key) {
+			delete(c.held, m)
 		}
 	}
 	c.outcomes[OutcomeDropped] += uint64(n)
@@ -622,6 +767,7 @@ func (c *Copy) Pass(ctx context.Context) {
 		return
 	}
 	now := c.options.Now()
+	c.tellHeld(now)
 	c.mu.Lock()
 	c.pruneLocked(now)
 	if c.unsupported && now.Before(c.retryAt) {
@@ -741,14 +887,23 @@ func (c *Copy) ask(ctx context.Context, tenant string, batch []member) bool {
 			// Answered meanwhile by this process's own send, or dropped.
 			continue
 		}
+		if c.words[m].recoveredAt.After(sentAt) {
+			// Found before the RECOVERY of it was taken: asked again.
+			continue
+		}
 		delete(c.queued, m)
 		if hit[m] {
 			c.set(m, word{kind: kindHit, at: sentAt})
+			if held, ok := c.held[m]; ok {
+				held.open = true
+				c.held[m] = held
+			}
 			c.outcomes[OutcomeHit]++
 			continue
 		}
+		delete(c.held, m)
 		w, ok := c.words[m]
-		if ok && w.kind == kindMiss && sentAt.Sub(w.at) <= MissLife {
+		if ok && w.kind == kindMiss {
 			w.at = sentAt
 		} else {
 			w = word{kind: kindMiss, at: sentAt, firstMiss: sentAt}
@@ -797,14 +952,16 @@ func (c *Copy) failed(err error) bool {
 	return false
 }
 
-// pruneLocked forgets the words past every use.
+// pruneLocked forgets the words that answer no more.
 func (c *Copy) pruneLocked(now time.Time) {
 	for m, w := range c.words {
-		switch {
-		case w.kind == kindOwnSent && now.Sub(w.at) > OwnLife,
-			w.kind == kindHit && now.Sub(w.at) > MissLife,
-			w.kind == kindMiss && now.Sub(w.at) > MissLife:
+		if !c.stands(m, w, now) {
 			c.forget(m)
+		}
+	}
+	for m, held := range c.held {
+		if now.Sub(held.last) > HitWaits {
+			delete(c.held, m)
 		}
 	}
 	// A strategy untracked past the gap is let go whole: its tracked moment
@@ -814,8 +971,8 @@ func (c *Copy) pruneLocked(now time.Time) {
 	// read as repeats, its new episodes were never recorded, and the
 	// strategy-wide closes counted it short and were refused.
 	var expired map[StrategyKey]bool
-	for key, at := range c.tracked {
-		if now.Sub(at) > untrackedGap {
+	for key, last := range c.tracked {
+		if last.Gone(now) {
 			delete(c.tracked, key)
 			if expired == nil {
 				expired = map[StrategyKey]bool{}
@@ -825,6 +982,83 @@ func (c *Copy) pruneLocked(now time.Time) {
 	}
 	if expired != nil {
 		c.dropLocked(func(key StrategyKey) bool { return expired[key] })
+	}
+}
+
+// HeldRecoveries is the recoveries the gate holds for want of the link's
+// answer. One round of holding is how the gate works; Again is the ones held
+// longer, which an alert's reader sees as an alert that does not recover.
+type HeldRecoveries struct {
+	// Held is every one held, Again the ones held two rounds or more, and
+	// AgainOpen those of Again whose alert the link's search found active.
+	Held, Again, AgainOpen int
+	// AgainOldest is how long the longest of Again has been held.
+	AgainOldest time.Duration
+	// Samples is the longest held of Again, at most MaxHeldSamples.
+	Samples []HeldSample
+}
+
+// HeldSample is one recovery held past its round.
+type HeldSample struct {
+	TenantID, StrategyID, Fingerprint string
+	Since                             time.Time
+	Rounds                            int
+	Open                              bool
+}
+
+// heldLocked reads the recoveries held. Called with the lock held.
+func (c *Copy) heldLocked(now time.Time) HeldRecoveries {
+	read := HeldRecoveries{Held: len(c.held)}
+	for m, held := range c.held {
+		if held.rounds < 2 {
+			continue
+		}
+		read.Again++
+		if held.open {
+			read.AgainOpen++
+		}
+		read.AgainOldest = max(read.AgainOldest, now.Sub(held.since))
+		if kept := len(read.Samples); kept == MaxHeldSamples && !held.since.Before(read.Samples[kept-1].Since) {
+			continue
+		}
+		read.Samples = append(read.Samples, HeldSample{TenantID: m.key.TenantID, StrategyID: m.key.StrategyID, Fingerprint: m.fingerprint,
+			Since: held.since, Rounds: held.rounds, Open: held.open})
+		if len(read.Samples) >= MaxHeldSamples {
+			read.Samples = longestHeld(read.Samples)
+		}
+	}
+	read.Samples = longestHeld(read.Samples)
+	return read
+}
+
+// longestHeld orders the samples by how long each has been held and keeps
+// MaxHeldSamples of them.
+func longestHeld(samples []HeldSample) []HeldSample {
+	slices.SortFunc(samples, func(a, b HeldSample) int {
+		if order := a.Since.Compare(b.Since); order != 0 {
+			return order
+		}
+		return strings.Compare(a.StrategyID+a.Fingerprint, b.StrategyID+b.Fingerprint)
+	})
+	return samples[:min(len(samples), MaxHeldSamples)]
+}
+
+// tellHeld tells Options.Held the recoveries held past their round, every
+// HeldReportEvery while there are any.
+func (c *Copy) tellHeld(now time.Time) {
+	if c.options.Held == nil {
+		return
+	}
+	var read HeldRecoveries
+	c.mu.Lock()
+	if c.heldTold.IsZero() || now.Sub(c.heldTold) >= HeldReportEvery {
+		if read = c.heldLocked(now); read.Again > 0 {
+			c.heldTold = now
+		}
+	}
+	c.mu.Unlock()
+	if read.Again > 0 {
+		c.options.Held(read)
 	}
 }
 
@@ -845,6 +1079,8 @@ type Stats struct {
 	Unsupported bool
 	// MissesForgotten is the misses ForgetMisses let go of.
 	MissesForgotten uint64
+	// Held is the recoveries the gate holds for want of the link's answer.
+	Held HeldRecoveries
 }
 
 // Stats reads the counts, every word present.
@@ -869,6 +1105,7 @@ func (c *Copy) Stats() Stats {
 	}
 	stats.Known, stats.Queued, stats.Unsupported = len(c.words), len(c.queued), c.unsupported
 	stats.MissesForgotten = c.forgotten
+	stats.Held = c.heldLocked(c.options.Now())
 	return stats
 }
 

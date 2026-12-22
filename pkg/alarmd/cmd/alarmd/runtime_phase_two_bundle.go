@@ -2002,6 +2002,15 @@ func activeCopyFactsSource(copy *activecopy.Copy) func() *fleet.ActiveCopyFacts 
 		for answer, n := range stats.Answers {
 			facts.Answers[string(answer)] = n
 		}
+		if copy != nil {
+			held := &fleet.RecoveriesHeldFacts{Held: stats.Held.Held, Again: stats.Held.Again, LinkActive: stats.Held.AgainOpen,
+				OldestSeconds: int64(stats.Held.AgainOldest / time.Second)}
+			for _, sample := range stats.Held.Samples {
+				held.Samples = append(held.Samples, fleet.RecoveriesHeldSample{TenantID: sample.TenantID, StrategyID: sample.StrategyID,
+					Fingerprint: sample.Fingerprint, Since: sample.Since.UTC(), Rounds: sample.Rounds, LinkActive: sample.Open})
+			}
+			facts.RecoveriesHeld = held
+		}
 		return facts
 	}
 }

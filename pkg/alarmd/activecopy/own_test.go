@@ -71,12 +71,81 @@ func TestOwnPassesOnlyWhatThisProcessOpenedUntilItsRecovery(t *testing.T) {
 		t.Fatal("a close for its series' absence ends the alert whatever level it stands at")
 	}
 	own.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, "a")})
-	// A strategy tracked again after a gap starts from nothing.
-	own.Track(StrategyKey{TenantID: "t", StrategyID: "1"})
-	now = now.Add(untrackedGap + time.Second)
-	own.Track(StrategyKey{TenantID: "t", StrategyID: "1"})
-	if own.Contains("t", "1", "a") || own.Known() != 0 {
-		t.Fatal("a strategy tracked again after the gap must start from nothing")
+	// Rounds lost for longer than the Copy's gap - the query service down for a quarter of an hour - let go of
+	// nothing: with no link to ask, the alert would never recover.
+	own.Track(time.Minute, StrategyKey{TenantID: "t", StrategyID: "1"})
+	now = now.Add(untrackedGap + 5*time.Minute)
+	own.Track(time.Minute, StrategyKey{TenantID: "t", StrategyID: "1"})
+	if !own.Contains("t", "1", "a") || own.Known() != 1 {
+		t.Fatal("an alert open before rounds were lost must still pass its RECOVERY after them")
+	}
+}
+
+// The grace after a RECOVERY without the standing level is rounds for the standing level's own RECOVERY to come: for a
+// strategy evaluated every hour it is the next rounds, not thirty minutes that end before the first of them.
+func TestTheGraceOfAStrategyOfALongPeriodSpansItsNextRounds(t *testing.T) {
+	for _, test := range []struct {
+		period, within, past time.Duration
+	}{
+		{period: time.Minute, within: 29 * time.Minute, past: 31 * time.Minute},
+		{period: time.Hour, within: 3*time.Hour + time.Minute, past: 4*time.Hour + time.Minute},
+		{period: 24 * time.Hour, within: 72*time.Hour + time.Minute, past: 96*time.Hour + time.Minute},
+	} {
+		t.Run(test.period.String(), func(t *testing.T) {
+			start := time.Unix(1_800_000_000, 0)
+			now := start
+			own := NewOwn(func() time.Time { return now })
+			key := StrategyKey{TenantID: "t", StrategyID: "1"}
+			event := func(kind, result string, level uint32) contract.TriggerEventV1 {
+				return contract.TriggerEventV1{EventKind: kind, TenantID: "t", DedupeMD5: "a", PrimaryLevelID: level,
+					LevelResults: []contract.LevelResultV1{{LevelID: level, Priority: level, Result: result}},
+					StrategyRef:  &contract.StrategySnapshotRef{}, PlanRef: contract.RuntimePlanRefV1{StrategyID: "1"}}
+			}
+			own.Track(test.period, key)
+			own.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, contract.LevelResultAbnormal, 1),
+				event(contract.TriggerEventRecovery, contract.LevelResultRecovery, 2)})
+			now = start.Add(test.within)
+			own.Track(test.period, key)
+			if !own.Contains("t", "1", "a") {
+				t.Fatalf("held %s after the RECOVERY without the standing level, before its rounds are over", test.within)
+			}
+			now = start.Add(test.past)
+			own.Track(test.period, key)
+			if own.Contains("t", "1", "a") {
+				t.Fatalf("still passes %s after it", test.past)
+			}
+		})
+	}
+}
+
+// The grace of a strategy with an item evaluated every day and one every minute is the day's.
+func TestTheGraceOfAStrategyIsOfTheLongestPeriodOfItsItems(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	own := NewOwn(func() time.Time { return now })
+	key := StrategyKey{TenantID: "t", StrategyID: "1"}
+	own.Import([]OwnRecord{{TenantID: "t", StrategyID: "1", Fingerprint: "a", LevelID: 1, LevelPriority: 1,
+		LastSentMs: now.UnixMilli(), RecoveredAtMs: now.UnixMilli()}})
+	own.Track(24*time.Hour, key)
+	for end := now.Add(24 * time.Hour); now.Before(end); now = now.Add(time.Minute) {
+		own.Track(time.Minute, key)
+	}
+	if !own.Contains("t", "1", "a") {
+		t.Fatal("let go of a day into the grace of an item evaluated every day, before its next round")
+	}
+}
+
+// An alert handed over in its grace is not timed by this process before the strategy's first round here says how often
+// it is evaluated, though the rounds of others let go of what is over.
+func TestAGraceHandedOverIsNotTimedBeforeItsStrategysFirstRound(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	own := NewOwn(func() time.Time { return now })
+	own.Import([]OwnRecord{{TenantID: "t", StrategyID: "1", Fingerprint: "a", LevelID: 1, LevelPriority: 1,
+		LastSentMs: now.Add(-3 * time.Hour).UnixMilli(), RecoveredAtMs: now.Add(-2 * time.Hour).UnixMilli()}})
+	own.Track(time.Minute, StrategyKey{TenantID: "t", StrategyID: "2"})
+	now = now.Add(time.Hour)
+	own.Track(time.Hour, StrategyKey{TenantID: "t", StrategyID: "1"})
+	if !own.Contains("t", "1", "a") {
+		t.Fatal("let go of three hours into the grace of a strategy evaluated every hour, which is four")
 	}
 }
 
@@ -84,9 +153,8 @@ func TestOwnPassesOnlyWhatThisProcessOpenedUntilItsRecovery(t *testing.T) {
 // strategies asked, as it holds it - the standing level an ABNORMAL raised,
 // the grace a RECOVERY without it started - and the next owner's record
 // takes it so: the alert passes until the RECOVERY at its standing level, a
-// grace runs on from where it was, and a strategy taken counts as tracked
-// now, so a Track after the gap does not let it go. One the record holds
-// from a later ABNORMAL is kept.
+// grace runs on from where it was. One the record holds from a later
+// ABNORMAL is kept.
 func TestOwnHandsOverItsRecordOfAStrategyAndTheNextOwnerTakesItAsHeld(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	clock := func() time.Time { return now }
@@ -110,14 +178,14 @@ func TestOwnHandsOverItsRecordOfAStrategyAndTheNextOwnerTakesItAsHeld(t *testing
 
 	now = now.Add(time.Minute)
 	next := NewOwn(clock)
-	next.Track(StrategyKey{TenantID: "t", StrategyID: "1"})
+	next.Track(time.Minute, StrategyKey{TenantID: "t", StrategyID: "1"})
 	now = now.Add(untrackedGap + time.Second)
 	if taken := next.Import(records); taken != 2 {
 		t.Fatalf("took %d alerts, want 2", taken)
 	}
-	next.Track(StrategyKey{TenantID: "t", StrategyID: "1"})
+	next.Track(time.Minute, StrategyKey{TenantID: "t", StrategyID: "1"})
 	if !next.Contains("t", "1", "a") || !next.Contains("t", "1", "b") || next.Contains("t", "2", "c") {
-		t.Fatal("the alerts taken must pass, and a strategy taken must count as tracked now")
+		t.Fatal("the alerts taken must pass, and no other")
 	}
 	// a stands at level 1 (the most severe it was raised to): a RECOVERY at
 	// level 2 starts a grace and ends nothing, one at level 1 ends it.

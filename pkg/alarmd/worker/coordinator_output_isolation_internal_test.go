@@ -61,8 +61,8 @@ type acknowledgingCopy struct {
 	acknowledged []string
 }
 
-func (*acknowledgingCopy) Contains(string, string, string) bool                              { return true }
-func (*acknowledgingCopy) TrackPlans(execution.QueryGroupIdentity, []execution.PlanIdentity) {}
+func (*acknowledgingCopy) Contains(string, string, string) bool                             { return true }
+func (*acknowledgingCopy) TrackPlans(execution.QueryGroupIdentity, []execution.TrackedPlan) {}
 func (copy *acknowledgingCopy) Acknowledged(events []contract.TriggerEventV1) {
 	for _, event := range events {
 		copy.acknowledged = append(copy.acknowledged, event.EventID)

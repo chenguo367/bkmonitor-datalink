@@ -164,14 +164,21 @@ type EventSink interface {
 
 // OpenAlertCopy is the process copy of the alert consumer's open alert set,
 // as the worker drives it: the trigger asks it through contract.OpenAlertSet
-// on every evaluation, the worker tells it which Plans are about to be
-// evaluated so their strategies are in its next read, and tells it which
-// envelopes the sink took so it can keep itself current while the
-// consumer's publication is unavailable.
+// on every evaluation, the worker tells it once a Slot which Plans it
+// evaluates, those it has no series of too, so their strategies are in its
+// next read, and tells it which envelopes the sink took so it can keep
+// itself current while the consumer's publication is unavailable.
 type OpenAlertCopy interface {
 	contract.OpenAlertSet
-	TrackPlans(QueryGroupIdentity, []PlanIdentity)
+	TrackPlans(QueryGroupIdentity, []TrackedPlan)
 	Acknowledged([]contract.TriggerEventV1)
+}
+
+// TrackedPlan is a Plan a Slot evaluates and how often: what is known of its
+// strategy's alerts is kept for as long as its next Slot may take to come.
+type TrackedPlan struct {
+	Identity PlanIdentity
+	Period   time.Duration
 }
 
 type StateStore interface {

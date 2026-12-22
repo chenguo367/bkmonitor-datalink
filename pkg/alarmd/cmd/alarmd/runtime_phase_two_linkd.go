@@ -11,6 +11,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -100,7 +101,26 @@ func newActiveCopy(cfg config.Config, client *linkdmanage.Client, now func() tim
 		return nil, nil
 	}
 	return activecopy.New(activecopy.Options{Link: client, EventSourceID: cfg.PhaseTwo.Linkd.ControlPlane.Source(), Now: now,
-		Warn: linkdUnsupportedWarning(logger, "active_copy"), Refused: linkdRefusedWarning(logger, "active_copy")})
+		Warn: linkdUnsupportedWarning(logger, "active_copy"), Refused: linkdRefusedWarning(logger, "active_copy"),
+		Held: recoveriesHeldWarning(logger)})
+}
+
+// recoveriesHeldWarning is the line that names the alerts whose RECOVERY the
+// gate still holds after the one round it means to: whose they are, since
+// when, and whether the link's search found them active.
+func recoveriesHeldWarning(logger *observability.Logger) func(activecopy.HeldRecoveries) {
+	return func(held activecopy.HeldRecoveries) {
+		if logger == nil {
+			return
+		}
+		samples := make([]string, 0, len(held.Samples))
+		for _, sample := range held.Samples {
+			samples = append(samples, fmt.Sprintf("strategy(%s) %s since %s, %d rounds, link active %t", sample.StrategyID,
+				sample.Fingerprint, sample.Since.UTC().Format(time.RFC3339), sample.Rounds, sample.Open))
+		}
+		logger.WarnEvent("recoveries_held", "degraded", 0, slog.Int("held", held.Again), slog.Int("link_active", held.AgainOpen),
+			slog.Int64("oldest_seconds", int64(held.AgainOldest/time.Second)), slog.Any("samples", samples))
+	}
 }
 
 // openAlertCopyPort adapts the copy to the worker's port: the worker speaks
@@ -174,23 +194,19 @@ func (port openAlertCopyPort) Contains(tenantID, strategyID, fingerprint string)
 	return port.copy.Contains(tenantID, strategyID, fingerprint)
 }
 
-func (port openAlertCopyPort) TrackPlans(qg execution.QueryGroupIdentity, plans []execution.PlanIdentity) {
+func (port openAlertCopyPort) TrackPlans(qg execution.QueryGroupIdentity, plans []execution.TrackedPlan) {
 	keys := make([]activecopy.StrategyKey, 0, len(plans))
+	identities := make([]execution.PlanIdentity, 0, len(plans))
 	for _, plan := range plans {
-		keys = append(keys, activecopy.StrategyKey{TenantID: plan.TenantID, StrategyID: plan.StrategyID})
-	}
-	port.copy.Track(keys...)
-	port.own.Track(keys...)
-	if port.episodes != nil {
-		episodeKeys := make([]openepisodes.Key, 0, len(keys))
-		for _, key := range keys {
-			episodeKeys = append(episodeKeys, openepisodes.Key{TenantID: key.TenantID, StrategyID: key.StrategyID})
-		}
-		port.episodes.Track(episodeKeys...)
+		key := activecopy.StrategyKey{TenantID: plan.Identity.TenantID, StrategyID: plan.Identity.StrategyID}
+		port.copy.Track(plan.Period, key)
+		port.own.Track(plan.Period, key)
+		port.episodes.Track(plan.Period, openepisodes.Key{TenantID: key.TenantID, StrategyID: key.StrategyID})
+		keys, identities = append(keys, key), append(identities, plan.Identity)
 	}
 	port.handover.notePlans(qg, keys)
 	if port.registerOwned != nil {
-		port.registerOwned(qg, plans)
+		port.registerOwned(qg, identities)
 	}
 }
 

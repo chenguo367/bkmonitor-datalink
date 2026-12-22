@@ -1573,7 +1573,7 @@ type recordingPorts struct {
 	finalizationMode execution.FinalizationMode
 	evidence         *memoryEvidenceStore
 	openAlerts       map[string]bool
-	trackedPlans     []execution.PlanIdentity
+	trackedPlans     []execution.TrackedPlan
 	acknowledged     []contract.TriggerEventV1
 	openAlertCalls   []string
 	trace            *[]string
@@ -2328,7 +2328,7 @@ func (ports *recordingPorts) Contains(tenantID, strategyID, fingerprint string) 
 // was acknowledged as its windows are written, which a Slot cut into windows
 // does on two goroutines (014 next9 4): the production copy locks, and so do
 // these.
-func (ports *recordingPorts) TrackPlans(_ execution.QueryGroupIdentity, plans []execution.PlanIdentity) {
+func (ports *recordingPorts) TrackPlans(_ execution.QueryGroupIdentity, plans []execution.TrackedPlan) {
 	last := ports.lastTrace()
 	ports.openAlertsMu.Lock()
 	defer ports.openAlertsMu.Unlock()

@@ -2853,6 +2853,60 @@ type ActiveCopyFacts struct {
 	// target-scope name its readers know), which judges from this copy.
 	// Absent on a replica that does not run it.
 	TargetScopeClose *TargetScopeCloseFacts `json:"target_scope_close,omitempty"`
+	// RecoveriesHeld is the recoveries this replica holds for want of the
+	// link's answer; absent on a replica without a copy.
+	RecoveriesHeld *RecoveriesHeldFacts `json:"recoveries_held,omitempty"`
+}
+
+// RecoveriesHeldFacts is the recoveries a replica's gate holds until the link
+// says whether their alert is open. Held for one round is how the gate works;
+// Again counts those held longer, LinkActive the ones of them whose alert the
+// link's search found active: alerts that should have recovered. Samples
+// names the longest held, at most eight.
+type RecoveriesHeldFacts struct {
+	Held          int                    `json:"held"`
+	Again         int                    `json:"again"`
+	LinkActive    int                    `json:"link_active"`
+	OldestSeconds int64                  `json:"oldest_seconds"`
+	Samples       []RecoveriesHeldSample `json:"samples,omitempty"`
+}
+
+// RecoveriesHeldStanding is how long a recovery is held before the replica says so: a search refused or failed for
+// some passes, as after a start, is over well before.
+const RecoveriesHeldStanding = 10 * time.Minute
+
+// recoveriesHeldDegradations is the standing of a replica that holds recoveries past their round.
+func recoveriesHeldDegradations(replica string, facts *ActiveCopyFacts) []Degradation {
+	if facts == nil || facts.RecoveriesHeld == nil {
+		return nil
+	}
+	held := facts.RecoveriesHeld
+	if held.Again == 0 || held.OldestSeconds < int64(RecoveriesHeldStanding/time.Second) {
+		return nil
+	}
+	oldest := float64(held.OldestSeconds)
+	named := make([]string, 0, len(held.Samples))
+	for _, sample := range held.Samples {
+		named = append(named, fmt.Sprintf("strategy %s, alert %s since %s, %d rounds", sample.StrategyID, sample.Fingerprint,
+			sample.Since.UTC().Format(time.RFC3339), sample.Rounds))
+	}
+	text := fmt.Sprintf("%d recoveries held for the link's answer past the round it takes, the oldest for %s; the link has %d of their alerts "+
+		"active and has not said of the others, which may have none: %s",
+		held.Again, ageWords(oldest), held.LinkActive, strings.Join(named, "; "))
+	if more := held.Again - len(held.Samples); more > 0 {
+		text += fmt.Sprintf("; and %d more", more)
+	}
+	return []Degradation{{Kind: DegradationRecoveriesHeld, Replica: replica, Text: text, AgeSeconds: &oldest}}
+}
+
+// RecoveriesHeldSample is one recovery held past its round.
+type RecoveriesHeldSample struct {
+	TenantID    string    `json:"tenant_id"`
+	StrategyID  string    `json:"strategy_id"`
+	Fingerprint string    `json:"fingerprint"`
+	Since       time.Time `json:"since"`
+	Rounds      int       `json:"rounds"`
+	LinkActive  bool      `json:"link_active"`
 }
 
 // TargetScopeCloseFacts is what the superseded-identity close decided and holds:
@@ -3017,6 +3071,12 @@ const (
 	// targets name have failed for CMDBReadStanding: the groups held are
 	// served past them, and past their bound the targets do not resolve.
 	DegradationTargetGroupsUnread DegradationKind = "TARGET_GROUPS_UNREAD"
+	// DegradationRecoveriesHeld: the replica has held recoveries for
+	// RecoveriesHeldStanding and more than the one round it takes to ask the
+	// link: alerts that should have recovered and are still open. No object
+	// shows it, as each of its rounds completes, and before it did a gate that
+	// never let some go was found by reading its code.
+	DegradationRecoveriesHeld DegradationKind = "RECOVERIES_HELD"
 )
 
 // DegradationKinds is the closed set, for the page's wording table and the
@@ -3028,7 +3088,7 @@ var DegradationKinds = []DegradationKind{
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
 	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
 	DegradationRealtimeHoldRefused, DegradationRealtimeStalled, DegradationRealtimeIdentityMismatch,
-	DegradationCMDBIndexUnusable, DegradationTargetGroupsUnread,
+	DegradationCMDBIndexUnusable, DegradationTargetGroupsUnread, DegradationRecoveriesHeld,
 }
 
 // endpointByRole is the entry under role in a replica's list, or nil.
@@ -3785,6 +3845,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		if snapshot.ActiveCopy != nil && snapshot.ActiveCopy.Unsupported {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationActiveCopyUnsupported, Replica: replica})
 		}
+		view.Degradations = append(view.Degradations, recoveriesHeldDegradations(replica, snapshot.ActiveCopy)...)
 		if snapshot.PlatformSettings != nil && snapshot.PlatformSettings.StaleBeyondBound {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationPlatformSettingsStale, Replica: replica})
 		}

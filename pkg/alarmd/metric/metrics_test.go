@@ -1107,6 +1107,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("active_copy_link_unsupported")] = 1
 	bounds[fqName("recovery_gate_source")] = len(activecopy.Gates)
 	bounds[fqName("active_copy_misses_forgotten_total")] = 1
+	bounds[fqName("active_copy_recoveries_held")] = 3
+	bounds[fqName("active_copy_recovery_held_oldest_seconds")] = 1
 	bounds[fqName("handover_ledger_total")] = len(observability.HandoverLedgerResults)
 	bounds[fqName("lookback_handover_slots_total")] = len(lookback.HandoverSlotResults)
 	bounds[fqName("lookback_handover_series_late_total")] = len(lookback.HandoverLateResults)

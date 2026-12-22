@@ -2161,6 +2161,7 @@ type slotLoad struct {
 // read whole - and its no-data ends. Every slice's series are evaluated
 // against them, so they are loaded once for the Slot, before any series is.
 func (stream *streamedExecution) loadSlot(ctx context.Context, prepared []preparedSeries) error {
+	stream.trackPlans()
 	if err := stream.loadGaps(ctx); err != nil {
 		return err
 	}
@@ -2171,6 +2172,24 @@ func (stream *streamedExecution) loadSlot(ctx context.Context, prepared []prepar
 		return err
 	}
 	return stream.loadNoDataEnds(ctx)
+}
+
+// trackPlans tells the open alert copy which Plans the Slot evaluates and how
+// often, before any of their series asks it. Every due Plan, whether or not
+// the round read a series of it: a strategy whose data comes now and then is
+// evaluated by this process all the while, and one told only of the rounds
+// with data would be taken for one another owner held in between.
+func (stream *streamedExecution) trackPlans() {
+	openAlerts := stream.coordinator.ports.OpenAlerts
+	if openAlerts == nil {
+		return
+	}
+	plans := make([]execution.TrackedPlan, 0, len(stream.header.DuePlans))
+	for _, due := range stream.header.DuePlans {
+		plans = append(plans, execution.TrackedPlan{Identity: due.Identity,
+			Period: time.Duration(due.ScheduleSpec.EvaluationIntervalSeconds) * time.Second})
+	}
+	openAlerts.TrackPlans(stream.header.Contract.Slot.QueryGroup, plans)
 }
 
 // validateCompletionOnlyPlans validates the exact set of every due Plan the

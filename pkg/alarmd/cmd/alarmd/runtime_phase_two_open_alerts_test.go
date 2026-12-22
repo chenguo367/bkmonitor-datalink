@@ -11,6 +11,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,10 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/activecopy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/linkdmanage"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/openepisodes"
 )
 
 // The answer and pass words the replica publishes (the metric's help and
@@ -97,7 +101,7 @@ func TestActiveCopyFactsAndPortAdapter(t *testing.T) {
 	port := openAlertCopyPort{copy: copy, registerOwned: func(_ execution.QueryGroupIdentity, plans []execution.PlanIdentity) {
 		registered = append(registered, plans...)
 	}}
-	port.TrackPlans("qg-test", []execution.PlanIdentity{{TenantID: "default", BusinessID: "2", StrategyID: "101"}})
+	port.TrackPlans("qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", BusinessID: "2", StrategyID: "101"}, Period: time.Minute}})
 	if len(registered) != 1 || registered[0].StrategyID != "101" {
 		t.Fatalf("registered %v, want the one Plan the worker named", registered)
 	}
@@ -126,12 +130,58 @@ func TestActiveCopyFactsAndPortAdapter(t *testing.T) {
 	}
 }
 
+// noAlertLink is a link with no active alert.
+type noAlertLink struct{}
+
+func (noAlertLink) Search(context.Context, string, json.RawMessage, string, int) (linkdmanage.SearchPage, error) {
+	return linkdmanage.SearchPage{}, nil
+}
+
+// The port says how often a Plan is evaluated to each record it drives: half an hour into an hourly Plan's wait for its
+// next round the word on its open episodes is still there, and three rounds after a RECOVERY without the standing level
+// the alert this process opened still takes the one with it.
+func TestThePortTellsEachRecordHowOftenAPlanIsEvaluated(t *testing.T) {
+	_, client := startPhaseTwoRedis(t)
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
+	store, err := openepisodes.NewStore(client, "port-period")
+	if err != nil {
+		t.Fatal(err)
+	}
+	episodes, err := openepisodes.NewGate(openepisodes.GateOptions{Store: store, Link: noAlertLink{}, EventSourceID: "source-a", Owner: "worker-1", Now: clock})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := openAlertCopyPort{own: activecopy.NewOwn(clock), episodes: episodes}
+	hourly := []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "101"}, Period: time.Hour}}
+	event := func(kind, result string, level uint32) contract.TriggerEventV1 {
+		return contract.TriggerEventV1{EventKind: kind, TenantID: "default", DedupeMD5: openAlertsTestFingerprint, PrimaryLevelID: level,
+			LevelResults: []contract.LevelResultV1{{LevelID: level, Priority: level, Result: result}},
+			StrategyRef:  &contract.StrategySnapshotRef{}, PlanRef: contract.RuntimePlanRefV1{StrategyID: "101"}}
+	}
+	port.TrackPlans("qg-test", hourly)
+	port.Acknowledged([]contract.TriggerEventV1{event(contract.TriggerEventAbnormal, contract.LevelResultAbnormal, 1),
+		event(contract.TriggerEventRecovery, contract.LevelResultRecovery, 2)})
+	for minute := 0; minute < 30; minute++ {
+		episodes.Pass(context.Background())
+		now = now.Add(time.Minute)
+	}
+	if _, known := port.OpenEpisodes("default", "101"); !known {
+		t.Error("the word on the strategy's open episodes is gone half an hour after its round")
+	}
+	now = now.Add(2*time.Hour + 30*time.Minute)
+	port.TrackPlans("qg-test", hourly)
+	if !port.Contains("default", "101", openAlertsTestFingerprint) {
+		t.Error("the alert is let go of three rounds after the RECOVERY without its standing level")
+	}
+}
+
 // A link that cannot search (501) reaches the facts as unsupported, the
 // fleet's ACTIVE_COPY_UNSUPPORTED source, and nothing is judged.
 func TestAnUnsupportedLinkReachesTheCopyFacts(t *testing.T) {
 	copy, _ := activeCopyAgainst(t, http.StatusNotImplemented, nil)
 	port := openAlertCopyPort{copy: copy}
-	port.TrackPlans("qg-test", []execution.PlanIdentity{{TenantID: "default", StrategyID: "101"}})
+	port.TrackPlans("qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "101"}, Period: time.Minute}})
 	_ = port.Contains("default", "101", openAlertsTestFingerprint)
 	copy.Pass(context.Background())
 	facts := activeCopyFactsSource(copy)()

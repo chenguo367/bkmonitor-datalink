@@ -458,6 +458,7 @@ var overviewStageOf = map[string]string{
 // listed is the evaluation's, which every other one ends up holding back.
 var overviewDegradationStage = map[DegradationKind]string{
 	DegradationActiveCopyUnsupported: "output",
+	DegradationRecoveriesHeld:        "output",
 	DegradationCMDBIndexUnusable:     "pull",
 }
 

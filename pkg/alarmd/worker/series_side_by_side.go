@@ -160,11 +160,9 @@ func (stream *streamedExecution) prepareSeriesEvaluation(
 	}
 	job.request = seriesRequest(evaluationHeader, inputs, job.loaded, stream.gaps, stream.hostOverlays[due.Identity][series],
 		primaryNamedOutputs(stream.namedOutputs, inputs))
-	// Told before the evaluation, so the strategy is in the copy's next read
-	// even if no record of this round asks about it. The constructor requires
-	// the port; the guard is for tests that build the struct.
+	// The constructor requires the port; the guard is for tests that build
+	// the struct.
 	if openAlerts := stream.coordinator.ports.OpenAlerts; openAlerts != nil {
-		openAlerts.TrackPlans(stream.header.Contract.Slot.QueryGroup, []execution.PlanIdentity{due.Identity})
 		job.request.OpenAlerts = openAlerts
 		job.request.AbsenceHeld = stream.absenceHeld[due.Identity]
 		if entry.closing {

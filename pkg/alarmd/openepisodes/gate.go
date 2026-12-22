@@ -13,9 +13,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/activecopy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/linkdmanage"
 )
 
@@ -37,8 +39,6 @@ const (
 	BackfillPages = 20
 	// backfillClaimLife is how long one process holds a strategy's backfill.
 	backfillClaimLife = 5 * time.Minute
-	// gateUntrackedGap is how long a strategy goes untracked before its word is dropped.
-	gateUntrackedGap = 10 * time.Minute
 	// DetailRequestsPerPass bounds the link searches one pass makes for details, linkdmanage.MaxLimit fingerprints
 	// each.
 	DetailRequestsPerPass = 4
@@ -100,8 +100,10 @@ type GateOptions struct {
 type Gate struct {
 	options GateOptions
 
-	mu        sync.Mutex
-	tracked   map[Key]time.Time
+	mu sync.Mutex
+	// tracked says how long a strategy went untracked: past activecopy.UntrackedAfter, what the gate holds of it is
+	// dropped.
+	tracked   map[Key]activecopy.Tracking
 	words     map[Key]gateWord
 	forgets   map[Key]map[string]struct{}
 	refreshed map[Key]time.Time
@@ -130,13 +132,13 @@ func NewGate(options GateOptions) (*Gate, error) {
 	if options.Store == nil || options.Link == nil || options.EventSourceID == "" || options.Now == nil {
 		return nil, errors.New("alarmd openepisodes: the gate's store, link, event source and clock are required")
 	}
-	return &Gate{options: options, tracked: map[Key]time.Time{}, words: map[Key]gateWord{}, forgets: map[Key]map[string]struct{}{},
+	return &Gate{options: options, tracked: map[Key]activecopy.Tracking{}, words: map[Key]gateWord{}, forgets: map[Key]map[string]struct{}{},
 		refreshed: map[Key]time.Time{}, counts: map[string]uint64{}, details: map[Key]map[string]Detail{},
 		wanted: map[Key]map[string]struct{}{}}, nil
 }
 
-// Track says the process evaluates the strategies.
-func (gate *Gate) Track(keys ...Key) {
+// Track says the process evaluates the strategies, every period.
+func (gate *Gate) Track(period time.Duration, keys ...Key) {
 	if gate == nil {
 		return
 	}
@@ -144,7 +146,7 @@ func (gate *Gate) Track(keys ...Key) {
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	for _, key := range keys {
-		gate.tracked[key] = now
+		gate.tracked[key] = gate.tracked[key].Again(period, now)
 	}
 }
 
@@ -395,7 +397,7 @@ func (gate *Gate) takeWork(now time.Time) (map[Key][]string, []Key) {
 	gate.forgets = map[Key]map[string]struct{}{}
 	var due []Key
 	for key, last := range gate.tracked {
-		if now.Sub(last) > gateUntrackedGap {
+		if last.Gone(now) {
 			delete(gate.tracked, key)
 			delete(gate.words, key)
 			delete(gate.refreshed, key)
@@ -407,11 +409,7 @@ func (gate *Gate) takeWork(now time.Time) (map[Key][]string, []Key) {
 			due = append(due, key)
 		}
 	}
-	for left := 1; left < len(due); left++ {
-		for right := left; right > 0 && gate.words[due[right]].read.Before(gate.words[due[right-1]].read); right-- {
-			due[right], due[right-1] = due[right-1], due[right]
-		}
-	}
+	slices.SortFunc(due, func(a, b Key) int { return gate.words[a].read.Compare(gate.words[b].read) })
 	if len(due) > GateReadsPerPass {
 		due = due[:GateReadsPerPass]
 	}
