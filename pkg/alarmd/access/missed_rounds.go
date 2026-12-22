@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/historystore"
 )
 
 // MissedReadPermit waits until at most until for a permit of the process's
@@ -35,6 +36,12 @@ type missedRound struct {
 	frozen   FrozenPlan
 	queries  []PlannedQuery
 	shares   map[execution.PhysicalQueryDigest]*missedShare
+	// notAsked is the queries of the round that are not sent for it: it is
+	// judged without them.
+	notAsked map[execution.PhysicalQueryDigest]bool
+	// alone is that there was no room for the answers beside its primary's:
+	// it is judged without them.
+	alone bool
 	// dropped is why the round is no longer read, empty while it is.
 	dropped execution.ReaskOutcome
 }
@@ -54,17 +61,26 @@ type missedQueryKey struct {
 	start, end int64
 }
 
+func missedQueryKeyOf(query PlannedQuery, at execution.EvaluationTime) missedQueryKey {
+	return missedQueryKey{revision: query.Spec.PlanFacts.QueryRevision,
+		start: query.Spec.ProviderRange.Start - int64(at), end: query.Spec.ProviderRange.End - int64(at)}
+}
+
 // ReadMissedRounds asks for the rounds of request again, each by the queries
 // it planned itself, the same query of several rounds sent once from the
 // first one's start to the last one's end and its answer split between them
 // (execution.EarlierReads).
 //
 // Rounds it cannot read together, or not in the time or the room there is,
-// are given up from the oldest, each by why. What is read is a read as the
+// are given up from the oldest, each by why. No round is for an input other
+// than its primary: one that was not answered to the round asking, or would
+// not be back in time, is not asked for, and the round is judged without it as
+// one is whose own read of it failed. What is read is a read as the
 // lookback's kept one is: the round's supplement runs on it.
 func (source *Source) ReadMissedRounds(ctx context.Context, request execution.MissedReadRequest) execution.MissedRead {
 	read := &missedReading{source: source, request: request, outcomes: make([]execution.ReaskOutcome, len(request.Rounds)), started: source.now()}
 	read.run(ctx)
+	read.answerFromHistory(ctx)
 	return read.result()
 }
 
@@ -79,6 +95,9 @@ type missedReading struct {
 	// held is what the rounds' shares and the client's own hold take of the
 	// room.
 	held uint64
+	// primaries are the primary's queries under way: no other's answer takes
+	// room before theirs has.
+	primaries sync.WaitGroup
 
 	facts execution.MissedRead
 }
@@ -96,24 +115,104 @@ func (read *missedReading) run(ctx context.Context) {
 	if len(read.rounds) == 0 {
 		return
 	}
-	shape, together := read.shape()
-	if !together {
-		read.keepNewest(1, execution.ReaskNotCombinable)
-	}
-	if shape.GroupCap > 0 {
-		// A longer range holds the groups of all of it, and what is past the
-		// cap is not said: kept under it by what one round has.
-		most := (shape.GroupCap - 1) / max(read.request.AnsweredSeries, 1)
-		read.keepNewest(int(min(max(most, 1), math.MaxInt32)), execution.ReaskNearGroupCap)
-	}
-	for len(read.rounds) > 1 && read.crossesSwitchover(ctx) {
-		read.keepNewest(len(read.rounds)-1, execution.ReaskSaltSwitchover)
+	read.leaveUnanswered(ctx)
+	for _, why := range read.apart(ctx, true, read.request.PrimarySeries) {
+		read.keepNewest(len(read.rounds)-1, why)
 	}
 	read.keepNewest(read.fitting(), execution.ReaskNoTime)
 	if len(read.rounds) == 0 {
 		return
 	}
+	for index, why := range read.apart(ctx, false, read.request.AnsweredSeries) {
+		for _, query := range read.rounds[index].queries {
+			if !queryRange(query).Primary {
+				read.leave(read.rounds[index], query, string(why))
+			}
+		}
+	}
 	read.ask(ctx)
+}
+
+// apart is why each of the oldest rounds is not asked for with the newest, in
+// one query of their primary or in one of each of their other inputs, series
+// the most one round of it was answered with.
+func (read *missedReading) apart(ctx context.Context, primary bool, series uint64) (why []execution.ReaskOutcome) {
+	keepNewest := func(most int, outcome execution.ReaskOutcome) {
+		for len(read.rounds)-len(why) > most {
+			why = append(why, outcome)
+		}
+	}
+	shape, together := read.shape(primary)
+	if !together {
+		keepNewest(1, execution.ReaskNotCombinable)
+	}
+	if shape.GroupCap > 0 {
+		// A longer range holds the groups of all of it, and what is past the
+		// cap is not said: kept under it by what one round has.
+		most := (shape.GroupCap - 1) / max(series, 1)
+		keepNewest(int(min(max(most, 1), math.MaxInt32)), execution.ReaskNearGroupCap)
+	}
+	for len(read.rounds)-len(why) > 1 && read.crossesSwitchover(ctx, read.rounds[len(why):], primary) {
+		why = append(why, execution.ReaskSaltSwitchover)
+	}
+	return why
+}
+
+// leaveUnanswered leaves out the queries the storage did not answer the round
+// asking itself, each unanswered for what its own was: refused as it was, one
+// may still be answered from its settled points, as the round's own.
+func (read *missedReading) leaveUnanswered(ctx context.Context) {
+	if len(read.request.Unanswered) == 0 {
+		return
+	}
+	own, outcome := read.source.planMissedRound(ctx, read.request.Contract)
+	if outcome != "" {
+		return
+	}
+	unanswered := map[missedQueryKey]execution.PhysicalQueryCompletion{}
+	for _, query := range own.queries {
+		for _, completion := range read.request.Unanswered {
+			if completion.PhysicalQuery == query.Spec.Digest && !queryRange(query).Primary {
+				unanswered[missedQueryKeyOf(query, own.at)] = completion
+			}
+		}
+	}
+	for _, round := range read.rounds {
+		for _, query := range round.queries {
+			if own, found := unanswered[missedQueryKeyOf(query, round.at)]; found {
+				read.leave(round, query, execution.MissedInputOwnUnanswered)
+				completion := execution.ProviderCompletion{PhysicalQuery: query.Spec.Digest, Completeness: execution.CompletenessUnavailable,
+					DataState: execution.DataStateUnknown, RouteFacts: own.RouteFacts}
+				completion.RouteFacts.HistoryStore = nil
+				round.shares[query.Spec.Digest] = &missedShare{completed: true, completion: completion, unanswered: completion}
+			}
+		}
+	}
+}
+
+func (read *missedReading) leave(round *missedRound, query PlannedQuery, why string) {
+	round.notAsked[query.Spec.Digest] = true
+	if read.facts.LeftOut == "" {
+		read.facts.LeftOut = why
+	}
+}
+
+// leaveLate leaves the queries that would not be back in time out of the
+// rounds they would not be for, from the oldest: the primary's rounds are
+// known by then, and wait for no other input past what judging them takes.
+func (read *missedReading) leaveLate() {
+	now, limit := read.source.now(), read.limit(len(read.rounds))
+	for _, query := range read.combined() {
+		if query.primary {
+			continue
+		}
+		for oldest := range query.rounds {
+			if !now.Add(query.taking(read.request.AnsweredMillis, query.rounds[oldest].at)).After(limit) {
+				break
+			}
+			read.leave(query.rounds[oldest], query.specs[oldest], execution.MissedInputNoTime)
+		}
+	}
 }
 
 // planMissedRound is a round as it planned itself when it ran, or why it is
@@ -129,7 +228,7 @@ func (source *Source) planMissedRound(ctx context.Context, contractRef execution
 		return nil, execution.ReaskPlanFailed
 	}
 	round := &missedRound{at: contractRef.Slot.EvaluationTime, contract: contractRef, frozen: frozen,
-		shares: map[execution.PhysicalQueryDigest]*missedShare{}}
+		shares: map[execution.PhysicalQueryDigest]*missedShare{}, notAsked: map[execution.PhysicalQueryDigest]bool{}}
 	primary, salted := false, false
 	for _, query := range prepared.Queries {
 		for _, reason := range query.SkipReasons {
@@ -163,8 +262,10 @@ func (read *missedReading) combined() []*missedQuery {
 	byKey := map[missedQueryKey]*missedQuery{}
 	for _, round := range read.rounds {
 		for _, query := range round.queries {
-			key := missedQueryKey{revision: query.Spec.PlanFacts.QueryRevision,
-				start: query.Spec.ProviderRange.Start - int64(round.at), end: query.Spec.ProviderRange.End - int64(round.at)}
+			if round.notAsked[query.Spec.Digest] {
+				continue
+			}
+			key := missedQueryKeyOf(query, round.at)
 			same := byKey[key]
 			if same == nil {
 				same = &missedQuery{primary: queryRange(query).Primary}
@@ -186,11 +287,15 @@ func (read *missedReading) combined() []*missedQuery {
 	return queries
 }
 
-// shape is how asking for the rounds together changes their queries' answers
-// - the lowest cap of them - and false when one of them cannot be.
-func (read *missedReading) shape() (execution.EarlierShape, bool) {
+// shape is how asking for the rounds together changes the answers of their
+// primary, or of their other inputs - the lowest cap of them - and false when
+// one of them cannot be.
+func (read *missedReading) shape(primary bool) (execution.EarlierShape, bool) {
 	together := execution.EarlierShape{}
 	for _, query := range read.combined() {
+		if query.primary != primary {
+			continue
+		}
 		shape, may := query.shape()
 		if !may {
 			return execution.EarlierShape{}, len(read.rounds) == 1
@@ -227,15 +332,18 @@ func (read *missedReading) keepNewest(most int, outcome execution.ReaskOutcome) 
 	}
 }
 
-// crossesSwitchover is whether a read from the first round's range to the
-// last one's skips a Plan the last round alone does not: a table's salt
-// switchover lies between them.
-func (read *missedReading) crossesSwitchover(ctx context.Context) bool {
-	first, last := read.rounds[0], read.rounds[len(read.rounds)-1]
+// crossesSwitchover is whether a read of the primary, or of the other inputs,
+// from the first of rounds' range to the last one's skips a Plan the last
+// round alone does not: a table's salt switchover lies between them.
+func (read *missedReading) crossesSwitchover(ctx context.Context, rounds []*missedRound, primary bool) bool {
+	first, last := rounds[0], rounds[len(rounds)-1]
 	whole := last.frozen
-	whole.Requirements = append([]execution.DataRequirement(nil), last.frozen.Requirements...)
-	for index := range whole.Requirements {
-		whole.Requirements[index].ProviderLeadSeconds += int64(last.at - first.at)
+	whole.Requirements = nil
+	for _, requirement := range last.frozen.Requirements {
+		if (requirement.Role == execution.InputRolePrimary) == primary {
+			requirement.ProviderLeadSeconds += int64(last.at - first.at)
+			whole.Requirements = append(whole.Requirements, requirement)
+		}
 	}
 	for plan := range read.source.planSkips(ctx, last.contract, whole, false) {
 		if _, own := last.frozen.Skips[plan]; !own {
@@ -245,31 +353,41 @@ func (read *missedReading) crossesSwitchover(ctx context.Context) bool {
 	return false
 }
 
-// taking is how long asking for the newest rounds takes: what the round
-// answered just took for its own range, by how much longer theirs is
-// together.
+// taking is how long asking for the primary of the newest rounds takes: a
+// round is given up for no other input's time (leaveLate).
 func (read *missedReading) taking(rounds int) time.Duration {
-	longest := 1.0
-	oldest := read.rounds[len(read.rounds)-rounds].at
+	longest, oldest := time.Duration(0), read.rounds[len(read.rounds)-rounds].at
 	for _, query := range read.combined() {
-		last := query.specs[len(query.specs)-1].Spec.ProviderRange
-		start := last.Start
-		for index, spec := range query.specs {
-			if query.rounds[index].at >= oldest {
-				start = min(start, spec.Spec.ProviderRange.Start)
-			}
-		}
-		if own := last.End - last.Start; own > 0 {
-			longest = max(longest, float64(last.End-start)/float64(own))
+		if query.primary {
+			longest = max(longest, query.taking(read.request.PrimaryMillis, oldest))
 		}
 	}
-	return time.Duration(float64(read.request.AnsweredMillis)*longest) * time.Millisecond
+	return longest
+}
+
+// taking is how long the query takes for its rounds from oldest on: what the
+// round answered just took for its own range, by how much longer theirs is
+// together.
+func (query *missedQuery) taking(ownMillis uint64, oldest execution.EvaluationTime) time.Duration {
+	last := query.specs[len(query.specs)-1].Spec.ProviderRange
+	start := last.Start
+	for index, spec := range query.specs {
+		if query.rounds[index].at >= oldest {
+			start = min(start, spec.Spec.ProviderRange.Start)
+		}
+	}
+	longer := 1.0
+	if own := last.End - last.Start; own > 0 {
+		longer = max(longer, float64(last.End-start)/float64(own))
+	}
+	return time.Duration(float64(ownMillis)*longer) * time.Millisecond
 }
 
 // limit is when a read of so many rounds is to be back by: each still to be
-// judged after it, and no longer than MissedReadMost.
+// judged after it, the read ended there back by then, and no longer than
+// MissedReadMost.
 func (read *missedReading) limit(rounds int) time.Time {
-	limit := read.request.Until.Add(-time.Duration(rounds) * read.request.RoundTime)
+	limit := read.request.Until.Add(-time.Duration(rounds)*read.request.RoundTime - execution.MissedReadReturn)
 	if most := read.started.Add(execution.MissedReadMost); most.Before(limit) {
 		return most
 	}
@@ -303,14 +421,21 @@ func (read *missedReading) ask(ctx context.Context) {
 		release()
 		return
 	}
+	read.leaveLate()
 	limit := read.limit(len(read.rounds))
 	var running sync.WaitGroup
 	for index, query := range read.combined() {
 		if index > 0 {
-			if release, err = read.permit(ctx, limit); err != nil {
+			took := read.request.AnsweredMillis
+			if query.primary {
+				took = read.request.PrimaryMillis
+			}
+			if release, err = read.permit(ctx, limit.Add(-query.taking(took, query.rounds[0].at))); err != nil {
 				if query.primary {
 					read.drop(read.rounds, execution.ReaskBusy)
 					cancel()
+				} else if read.facts.LeftOut == "" {
+					read.facts.LeftOut = execution.MissedInputBusy
 				}
 				break
 			}
@@ -318,10 +443,16 @@ func (read *missedReading) ask(ctx context.Context) {
 		attempt, sink := read.attempt(query, limit)
 		read.facts.Queries++
 		running.Add(1)
+		if query.primary {
+			read.primaries.Add(1)
+		}
 		// This query's own permit: release is the next one's by the time the
 		// query is sent.
 		go func(release func()) {
 			defer running.Done()
+			if query.primary {
+				defer read.primaries.Done()
+			}
 			read.send(ctx, attempt, sink, release)
 		}(release)
 	}
@@ -340,7 +471,7 @@ func (read *missedReading) permit(ctx context.Context, until time.Time) (func(),
 
 // attempt is the query sent for its rounds, and what takes its answer.
 func (read *missedReading) attempt(query *missedQuery, limit time.Time) (execution.QueryAttempt, *missedSink) {
-	sink := &missedSink{read: read, rounds: query.rounds}
+	sink := &missedSink{read: read, rounds: query.rounds, primary: query.primary}
 	read.mu.Lock()
 	defer read.mu.Unlock()
 	for index, round := range query.rounds {
@@ -376,6 +507,11 @@ func (read *missedReading) send(ctx context.Context, attempt execution.QueryAtte
 	defer read.mu.Unlock()
 	if err == nil {
 		sink.shares[len(sink.shares)-1].complete(completion)
+		if completion.Completeness == execution.CompletenessUnavailable {
+			for _, share := range sink.shares {
+				share.unanswered = completion
+			}
+		}
 	}
 	read.facts.Took = max(read.facts.Took, time.Duration(completion.Stats.QueryMillis)*time.Millisecond)
 	for index := len(completion.RouteFacts.Attempts) - 1; index >= 0 && read.facts.TraceID == ""; index-- {
@@ -410,7 +546,8 @@ func (read *missedReading) dropLocked(round *missedRound, outcome execution.Reas
 	round.dropped = outcome
 	for _, share := range round.shares {
 		read.give(share.bytes)
-		share.batches, share.bytes = nil, 0
+		share.settled.Release()
+		share.batches, share.bytes, share.settled = nil, 0, nil
 	}
 }
 
@@ -427,23 +564,39 @@ func (read *missedReading) give(bytes uint64) {
 // errMissedNoRoom ends a read whose every round was given up for the memory.
 var errMissedNoRoom = errors.New("alarmd access: no room for a missed round's answer")
 
-// takeLocked takes bytes of the room, giving up the oldest rounds for them.
-func (read *missedReading) takeLocked(bytes uint64) error {
+// takeLocked takes bytes of the room for the query's answer, giving up the
+// oldest rounds for its primary's, and for another input's the answers beside
+// the primary's of the oldest: a round is given up for no other input's room.
+func (sink *missedSink) takeLocked(bytes uint64) error {
+	read := sink.read
 	for read.request.Room != nil && !read.request.Room.Take(bytes) {
-		var oldest *missedRound
-		for _, round := range read.rounds {
-			if round.dropped == "" {
-				oldest = round
-				break
-			}
-		}
-		if oldest == nil {
+		oldest := slices.IndexFunc(read.rounds, sink.wants)
+		if oldest < 0 {
 			return errMissedNoRoom
 		}
-		read.dropLocked(oldest, execution.ReaskNoRoom)
+		if sink.primary {
+			read.dropLocked(read.rounds[oldest], execution.ReaskNoRoom)
+		} else {
+			read.leaveAloneLocked(read.rounds[oldest])
+		}
 	}
 	read.held += bytes
 	return nil
+}
+
+// leaveAloneLocked gives up what is kept of a round beside its primary's
+// answer, for the room.
+func (read *missedReading) leaveAloneLocked(round *missedRound) {
+	round.alone = true
+	if read.facts.LeftOut == "" {
+		read.facts.LeftOut = execution.MissedInputNoRoom
+	}
+	for _, query := range round.queries {
+		if share := round.shares[query.Spec.Digest]; share != nil && !queryRange(query).Primary {
+			read.give(share.bytes)
+			share.batches, share.bytes = nil, 0
+		}
+	}
 }
 
 // missedShare is a round's share of one query's answer.
@@ -452,6 +605,12 @@ type missedShare struct {
 	bytes      uint64
 	completion execution.ProviderCompletion
 	completed  bool
+	// unanswered is the completion of the query sent for the round when it
+	// was not answered: the query's, for each of the rounds it was sent for.
+	unanswered execution.ProviderCompletion
+	// settled is the settled points of a history the storage refused, held for
+	// the round's supplement; nil without them.
+	settled *historystore.Held
 }
 
 func (share *missedShare) complete(completion execution.ProviderCompletion) {
@@ -461,14 +620,30 @@ func (share *missedShare) complete(completion execution.ProviderCompletion) {
 // missedSink takes the answer of a query sent for rounds: the last one's own,
 // and each earlier one's share.
 type missedSink struct {
-	read   *missedReading
-	rounds []*missedRound
-	shares []*missedShare
+	read    *missedReading
+	primary bool
+	rounds  []*missedRound
+	shares  []*missedShare
+}
+
+// wants is whether the query's answer is still kept for round.
+func (sink *missedSink) wants(round *missedRound) bool {
+	return round.dropped == "" && (sink.primary || !round.alone)
+}
+
+// lock is the read's, for the query's answer to take room: the primary's at
+// once, another's in what the primary's left.
+func (sink *missedSink) lock() {
+	if !sink.primary {
+		sink.read.primaries.Wait()
+	}
+	sink.read.mu.Lock()
 }
 
 var (
 	_ execution.EarlierSinks          = (*missedSink)(nil)
 	_ execution.RetainedBytesReserver = (*missedSink)(nil)
+	_ execution.RetainedBytesReserver = missedLeftover{}
 )
 
 func (sink *missedSink) ConsumeProviderSeries(_ context.Context, batch execution.ProviderSeriesBatch) error {
@@ -480,16 +655,16 @@ func (sink *missedSink) EarlierSink(round int) execution.EarlierSink {
 }
 
 func (sink *missedSink) keep(round int, batch execution.ProviderSeriesBatch) error {
-	sink.read.mu.Lock()
+	sink.lock()
 	defer sink.read.mu.Unlock()
-	if sink.rounds[round].dropped != "" || batch.Dataset == nil {
+	if !sink.wants(sink.rounds[round]) || batch.Dataset == nil {
 		return sink.wantedLocked()
 	}
 	bytes := batch.Dataset.RetainedBytes()
-	if err := sink.read.takeLocked(bytes); err != nil {
+	if err := sink.takeLocked(bytes); err != nil {
 		return err
 	}
-	if sink.rounds[round].dropped != "" {
+	if !sink.wants(sink.rounds[round]) {
 		// Given up to make the room this batch of its own took.
 		sink.read.give(bytes)
 		return sink.wantedLocked()
@@ -501,18 +676,16 @@ func (sink *missedSink) keep(round int, batch execution.ProviderSeriesBatch) err
 
 // wantedLocked ends the query once none of its rounds is wanted.
 func (sink *missedSink) wantedLocked() error {
-	for _, round := range sink.rounds {
-		if round.dropped == "" {
-			return nil
-		}
+	if slices.ContainsFunc(sink.rounds, sink.wants) {
+		return nil
 	}
 	return errMissedNoRoom
 }
 
 func (sink *missedSink) ReserveRetainedBytes(_ context.Context, bytes uint64) error {
-	sink.read.mu.Lock()
+	sink.lock()
 	defer sink.read.mu.Unlock()
-	return sink.read.takeLocked(bytes)
+	return sink.takeLocked(bytes)
 }
 
 func (sink *missedSink) ReleaseRetainedBytes(bytes uint64) {
@@ -545,6 +718,60 @@ func (earlier missedEarlierSink) CompleteEarlier(completion execution.ProviderCo
 	earlier.sink.shares[earlier.round].complete(completion)
 }
 
+// answerFromHistory finds the settled points of the rounds' comparisons whose
+// history the storage refused, for each round's supplement to hand on
+// (Source.handSettled), as the round's own read would have. They are held as
+// they are kept, a part of what they are built, in the room the rounds' own
+// answers left, and give no round up for it. The newest round's first, and
+// none past the time the read is to be back by.
+func (read *missedReading) answerFromHistory(ctx context.Context) {
+	left := 0
+	for _, round := range read.rounds {
+		if round.dropped == "" {
+			left++
+		}
+	}
+	within := read.limit(left).Sub(read.source.now())
+	if left == 0 || within <= 0 || read.source.config.History == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, within)
+	defer cancel()
+	for _, round := range slices.Backward(read.rounds) {
+		asked := historyAskedBy(ctx, read.request.Contract.Slot, !read.request.Slice.IsZero(), round.queries)
+		for _, query := range round.queries {
+			share := round.shares[query.Spec.Digest]
+			if round.dropped != "" || share == nil || queryRange(query).Primary || ctx.Err() != nil {
+				continue
+			}
+			share.settled = read.source.settledHistory(ctx, round.contract.Slot, asked, query, share.unanswered,
+				missedLeftover{room: read.request.Room})
+		}
+	}
+}
+
+// missedLeftover is the room the rounds' answers left: what is asked of it
+// and does not fit is done without.
+type missedLeftover struct{ room execution.MissedReadRoom }
+
+func (left missedLeftover) ReserveRetainedBytes(_ context.Context, bytes uint64) error {
+	if left.room != nil && !left.room.Take(bytes) {
+		return errMissedNoRoom
+	}
+	return nil
+}
+
+func (left missedLeftover) ReleaseRetainedBytes(bytes uint64) {
+	if left.room != nil {
+		left.room.Give(bytes)
+	}
+}
+
+// ownRef names a completion of a round's query this read made itself.
+func (read *missedReading) ownRef(digest execution.PhysicalQueryDigest) execution.ProviderResultRef {
+	return execution.ProviderResultRef(fmt.Sprintf("%s:missed:%d", digest, read.request.AttemptNo))
+}
+
 // result is what became of each round. One is read when its primary was
 // answered whole; another input of its that was not is unavailable to it, as
 // it is to a round whose own read of it failed.
@@ -557,15 +784,15 @@ func (read *missedReading) result() execution.MissedRead {
 		facts.Rounds[index].Outcome = outcome
 	}
 	for _, round := range read.rounds {
-		outcome, without := round.dropped, false
+		outcome := round.dropped
 		for _, query := range round.queries {
 			share := round.shares[query.Spec.Digest]
+			primary := queryRange(query).Primary
 			switch {
 			case outcome != "":
-			case share != nil && share.completed && share.completion.Completeness == execution.CompletenessFull:
-			case !queryRange(query).Primary:
+			case share != nil && share.completed && share.completion.Completeness == execution.CompletenessFull && (primary || !round.alone):
+			case !primary:
 				read.unansweredLocked(round, query.Spec.Digest)
-				without = true
 			case share == nil || !share.completed || share.completion.Completeness == execution.CompletenessUnavailable:
 				outcome = execution.ReaskAskFailed
 			default:
@@ -579,7 +806,7 @@ func (read *missedReading) result() execution.MissedRead {
 			facts.Rounds[round.index].Outcome = outcome
 			continue
 		}
-		facts.Rounds[round.index] = execution.MissedRoundRead{Read: &missedRead{reading: read, round: round}, WithoutInput: without, Release: func() {
+		facts.Rounds[round.index] = execution.MissedRoundRead{Read: &missedRead{reading: read, round: round}, Release: func() {
 			read.mu.Lock()
 			defer read.mu.Unlock()
 			read.dropLocked(round, execution.ReaskReasked)
@@ -591,16 +818,18 @@ func (read *missedReading) result() execution.MissedRead {
 // unansweredLocked makes a query of the round's one that was not answered:
 // nothing of it is kept, and it completes so.
 func (read *missedReading) unansweredLocked(round *missedRound, digest execution.PhysicalQueryDigest) {
-	completion := execution.ProviderCompletion{Ref: execution.ProviderResultRef(fmt.Sprintf("%s:missed:%d", digest, read.request.AttemptNo)),
+	completion := execution.ProviderCompletion{Ref: read.ownRef(digest),
 		PhysicalQuery: digest, Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown}
+	var settled *historystore.Held
 	if share := round.shares[digest]; share != nil {
+		settled = share.settled
 		read.give(share.bytes)
 		if share.completed && share.completion.Completeness == execution.CompletenessUnavailable {
 			// Why: its attempts.
 			completion.RouteFacts = share.completion.RouteFacts
 		}
 	}
-	round.shares[digest] = &missedShare{completion: completion, completed: true}
+	round.shares[digest] = &missedShare{completion: completion, completed: true, settled: settled}
 }
 
 // missedRead is a missed round's kept read (execution.KeptRead).
@@ -611,6 +840,18 @@ type missedRead struct {
 
 func (read *missedRead) Keeps(digest execution.PhysicalQueryDigest) bool {
 	return read.round.shares[digest] != nil
+}
+
+// takeSettled is the settled points held for a query's refused history, the
+// caller's to give back; nil without them.
+func (read *missedRead) takeSettled(digest execution.PhysicalQueryDigest) *historystore.Held {
+	share := read.round.shares[digest]
+	if share == nil {
+		return nil
+	}
+	settled := share.settled
+	share.settled = nil
+	return settled
 }
 
 // Replay delivers a query's kept series. The room a series takes is given

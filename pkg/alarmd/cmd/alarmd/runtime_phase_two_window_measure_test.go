@@ -14,6 +14,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -299,10 +300,12 @@ type windowMeasureAnswers struct {
 	// (windowMeasureUQFormat).
 	mode, format string
 	// value is what series index has at a minute, windowMeasureValue when
-	// nil. stuck, when set, is asked of each read, by where its range ends
+	// nil: a series of nothing at a range's first is not in its answer. stuck, when set, is asked of each read, by where its range ends
 	// and its slice conditions: one it names is answered 504, at once.
 	value func(index int, at int64) string
 	stuck func(end int64, groups [][]windowMeasureCondition) bool
+	// step is the time between a series' points, windowMeasureStep when zero.
+	step int64
 }
 
 // windowMeasureValue is a series' value where a case gives none of its own:
@@ -433,9 +436,9 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 	}
 	out := bufio.NewWriterSize(writer, 1<<20)
 	if shared {
-		_ = writeWindowMeasureSharedAnswer(out, answers.series, start, end, groups, value)
+		_ = writeWindowMeasureSharedAnswer(out, answers.series, cmp.Or(answers.step, windowMeasureStep), start, end, groups, value)
 	} else {
-		_ = writeWindowMeasureAnswer(out, answers.series, start, end, groups, value)
+		_ = writeWindowMeasureAnswer(out, answers.series, cmp.Or(answers.step, windowMeasureStep), start, end, groups, value)
 	}
 	_ = out.Flush()
 }
@@ -476,8 +479,8 @@ const windowMeasureSharedFrameSeries = 128
 // the shared schema format (accessuq.SharedSchemaMediaType): a version
 // frame, the one schema, frames of series, and the footer with the series
 // and points it carried.
-func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
-	first := (start + windowMeasureStep - 1) / windowMeasureStep * windowMeasureStep
+func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, step, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
+	first := (start + step - 1) / step * step
 	_, _ = out.WriteString("{\"seq\":0,\"v\":1}\n")
 	_, _ = out.WriteString(`{"seq":1,"schemas":[{"id":0,"columns":["_time","_result"],"types":["int64","float64"],` +
 		`"group_keys":["bk_target_cloud_id","bk_target_ip","device_name"]}]}` + "\n")
@@ -495,7 +498,7 @@ func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end in
 	}
 	for index := 0; index < series; index++ {
 		values := windowMeasureSeriesValues(index)
-		if !windowMeasureSeriesIn(groups, values) {
+		if !windowMeasureSeriesIn(groups, values) || value(index, first) == "" {
 			continue
 		}
 		if inFrame == 0 {
@@ -506,7 +509,7 @@ func writeWindowMeasureSharedAnswer(out *bufio.Writer, series int, start, end in
 		inFrame++
 		written++
 		line = fmt.Appendf(line, `{"s":0,"g":["0","198.51.100.%03d","device-%025d"],"r":[`, index%256, index)
-		for at := first; at < end; at += windowMeasureStep {
+		for at := first; at < end; at += step {
 			if at > first {
 				line = append(line, ',')
 			}
@@ -583,14 +586,14 @@ func windowMeasureSeriesCount(series int, groups [][]windowMeasureCondition) int
 // the three dimensions as the largest group's carry them - a cloud id of "0"
 // throughout, the first group-by dimension, as a host's is; an address of
 // fourteen bytes; a device name of 32 - and a point at each step of the range.
-func writeWindowMeasureAnswer(out *bufio.Writer, series int, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
-	first := (start + windowMeasureStep - 1) / windowMeasureStep * windowMeasureStep
+func writeWindowMeasureAnswer(out *bufio.Writer, series int, step, start, end int64, groups [][]windowMeasureCondition, value func(int, int64) string) error {
+	first := (start + step - 1) / step * step
 	_, _ = out.WriteString(`{"series":[`)
 	var line []byte
 	written := 0
 	for index := 0; index < series; index++ {
 		values := windowMeasureSeriesValues(index)
-		if !windowMeasureSeriesIn(groups, values) {
+		if !windowMeasureSeriesIn(groups, values) || value(index, first) == "" {
 			continue
 		}
 		line = line[:0]
@@ -601,7 +604,7 @@ func writeWindowMeasureAnswer(out *bufio.Writer, series int, start, end int64, g
 		line = fmt.Appendf(line, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],`+
 			`"group_keys":["bk_target_cloud_id","bk_target_ip","device_name"],"group_values":["0","198.51.100.%03d","device-%025d"],`+
 			`"values":[`, index%256, index)
-		for at := first; at < end; at += windowMeasureStep {
+		for at := first; at < end; at += step {
 			if at > first {
 				line = append(line, ',')
 			}

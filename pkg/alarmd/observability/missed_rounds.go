@@ -46,6 +46,11 @@ type MissedRoundsReadFacts struct {
 	// planned, for a line of none asked for - and TraceID the trace it was
 	// sent under; empty where none failed or none was sent.
 	Failure, TraceID string
+	// WithoutInput is how many of the rounds asked for again were judged
+	// without an input beside their primary, and LeftOut why one was not
+	// asked for or kept (execution.MissedRead); empty when each was.
+	WithoutInput int
+	LeftOut      string
 	// Slice is the slice the round's read was of, empty for a round read
 	// whole.
 	Slice string
@@ -71,8 +76,11 @@ func appendMissedRoundsRead(attributes []slog.Attr, facts *MissedRoundsReadFacts
 		slog.String("missed_outcomes", strings.Join(facts.Outcomes, ",")), slog.Int("missed_queries", facts.Queries),
 		slog.Int64("missed_waited_ms", facts.WaitedMillis), slog.Int64("missed_took_ms", facts.TookMillis),
 		slog.Int64("missed_judged_ms", facts.JudgedMillis))
+	if facts.WithoutInput > 0 {
+		attributes = append(attributes, slog.Int("missed_without_input", facts.WithoutInput))
+	}
 	for _, named := range []struct{ key, value string }{
-		{"missed_failure", facts.Failure}, {"missed_trace_id", facts.TraceID}, {"missed_slice", facts.Slice},
+		{"missed_left_out", facts.LeftOut}, {"missed_failure", facts.Failure}, {"missed_trace_id", facts.TraceID}, {"missed_slice", facts.Slice},
 	} {
 		if named.value != "" {
 			attributes = append(attributes, slog.String(named.key, named.value))

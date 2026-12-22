@@ -171,6 +171,8 @@ var redisCommandNames = map[string]struct{}{
 	// The feed's run records: each message written appended to its run's
 	// list, and the list's length read with a page of it.
 	"rpush": {}, "llen": {},
+	// The settled history points' day: kept until a moment, not for a time.
+	"expireat": {},
 }
 
 type redisCallMetrics struct {

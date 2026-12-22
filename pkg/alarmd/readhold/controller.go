@@ -1243,9 +1243,10 @@ func (controller *Controller) SlotReadHold(ctx context.Context, schedule executi
 // freezing it: the same check and the same computation as SlotReadHold, on a
 // working copy that is thrown away - no record written, no transition
 // pruned, no clamp counted. An expired range asks it of its last Slot only
-// to compare with its first. A group not seeded yet is refused: seeding
-// counts what it finds, and a question counts nothing; the caller then
-// freezes the Slot the ordinary way.
+// to compare with its first. A group not seeded yet is answered as its first
+// Slot here would be, unless that Slot may wait on a predecessor
+// (seedSettled): such a group is refused, and the caller then freezes the
+// Slot the ordinary way.
 func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGroupSchedule, at execution.EvaluationTime) (time.Duration, error) {
 	if !schedule.Segment.Contains(at) || len(schedule.DuePlanRefs(at)) == 0 {
 		return 0, errors.New("alarmd readhold: invalid Slot schedule")
@@ -1257,7 +1258,7 @@ func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGro
 	if err := controller.checkSlot(state, schedule, spec); err != nil {
 		return 0, err
 	}
-	if !state.seeded {
+	if !controller.seedSettled(state, predecessors) {
 		return 0, ErrNotSeeded
 	}
 	frozen, err := controller.slotHoldOf(state, predecessors, schedule, at, false)
@@ -1267,8 +1268,8 @@ func (controller *Controller) PeekSlotReadHold(schedule execution.FrozenQueryGro
 	return time.Duration(frozen.hold) * time.Millisecond, nil
 }
 
-// ErrNotSeeded refuses a question about a group whose first Slot has not
-// been frozen in this process.
+// ErrNotSeeded refuses a question about a group whose first Slot in this
+// process may wait on a predecessor.
 var ErrNotSeeded = errors.New("alarmd readhold: group not seeded")
 
 // checkSlot is what a Slot's schedule and the group's state must be for its

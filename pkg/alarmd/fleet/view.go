@@ -1848,6 +1848,9 @@ type Anomaly struct {
 	// object's query runs under, the one that would have read its samples
 	// complete, and the samples.
 	ReadEarly *ReadEarlyFacts `json:"read_early,omitempty"`
+	// HistoryStore is on a row whose history the storage refused to read for
+	// its samples: where alarmd's own points in its place are.
+	HistoryStore *HistoryStoreFacts `json:"history_store,omitempty"`
 	// ReadHold is on rows of KindReadHeld: the hold alarmd reads the object
 	// with, the arrival age it was measured from, and the time_delay that
 	// would need none.

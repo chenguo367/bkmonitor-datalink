@@ -33,7 +33,12 @@ type DiagnosisMissedRounds struct {
 	To      int64             `json:"to,omitempty"`
 	Judged  uint64            `json:"judged,omitempty"`
 	GivenUp map[string]uint64 `json:"given_up,omitempty"`
-	Line    string            `json:"line"`
+	// WithoutInput is how many of the Judged were without the history their
+	// comparison is with, and LateMillis how much later the round that asked
+	// for them was judged itself.
+	WithoutInput uint64 `json:"without_input,omitempty"`
+	LateMillis   int64  `json:"late_ms,omitempty"`
+	Line         string `json:"line"`
 }
 
 // missedRoundWords is why a round was given up, as the page says it.
@@ -84,8 +89,14 @@ func diagnosisMissedRounds(waiting *model.MissedRounds, last *model.ReaskSummary
 			why = append(why, fmt.Sprintf("%s %d 轮", missedRoundWords[counted.Outcome], counted.Rounds))
 		}
 		line := fmt.Sprintf("%s 到 %s 有 %d 轮没查到数据，已补判 %d 轮", missedRoundTime(missed.From), missedRoundTime(missed.To), total, missed.Judged)
+		if missed.WithoutInput = last.WithoutInput; missed.WithoutInput > 0 {
+			line += fmt.Sprintf("（其中 %d 轮没拿到用来对比的历史数据，要对比历史的算法没有判）", missed.WithoutInput)
+		}
 		if givenUp > 0 {
 			line += fmt.Sprintf("，放弃 %d 轮：%s", givenUp, strings.Join(why, "、"))
+		}
+		if missed.LateMillis = last.LateMillis; missed.LateMillis >= time.Second.Milliseconds() {
+			line += fmt.Sprintf("，补判它们的那一轮因此晚了 %.1f 秒", float64(missed.LateMillis)/1000)
 		}
 		lines = append(lines, line)
 	}

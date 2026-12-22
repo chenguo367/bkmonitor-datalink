@@ -674,6 +674,11 @@ func openProductionPhaseTwoBundleAssembly(
 		return nil, err
 	}
 	decisions.engine.Store(lookbackEngine)
+	historyKeeper, err := newHistoryKeeper(redisForCaller(runtimeClient, redisfailure.CallerHistoryStore), cfg.Redis.StatePrefix,
+		queryClient.Recheck, flights, lookbackEngine, external.Now, recorder)
+	if err != nil {
+		return nil, err
+	}
 	// The latest records whose address is not their host's, for fleet.get to
 	// name beside the count.
 	addressDiffers := &fleet.AddressDiffersSamples{}
@@ -698,6 +703,7 @@ func openProductionPhaseTwoBundleAssembly(
 		Superseded:                superseded,
 		ObserveSeriesPulled:       seriesPullTally.Add,
 		Lookback:                  lookbackEngine,
+		History:                   historyKeeper,
 		LiveReserve:               liveReserve,
 		MissedReadPermit:          missedReadPermit(flights),
 		PlanSkips: &saltswitch.Skips{
@@ -780,11 +786,7 @@ func openProductionPhaseTwoBundleAssembly(
 	var compatOutputClient redis.UniversalClient
 	stopDiagnosticWriter := func() {}
 	closeLegacyClients := func() error {
-		var errs []error
-		for index, client := range legacyClients {
-			errs = append(errs, closeStep(fmt.Sprintf("close legacy client %d", index), client.Close()))
-		}
-		return errors.Join(errs...)
+		return closeClients("close legacy client", legacyClients)
 	}
 	defer func() {
 		if resultErr != nil {
@@ -1405,6 +1407,7 @@ func openProductionPhaseTwoBundleAssembly(
 		Flights:               flights,
 		LiveReserve:           liveReserve,
 		Lookback:              lookbackEngine,
+		HistoryKeeper:         historyKeeper,
 		ReadHolds:             readHolds,
 		ActivationBlocked:     repository.ActivationBlockedReading,
 		ActivationSkipped:     repository.SkippedTimelinesReading,
@@ -1628,9 +1631,10 @@ func openProductionPhaseTwoBundleAssembly(
 		flow:      flowFactsSource(recorder, cfg.EffectiveRoles()),
 		readEarly: lookbackReadEarly(lookbackEngine, readHolds), lateSeries: lookbackLateSeries(lookbackEngine, readHolds),
 		lookbackLate: lookbackLateRungs(lookbackEngine), lookbackUncovered: lookbackUncovered(lookbackEngine),
-		seriesPlans: realtime.seriesPlans,
-		readHolds:   readHolds.fleetFacts,
-		holdOf:      readHolds.holdOf, onOverdue: overdueEpisodeObserver(logger, recorder),
+		historyStore: historyStoreFacts(historyKeeper),
+		seriesPlans:  realtime.seriesPlans,
+		readHolds:    readHolds.fleetFacts,
+		holdOf:       readHolds.holdOf, onOverdue: overdueEpisodeObserver(logger, recorder),
 		onRestoreUnread: recorder.FleetRestoreUnread,
 		applied:         repository.AppliedActivationRevision,
 		// The due index is the only thing that knows an object was passed over

@@ -52,9 +52,15 @@ func TestTheComparisonsCostIsBoundedAtTenThousandSeries(t *testing.T) {
 		var last realtimeperiod.IdentityCheck
 		for _, n := range []int{1000, 10000} {
 			stream, vm := costShape(n, nested, false), costShape(n, nested, true)
-			start := time.Now()
-			last = realtimeperiod.CompareIdentities(facts, stream, vm)
-			took[n] = time.Since(start)
+			// The quickest of five: what the comparison costs, not what else
+			// the host ran while one of them did.
+			for range 5 { // fixed-wait: five runs of the comparison, nothing waited for
+				start := time.Now()
+				last = realtimeperiod.CompareIdentities(facts, stream, vm)
+				if run := time.Since(start); took[n] == 0 || run < took[n] {
+					took[n] = run
+				}
+			}
 		}
 		ratio := float64(took[10000]) / float64(took[1000])
 		t.Logf("nested %v: 1k %v, 10k %v, ratio %.1f, result %s %v", nested, took[1000], took[10000], ratio, last.Result, last.Names)

@@ -155,7 +155,7 @@ func completenessOf(completion execution.QueryExecutionCompletion) execution.Com
 // read to the next period's first.
 func TestAReadOfTheAggregatePathTakesAPermitAndHasADeadlineOfItsOwn(t *testing.T) {
 	var r *rig
-	clock := func() time.Time { return time.Unix(r.now, 0) }
+	clock := func() time.Time { return time.Unix(r.now.Load(), 0) }
 	flights := newFlights(t, clock, 8)
 	held := -1
 	reader := &vmReader{answer: holding(threeHosts), during: func(context.Context) {
@@ -186,7 +186,7 @@ func TestAReadOfTheAggregatePathTakesAPermitAndHasADeadlineOfItsOwn(t *testing.T
 // read's turn at start + 150, named and counted, and is read then, once; the period judged on it as any other.
 func TestAFirstReadShortOfAPermitIsReadAtTheSecondsTurn(t *testing.T) {
 	var r *rig
-	clock := func() time.Time { return time.Unix(r.now, 0) }
+	clock := func() time.Time { return time.Unix(r.now.Load(), 0) }
 	flights := newFlights(t, clock, 1)
 	reader := &vmReader{answer: holding(threeHosts)}
 	r, buckets, failures, _ := guarded(t, reader, flights)
@@ -221,7 +221,7 @@ func TestAFirstReadShortOfAPermitIsReadAtTheSecondsTurn(t *testing.T) {
 // nothing sent past the process's query budget.
 func TestASecondReadShortOfAPermitReadsThePeriodPartial(t *testing.T) {
 	var r *rig
-	clock := func() time.Time { return time.Unix(r.now, 0) }
+	clock := func() time.Time { return time.Unix(r.now.Load(), 0) }
 	flights := newFlights(t, clock, 1)
 	reader := &vmReader{answer: holding(threeHosts)}
 	r, buckets, failures, stalls := guarded(t, reader, flights)
@@ -257,7 +257,7 @@ func TestAReadNotAnsweredWholeIsCountedByWhy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var r *rig
 			reader := &vmReader{answer: holding(threeHosts)}
-			r, buckets, failures, stalls := guarded(t, reader, newFlights(t, func() time.Time { return time.Unix(r.now, 0) }, 8))
+			r, buckets, failures, stalls := guarded(t, reader, newFlights(t, func() time.Time { return time.Unix(r.now.Load(), 0) }, 8))
 			baseline(t, r, buckets)
 			reader.answer = func(int, int64) (realtimeperiod.VMRead, error) { return tc.answer, errors.New("not whole") }
 			if _, completeness := judged(t, r, 5); completeness != execution.CompletenessPartial {
@@ -276,7 +276,7 @@ func TestAReadNotAnsweredWholeIsCountedByWhy(t *testing.T) {
 func TestTheSlotsContextEndingLeavesThePeriodToBeReadAgain(t *testing.T) {
 	var r *rig
 	reader := &vmReader{answer: holding(threeHosts)}
-	r, buckets, failures, stalls := guarded(t, reader, newFlights(t, func() time.Time { return time.Unix(r.now, 0) }, 8))
+	r, buckets, failures, stalls := guarded(t, reader, newFlights(t, func() time.Time { return time.Unix(r.now.Load(), 0) }, 8))
 	baseline(t, r, buckets)
 	start := startOf(5)
 	if _, _, err := r.read(slotOf(5), start+91); err == nil {
@@ -306,7 +306,7 @@ func (r *rig) readInto(ctx context.Context, evaluation execution.EvaluationTime,
 	if _, found := r.contracts[evaluation]; !found {
 		r.contracts[evaluation], r.plans[evaluation] = realtimeSlot(r.t, evaluation, r.strategies...)
 	}
-	r.now = now
+	r.now.Store(now)
 	return r.source.Execute(ctx, normalRead(r.contracts[evaluation]), consumer)
 }
 
@@ -376,7 +376,7 @@ func TestTheAggregatePathsPointsAreHeldUnderTheSlotsRetainedShare(t *testing.T) 
 				return []string{"a", "b", "c"}
 			}}
 			r, buckets, failures, _ := guarded(t, realtimecrosscheck.NewVMReader(reads, nil),
-				newFlights(t, func() time.Time { return time.Unix(r.now, 0) }, 8))
+				newFlights(t, func() time.Time { return time.Unix(r.now.Load(), 0) }, 8))
 			baseline(t, r, buckets)
 			share := &retainedShare{room: tc.room}
 			start := startOf(5)

@@ -194,7 +194,10 @@ type fleetPublisher struct {
 	// before their data was complete, by object. Nil on a process that runs
 	// no lookback, and the snapshot then carries no such line.
 	readEarly func() map[string]fleet.ReadEarlyFacts
-	readHolds func() map[string]fleet.ReadHoldFacts
+	// historyStore is where the store of settled points is for each owned
+	// object whose history the storage refuses (017); nil without one.
+	historyStore func() map[string]fleet.HistoryStoreFacts
+	readHolds    func() map[string]fleet.ReadHoldFacts
 	// holdOf is a Query Group's read hold as the lookback's group page knows
 	// it, for the overdue episodes; nil without read holds, and an episode's
 	// hold is then unknown. onOverdue hears an episode begin (began) and end.
@@ -875,6 +878,13 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 			skip.Strategies = publisher.strategies(queryGroup)
 			snapshot.GapSkips[queryGroup] = skip
 		}
+	}
+	// Where alarmd's own store of settled points is, on each row whose
+	// history the storage refused.
+	if publisher.historyStore != nil {
+		held := publisher.historyStore()
+		fleet.AttachHistoryStore(snapshot.Anomalies, held)
+		fleet.AttachHistoryStore(snapshot.Demoted, held)
 	}
 	// And the objects whose data stopped: rounds completing, nothing coming
 	// back. In no column, and on the data side's line.

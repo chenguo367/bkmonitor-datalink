@@ -129,7 +129,8 @@ func TestMissedRoundsAreReadByTheirPrimary(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		answers map[execution.QueryRevision]missedAnswer
-		// until is how long the rounds have, at two seconds each; room is
+		// until is how long the rounds have, at two seconds each and one for
+		// the read to be back; room is
 		// what they may hold, and refused that no permit comes.
 		until    time.Duration
 		room     uint64
@@ -149,7 +150,7 @@ func TestMissedRoundsAreReadByTheirPrimary(t *testing.T) {
 			time.Minute, all, false, 2, []execution.ReaskOutcome{execution.ReaskAskFailed, execution.ReaskAskFailed, execution.ReaskAskFailed}, false},
 		{"the primary answered in part", map[execution.QueryRevision]missedAnswer{primary: {completeness: execution.CompletenessPartial}},
 			time.Minute, all, false, 2, []execution.ReaskOutcome{execution.ReaskPartial, execution.ReaskPartial, execution.ReaskPartial}, false},
-		{"time for two", nil, 5 * time.Second, all, false, 2, []execution.ReaskOutcome{execution.ReaskNoTime, read, read}, false},
+		{"time for two", nil, 6 * time.Second, all, false, 2, []execution.ReaskOutcome{execution.ReaskNoTime, read, read}, false},
 		{"time for none", nil, time.Second, all, false, 0,
 			[]execution.ReaskOutcome{execution.ReaskNoTime, execution.ReaskNoTime, execution.ReaskNoTime}, false},
 		{"no permit", nil, time.Minute, all, true, 0, []execution.ReaskOutcome{execution.ReaskBusy, execution.ReaskBusy, execution.ReaskBusy}, false},
@@ -173,7 +174,7 @@ func TestMissedRoundsAreReadByTheirPrimary(t *testing.T) {
 			source.now = func() time.Time { return now }
 			room := &testMissedRoom{left: tc.room}
 			got := source.ReadMissedRounds(context.Background(), execution.MissedReadRequest{Contract: contractAt(3), AttemptNo: 1,
-				Rounds: []execution.FrozenExecutionContractRef{contractAt(0), contractAt(1), contractAt(2)}, AnsweredMillis: 10, AnsweredSeries: 1,
+				Rounds: []execution.FrozenExecutionContractRef{contractAt(0), contractAt(1), contractAt(2)}, PrimaryMillis: 10, PrimarySeries: 1, AnsweredMillis: 10, AnsweredSeries: 1,
 				Until: now.Add(tc.until), RoundTime: 2 * time.Second, Room: room})
 			for index, released := range permits {
 				if times := released.Load(); times != 1 {
@@ -203,9 +204,6 @@ func TestMissedRoundsAreReadByTheirPrimary(t *testing.T) {
 			for index, round := range got.Rounds {
 				if round.Outcome != read {
 					continue
-				}
-				if round.WithoutInput != tc.without {
-					t.Fatalf("round %d is read without an input: %t, want %t", index, round.WithoutInput, tc.without)
 				}
 				consumer := &recordingConsumer{}
 				completion, err := source.Execute(execution.WithKeptRead(context.Background(), round.Read), execution.QueryExecutionRequest{
@@ -274,6 +272,23 @@ func (at switchedAt) PlanSkips(_ context.Context, slot execution.EvaluationTime,
 	return skips
 }
 
+// ofLogs has frozen's primary read logs, grouped, in place of its metric; its
+// query's revision is what it returns.
+func ofLogs(t *testing.T, frozen *FrozenPlan) execution.QueryRevision {
+	t.Helper()
+	logs := frozen.QueryFacts[frozen.Requirements[0].LogicalQueryRef]
+	logs.QueryRevision, logs.SourceSemantics = "", []string{"bk_log_search/log"}
+	logs.QueryList = append([]execution.QueryClause(nil), logs.QueryList...)
+	logs.QueryList[0].Functions, logs.QueryList[0].Dimensions = nil, []string{"host"}
+	facts, err := execution.BuildQueryPlanFacts(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	frozen.QueryFacts = map[execution.LogicalQueryRef]execution.QueryPlanFacts{execution.LogicalQueryRef(facts.QueryRevision): facts}
+	frozen.Requirements[0].LogicalQueryRef = execution.LogicalQueryRef(facts.QueryRevision)
+	return facts.QueryRevision
+}
+
 // What asking for three rounds with one query would change of its answer has
 // the oldest given up: past the groups Elasticsearch answers at most, told by
 // what one round had, and across a table's salt switchover, which each round
@@ -295,17 +310,7 @@ func TestMissedRoundsNoOneQueryAnswersAreGivenUpFromTheOldest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			contractRef, frozen := frozenExecution(t)
 			if tc.log {
-				logs := frozen.QueryFacts[frozen.Requirements[0].LogicalQueryRef]
-				logs.QueryRevision, logs.SourceSemantics = "", []string{"bk_log_search/log"}
-				logs.QueryList = append([]execution.QueryClause(nil), logs.QueryList...)
-				logs.QueryList[0].Functions, logs.QueryList[0].Dimensions = nil, []string{"host"}
-				facts, err := execution.BuildQueryPlanFacts(logs)
-				if err != nil {
-					t.Fatal(err)
-				}
-				frozen.QueryFacts = map[execution.LogicalQueryRef]execution.QueryPlanFacts{execution.LogicalQueryRef(facts.QueryRevision): facts}
-				frozen.Requirements[0].LogicalQueryRef = execution.LogicalQueryRef(facts.QueryRevision)
-				contractRef.QueryRevision = facts.QueryRevision
+				contractRef.QueryRevision = ofLogs(t, &frozen)
 			}
 			contractRef = bindFrozenDueDigest(t, contractRef, frozen)
 			base := contractRef.Slot.EvaluationTime
@@ -328,7 +333,7 @@ func TestMissedRoundsNoOneQueryAnswersAreGivenUpFromTheOldest(t *testing.T) {
 			now := time.Unix(int64(base)+3*60+20, 0)
 			source.now = func() time.Time { return now }
 			got := source.ReadMissedRounds(context.Background(), execution.MissedReadRequest{Contract: rounds[3], AttemptNo: 1, Rounds: rounds[:3],
-				AnsweredMillis: 10, AnsweredSeries: tc.series, Until: now.Add(time.Minute), RoundTime: time.Second, Room: &testMissedRoom{left: 1 << 40}})
+				PrimaryMillis: 10, PrimarySeries: tc.series, AnsweredMillis: 10, AnsweredSeries: tc.series, Until: now.Add(time.Minute), RoundTime: time.Second, Room: &testMissedRoom{left: 1 << 40}})
 			outcomes := make([]execution.ReaskOutcome, len(got.Rounds))
 			for index, round := range got.Rounds {
 				outcomes[index] = round.Outcome

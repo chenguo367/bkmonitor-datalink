@@ -164,6 +164,11 @@ type realtimeSwitchFull struct {
 	// lines are the Worker's observations that are not a success, for the diagnosis.
 	linesMu sync.Mutex
 	lines   []observability.Observation
+	// openWorker opens and starts a Worker process of the ID given, on what the first runs on, as full's Worker: its
+	// metrics and its reader are its own.
+	openWorker func(id string)
+	// killed are the Workers a case let go of as killed: nothing they do after is the case's.
+	killed map[*phaseTwoWorkerBundle]bool
 }
 
 // switchStrategyDocument is the full-flow fixture strategy as a REAL_TIME item over 80 that triggers on two of five
@@ -227,7 +232,7 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	ctx := context.Background()
 	full := &realtimeSwitchFull{t: t, clock: &atomic.Int64{}, redis: redisClient, sink: &recordingPhaseTwoEventSink{},
 		hosts: hosts, vmLabels: vmLabels, hostBasic: hostBasic, disks: answers.disks, bkdb: answers.bkdb,
-		zone: answers.zone}
+		zone: answers.zone, killed: map[*phaseTwoWorkerBundle]bool{}}
 	full.polled.Store(float64(0))
 	full.clock.Store(phaseTwoQueryableSlotBoundary())
 	now := func() time.Time { return time.Unix(full.clock.Load(), 0) }
@@ -308,12 +313,10 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	}
 	full.control = openSplitControlForFullPipeline(t, cfg, now, observability.NopObserver{}, uq.Client())
 	cfg.Roles = roles.Set{roles.Worker}
-	cfg.HTTP.Listen = reserveBundleAddress()
 	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
 		switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
 	full.cfg = cfg
-	full.metrics = metric.NewRecorder(metric.BuildInfo{})
-	external := phaseTwoProductionExternalDependencies{RoleRuntime: openRoleRuntimeForTest(t, cfg), Now: now, HTTPClient: uq.Client(),
+	external := phaseTwoProductionExternalDependencies{Now: now, HTTPClient: uq.Client(),
 		PrepareEvents: preparedEvents(func(enginekafka.DecisionSinkConfig) (productionPhaseTwoEventSink, error) {
 			return full.sink, nil
 		}),
@@ -342,27 +345,36 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	if answers.external != nil {
 		answers.external(&external)
 	}
-	worker, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, full.metrics,
-		observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
-		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
-			return controlplane.NewLegacyRedisStrategySource(client, prefix)
-		},
-		external)
-	if err != nil {
-		t.Fatal(err)
-	}
-	full.worker = worker
-	if answers.opened != nil {
-		answers.opened(worker)
-	}
-	if err := full.worker.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := full.worker.Shutdown(context.Background()); err != nil {
-			t.Error(err)
+	full.openWorker = func(id string) {
+		t.Helper()
+		cfg, external := cfg, external
+		cfg.PhaseTwo.Worker.ID, cfg.HTTP.Listen = id, reserveBundleAddress()
+		external.RoleRuntime = openRoleRuntimeForTest(t, cfg)
+		full.metrics = metric.NewRecorder(metric.BuildInfo{})
+		full.reader.Store(nil)
+		worker, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, full.metrics,
+			observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
+			func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {
+				return controlplane.NewLegacyRedisStrategySource(client, prefix)
+			},
+			external)
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
+		full.worker = worker
+		if answers.opened != nil {
+			answers.opened(worker)
+		}
+		if err := worker.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := worker.Shutdown(context.Background()); err != nil && !full.killed[worker] {
+				t.Error(err)
+			}
+		})
+	}
+	full.openWorker(cfg.PhaseTwo.Worker.ID)
 	return full
 }
 
@@ -783,6 +795,16 @@ func (full *realtimeSwitchFull) diagnose() {
 	for _, outcome := range realtimeruntime.PointOutcomes() {
 		if value := counterValue(full.t, full.metrics, "alarmd_realtime_points_total", map[string]string{"outcome": outcome}); value > 0 {
 			full.t.Logf("points{%s} = %v", outcome, value)
+		}
+	}
+	for _, result := range observability.RealtimeEarlyPointResults() {
+		if value := counterValue(full.t, full.metrics, "alarmd_realtime_early_points_total", map[string]string{"result": result}); value > 0 {
+			full.t.Logf("early points{%s} = %v", result, value)
+		}
+	}
+	for _, cell := range observability.RealtimeEarlyFailureCells() {
+		if value := counterValue(full.t, full.metrics, "alarmd_realtime_early_failures_total", map[string]string{"result": cell[0], "cause": cell[1]}); value > 0 {
+			full.t.Logf("early failures{%s,%s} = %v", cell[0], cell[1], value)
 		}
 	}
 	full.worker.mu.RLock()

@@ -469,6 +469,8 @@ type group struct {
 	interval   time.Duration
 	measured   bool
 	measuredAt time.Time
+	// arrival is what Arrival says.
+	arrival    Arrival
 	completion time.Duration
 	// incompleteFirstReads is how many of its first reads were not whole,
 	// and completeFirstRead whether one ever was: a group whose every first
@@ -551,6 +553,9 @@ type sample struct {
 	probing      bool
 	probeChanged bool
 	settles      bool
+	// confirmed is a sample one of whose rechecks, after the last that found
+	// data arriving, found no more.
+	confirmed    bool
 	completion   time.Duration
 	holdReported bool
 	// emptyFirstRead is a first read complete with no point in it.
@@ -1087,6 +1092,32 @@ func (engine *Engine) QueryDuration(queryGroup execution.QueryGroupIdentity) (ti
 	return state.firstReads.longestSince(engine.options.Now().Add(-state.readingAgeLocked())), true
 }
 
+// Arrival is how long past its window's end a Query Group's data was last
+// seen arriving, by its latest sample that says.
+type Arrival struct {
+	Past time.Duration
+	// At is when the sample said it.
+	At time.Time
+	// Confirmed is a sample whose recheck after that moment found nothing
+	// more. Without one the data was still arriving at the last recheck, and
+	// Past is only the least it takes: the samples to come read deeper.
+	Confirmed bool
+}
+
+// Arrival is the group's Arrival, and false before a sample has said.
+func (engine *Engine) Arrival(queryGroup execution.QueryGroupIdentity) (Arrival, bool) {
+	if engine == nil {
+		return Arrival{}, false
+	}
+	engine.mu.Lock()
+	defer engine.mu.Unlock()
+	state := engine.groups[queryGroup]
+	if state == nil || state.arrival.At.IsZero() {
+		return Arrival{}, false
+	}
+	return state.arrival, true
+}
+
 // readingAgeLocked is how old a reading of the group may be and still bound
 // it: readingsKept of its rounds, the span its readings cover while it reads
 // every round - by its frozen schedule's interval, else the time seen between
@@ -1524,6 +1555,7 @@ func (engine *Engine) finishLocked(state *group, candidate *sample, now time.Tim
 			candidate.completion = candidate.lastChangeAge
 		}
 		candidate.completion = max(candidate.completion, 0)
+		candidate.confirmed = candidate.lastChange+1 < candidate.planned
 		if candidate.settles {
 			state.settle = false
 		}
@@ -1574,11 +1606,13 @@ func (engine *Engine) probedLocked(state *group, candidate *sample, now time.Tim
 		engine.recordLocked(state, candidate, OutcomeCompleted, now)
 	case candidate.probeChanged:
 		engine.counts.probes[key2(candidate.source, ProbeChanged)]++
+		state.arrival = Arrival{Past: candidate.completion, At: now}
 		deepest := len(RungSteps)
 		state.depth, state.clean, state.rest, state.settle = deepest, 0, RungSteps[deepest-1], true
 		engine.recordLocked(state, candidate, OutcomeProbeChanged, now)
 	default:
 		engine.counts.probes[key2(candidate.source, ProbeClean)]++
+		candidate.confirmed = true
 		engine.recordLocked(state, candidate, OutcomeCompleted, now)
 	}
 }
@@ -1592,6 +1626,7 @@ func (engine *Engine) recordLocked(state *group, candidate *sample, outcome stri
 	}
 	completion := candidate.completion
 	state.measured, state.measuredAt, state.completion = true, now, completion
+	state.arrival = Arrival{Past: completion, At: now, Confirmed: candidate.confirmed}
 	engine.noteClassLocked(state, candidate, now)
 	engine.counts.completion[key2(candidate.source, ageBucket(completion))]++
 	engine.counts.maxCompletion[candidate.source] = max(engine.counts.maxCompletion[candidate.source], completion)

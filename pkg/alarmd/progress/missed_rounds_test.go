@@ -115,7 +115,10 @@ func TestTheRecordKeepsHowTheLastMissedRoundsEnded(t *testing.T) {
 	givenUp, more := summary(300, 300, execution.ReaskTooMany), summary(360, 360, execution.ReaskTooMany)
 	givenUp.Open, more.Open = true, true
 	both := &execution.ReaskSummary{First: 300, Last: 360, Open: true, Outcomes: []execution.ReaskOutcomeCount{{Outcome: execution.ReaskTooMany, Rounds: 2}}}
-	whole := &execution.ReaskSummary{First: 300, Last: 420, Outcomes: []execution.ReaskOutcomeCount{
+	// It was judged without its history, and the round asking 900 ms late.
+	asked := summary(420, 420, execution.ReaskReasked)
+	asked.WithoutInput, asked.LateMillis = 1, 900
+	whole := &execution.ReaskSummary{First: 300, Last: 420, WithoutInput: 1, LateMillis: 900, Outcomes: []execution.ReaskOutcomeCount{
 		{Outcome: execution.ReaskReasked, Rounds: 1}, {Outcome: execution.ReaskTooMany, Rounds: 2}}}
 	for index, step := range []struct {
 		round missedRound
@@ -127,7 +130,7 @@ func TestTheRecordKeepsHowTheLastMissedRoundsEnded(t *testing.T) {
 		{missedRound{kind: execution.CompletionPartialGap, move: execution.MissedRoundsMove{Summary: second}}, second},
 		{missedRound{kind: execution.CompletionUnavailable, move: execution.MissedRoundsMove{Transient: true, Summary: givenUp}}, givenUp},
 		{missedRound{kind: execution.CompletionUnavailable, move: execution.MissedRoundsMove{Transient: true, Summary: more}}, both},
-		{missedRound{kind: execution.CompletionFull, move: execution.MissedRoundsMove{Summary: summary(420, 420, execution.ReaskReasked)}}, whole},
+		{missedRound{kind: execution.CompletionFull, move: execution.MissedRoundsMove{Summary: asked}}, whole},
 	} {
 		request := step.round.request(execution.EvaluationTime(60 * (index + 1)))
 		if result, err := store.CommitProgress(context.Background(), request); err != nil || result.Status != execution.ProgressCommitted {
@@ -138,10 +141,14 @@ func TestTheRecordKeepsHowTheLastMissedRoundsEnded(t *testing.T) {
 			t.Fatalf("after commit %d: last reask %+v (%v), want %+v", index, loaded.Progress.LastReask, err, step.want)
 		}
 	}
-	request := missedRound{kind: execution.CompletionFull}.request(480)
-	request.Missed.Summary = &execution.ReaskSummary{First: 240, Last: 240}
-	if _, err := store.CommitProgress(context.Background(), request); err == nil {
-		t.Fatal("a summary that says how no round ended was written")
+	noneEnded, moreWithout := &execution.ReaskSummary{First: 240, Last: 240}, summary(240, 240, execution.ReaskNoTime)
+	moreWithout.WithoutInput = 1
+	for said, refused := range map[string]*execution.ReaskSummary{"how no round ended": noneEnded, "more judged without an input than were judged": moreWithout} {
+		request := missedRound{kind: execution.CompletionFull}.request(480)
+		request.Missed.Summary = refused
+		if _, err := store.CommitProgress(context.Background(), request); err == nil {
+			t.Fatalf("a summary that says %s was written", said)
+		}
 	}
 }
 

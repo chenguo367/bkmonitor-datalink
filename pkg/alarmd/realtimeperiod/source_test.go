@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -280,7 +281,7 @@ type rig struct {
 	strategies []string
 	plans      map[execution.EvaluationTime]access.FrozenPlan
 	contracts  map[execution.EvaluationTime]execution.FrozenExecutionContractRef
-	now        int64
+	now        atomic.Int64 // read by the permits the source waits for, too
 	// facts is what the group's input is read by, realtimeFacts when nil.
 	facts *execution.QueryPlanFacts
 }
@@ -290,13 +291,13 @@ func newRig(t *testing.T, buckets *realtimeperiod.PeriodBuckets, progress *topic
 	t.Helper()
 	r := &rig{t: t, strategies: strategies, plans: map[execution.EvaluationTime]access.FrozenPlan{},
 		contracts: map[execution.EvaluationTime]execution.FrozenExecutionContractRef{}}
-	config.Plans, config.Progress, config.Now = r, progress, func() time.Time { return time.Unix(r.now, 0) }
+	config.Plans, config.Progress, config.Now = r, progress, func() time.Time { return time.Unix(r.now.Load(), 0) }
 	if config.Channels == nil {
 		config.Channels = everEffective()
 	}
 	if config.VMReader != nil && config.Permits == nil {
 		// The process's query permits as the worker has them, on the rig's clock, with room to spare.
-		config.Permits = flightPermits{flights: newFlights(t, func() time.Time { return time.Unix(r.now, 0) }, 8)}
+		config.Permits = flightPermits{flights: newFlights(t, func() time.Time { return time.Unix(r.now.Load(), 0) }, 8)}
 	}
 	source, err := realtimeperiod.NewSource(buckets, config)
 	if err != nil {
@@ -324,7 +325,7 @@ func (r *rig) read(evaluation execution.EvaluationTime, now int64) (execution.Qu
 			r.contracts[evaluation], r.plans[evaluation] = realtimeSlot(r.t, evaluation, r.strategies...)
 		}
 	}
-	r.now = now
+	r.now.Store(now)
 	consumer := &recordingConsumer{}
 	completion, err := r.source.Execute(context.Background(), normalRead(r.contracts[evaluation]), consumer)
 	return completion, consumer, err

@@ -86,9 +86,12 @@ type StrategyReason struct {
 // ReasonFacts is the numbers a sentence was written from, by kind; only the
 // kind the sentence used is present.
 type ReasonFacts struct {
-	ReadHold   *ReadHoldReason   `json:"read_hold,omitempty"`
-	ReadEarly  *ReadEarlyReason  `json:"read_early,omitempty"`
-	DataAbsent *DataAbsentReason `json:"data_absent,omitempty"`
+	ReadHold  *ReadHoldReason  `json:"read_hold,omitempty"`
+	ReadEarly *ReadEarlyReason `json:"read_early,omitempty"`
+	// HistoryStore is a refused history's, where alarmd's own points in its
+	// place are.
+	HistoryStore *HistoryStoreFacts `json:"history_store,omitempty"`
+	DataAbsent   *DataAbsentReason  `json:"data_absent,omitempty"`
 	// FilteredEmpty is a FILTERED_EMPTY row's witness rounds.
 	FilteredEmpty *WitnessFacts   `json:"filtered_empty,omitempty"`
 	Window        *WindowReason   `json:"window,omitempty"`
@@ -267,8 +270,8 @@ func factSentence(check Check, row Anomaly, at time.Time) (string, *ReasonFacts,
 	case check == CheckPlanUnevaluable && refusalNamesStrategyQuery(row.Failure):
 		return "存储拒绝了这条策略的查询：单次查询要读的样本数超过存储的上限（" + row.Failure.Rejection.Class + "），没有在检测；" +
 				"策略负责人加过滤条件，减少查询命中的序列（存储按命中数据块的全部样本计数：改聚合维度不减少，时间范围短于一个数据块后也不再减少）；" +
-				"同一时间多条策略都这样时，先请存储负责人核对单次查询样本上限是否设得过低",
-			&ReasonFacts{Refusal: &RefusalReason{Code: row.Failure.Code}}, true
+				"同一时间多条策略都这样时，先请存储负责人核对单次查询样本上限是否设得过低" + historyStoreWords(row.HistoryStore, at),
+			&ReasonFacts{Refusal: &RefusalReason{Code: row.Failure.Code}, HistoryStore: row.HistoryStore}, true
 	case (check == CheckQueryRefused || check == CheckQueryTargetMissing) && row.Failure != nil && row.Failure.Code != "":
 		return checkSentence(check) + "（查询服务答复 " + row.Failure.Code + "）", &ReasonFacts{Refusal: &RefusalReason{Code: row.Failure.Code}}, true
 	case check == CheckBackendNotAnswering && row.PartialRead != nil && row.PartialRead.ShortSlices < row.PartialRead.Slices:

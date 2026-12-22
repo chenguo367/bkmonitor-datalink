@@ -35,6 +35,13 @@ func TestADiagnosisSaysWhatBecameOfTheRoundsAnOutageLost(t *testing.T) {
 		{"judged late", ProgressFacts{LastReask: &model.ReaskSummary{First: at, Last: at + 120,
 			Outcomes: []model.ReaskOutcomeCount{counted(model.ReaskReasked, 3)}}},
 			`{"from":1790150400,"to":1790150520,"judged":3,"line":"2026-09-23 08:00Z 到 2026-09-23 08:02Z 有 3 轮没查到数据，已补判 3 轮"}`},
+		{"judged late without the history", ProgressFacts{LastReask: &model.ReaskSummary{First: at, Last: at + 120, WithoutInput: 2, LateMillis: 28_932,
+			Outcomes: []model.ReaskOutcomeCount{counted(model.ReaskReasked, 2), counted(model.ReaskNoTime, 1)}}},
+			`{"from":1790150400,"to":1790150520,"judged":2,"given_up":{"no_time":1},"without_input":2,"late_ms":28932,` +
+				`"line":"2026-09-23 08:00Z 到 2026-09-23 08:02Z 有 3 轮没查到数据，已补判 2 轮（其中 2 轮没拿到用来对比的历史数据，要对比历史的算法没有判），放弃 1 轮：这一轮剩下的时间不够 1 轮，补判它们的那一轮因此晚了 28.9 秒"}`},
+		{"judged late at once", ProgressFacts{LastReask: &model.ReaskSummary{First: at, Last: at, LateMillis: 40,
+			Outcomes: []model.ReaskOutcomeCount{counted(model.ReaskReasked, 1)}}},
+			`{"from":1790150400,"to":1790150400,"judged":1,"late_ms":40,"line":"2026-09-23 08:00Z 到 2026-09-23 08:00Z 有 1 轮没查到数据，已补判 1 轮"}`},
 		{"given up, and a new outage on", ProgressFacts{Missed: &model.MissedRounds{From: at + 600, Rounds: 1},
 			LastReask: &model.ReaskSummary{First: at, Last: at + 180, Outcomes: []model.ReaskOutcomeCount{
 				counted(model.ReaskReasked, 1), counted(model.ReaskTooMany, 2), counted(model.ReaskContractExpired, 1)}}},

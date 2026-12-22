@@ -111,10 +111,28 @@ func accountMissedRounds(move *execution.MissedRoundsMove, request execution.Slo
 	if reask.NotPlanned != "" {
 		counts[execution.ReaskPlanFailed] += reask.Total
 	}
+	without := uint64(0)
 	for index := range reask.Rounds {
-		counts[failure.outcomeOf(index)]++
+		outcome := failure.outcomeOf(index)
+		if outcome == reaskedWithoutInput {
+			outcome = execution.ReaskReasked
+			without++
+		}
+		counts[outcome]++
 	}
-	move.Summary = execution.NewReaskSummary(reask.First, max(reask.Last, reask.First), counts)
+	if move.Summary = execution.NewReaskSummary(reask.First, max(reask.Last, reask.First), counts); move.Summary != nil {
+		move.Summary.WithoutInput, move.Summary.LateMillis = without, failure.lateMillis()
+	}
+}
+
+// lateMillis is how much later the round was judged for its missed ones.
+func (failure *roundFailure) lateMillis() int64 {
+	if failure == nil || failure.asked == nil {
+		return 0
+	}
+	failure.asked.mu.Lock()
+	defer failure.asked.mu.Unlock()
+	return failure.asked.late.Milliseconds()
 }
 
 // outcomeOf is what became of the round at index of those to ask for. One
@@ -137,6 +155,9 @@ func (failure *roundFailure) outcomeOf(index int) execution.ReaskOutcome {
 type MissedRoundCounter interface {
 	RecordMissedRounds(outcome string, rounds uint64)
 	RecordMissedRead(read execution.MissedRead)
+	// RecordMissedRoundsWithoutInput counts the missed rounds judged without
+	// an input beside their primary, of those counted as asked for again.
+	RecordMissedRoundsWithoutInput(rounds uint64)
 	// RecordDependencyFailedRound counts a round whose primary was answered
 	// and an input of its other than the primary was not, for a reason a
 	// later read may answer: it is judged without the input, and not again.
@@ -156,6 +177,7 @@ func (coordinator *SlotExecutionCoordinator) countMissedRounds(ctx context.Conte
 		for _, counted := range move.Summary.Outcomes {
 			counter.RecordMissedRounds(string(counted.Outcome), counted.Rounds)
 		}
+		counter.RecordMissedRoundsWithoutInput(move.Summary.WithoutInput)
 	}
 	failure := roundFailureFrom(ctx)
 	if failure == nil || completion.Primary == nil {

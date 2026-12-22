@@ -79,7 +79,9 @@ func TestAReadHoldWriteDeclaresTheContentOfTheSegmentItFreezes(t *testing.T) {
 // confirmUnderContentLeft leaves session's lease confirmed under scope-left,
 // its record's content on the way to digest. The bundle's own rounds write the
 // record too, and one between this write and the confirmation puts it on
-// digest already: it is written again.
+// digest already: it is written again. A confirmation at the instant of the
+// last one, a round's or this one's, confirms nothing (Session.confirm): each
+// is made a moment on.
 func confirmUnderContentLeft(t *testing.T, f *cutoverStallFixture, key, digest string, session *ownership.Session) {
 	t.Helper()
 	ctx := context.Background()
@@ -88,6 +90,7 @@ func confirmUnderContentLeft(t *testing.T, f *cutoverStallFixture, key, digest s
 			"effective_at_ms", strconv.FormatInt(f.now().Add(time.Hour).UnixMilli(), 10)).Err(); err != nil {
 			t.Fatal(err)
 		}
+		f.clock.Add(1)
 		if err := session.Confirm(ctx, f.now()); err != nil {
 			t.Fatal(err)
 		}

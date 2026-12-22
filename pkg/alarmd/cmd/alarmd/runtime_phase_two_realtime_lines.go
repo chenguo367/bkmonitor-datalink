@@ -43,7 +43,7 @@ func (lines realtimeLines) write(queryGroup execution.QueryGroupIdentity, stage 
 
 // waiting writes where a group not held yet waits.
 func (lines realtimeLines) waiting(line realtimeruntime.Waiting) {
-	lines.write(line.QueryGroup, observability.StageRealtimeHoldWaiting, observability.ResultRetrying, realtimeWaitingReason(line.Step), nil,
+	lines.write(line.QueryGroup, observability.StageRealtimeHoldWaiting, observability.ResultRetrying, realtimeWaitingReason(line.Step), line.Err,
 		observability.RealtimeHoldingFacts{Step: line.Step, Attempts: line.Attempts, SinceUnixMilli: line.Since.UnixMilli()})
 }
 

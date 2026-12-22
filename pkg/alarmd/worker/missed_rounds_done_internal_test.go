@@ -166,3 +166,129 @@ func TestARoundWaitsOnceForMissedRoundsNotPlanned(t *testing.T) {
 		t.Fatalf("a round not answered itself: %v, want it to leave them", err)
 	}
 }
+
+// A missed round judged without its history is told apart from one judged with
+// it, in every slice, and counted once with the round's commit: by the attempt
+// that judged it, by the one after that found it judged already, and by none
+// when a slice of it was given up. The page is told how much later the round
+// asking was for them.
+func TestAMissedRoundJudgedWithoutItsHistoryIsCountedOnceByTheCommit(t *testing.T) {
+	const first = execution.EvaluationTime(1_700_000_040)
+	request := execution.SlotExecutionRequest{Reask: &execution.Reask{First: first, Last: first + 180, Total: 4}}
+	request.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: first + 240}
+	for round := 0; round < 4; round++ {
+		one := execution.SlotExecutionRequest{}
+		one.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: first + execution.EvaluationTime(round*60)}
+		request.Reask.Rounds = append(request.Reask.Rounds, one)
+	}
+	slices := map[string][]execution.ReaskOutcome{
+		"one":   {execution.ReaskReasked, reaskedWithoutInput, execution.ReaskReasked, reaskedWithoutInput},
+		"other": {execution.ReaskReasked, execution.ReaskReasked, reaskedWithoutInput, execution.ReaskNoTime},
+	}
+	want := execution.ReaskSummary{First: first, Last: first + 180, WithoutInput: 2, Outcomes: []execution.ReaskOutcomeCount{
+		{Outcome: execution.ReaskReasked, Rounds: 3}, {Outcome: execution.ReaskNoTime, Rounds: 1}}}
+	answered := execution.SlotCompletion{Primary: &execution.PrimaryInputFact{Completeness: execution.CompletenessFull}}
+	coordinator := &SlotExecutionCoordinator{}
+	for _, order := range [][]string{{"one", "other"}, {"other", "one"}} {
+		// The first attempt judged them and was not committed; what the second
+		// finds judged already it does not ask for, and what the first gave up
+		// it gives up again.
+		var done missedDone
+		for attempt := 1; attempt <= 2; attempt++ {
+			missed := coordinator.missedRoundsFor(context.Background(), request)
+			for _, slice := range order {
+				outcomes, left := done.of(request, slice)
+				if wanted := map[int]int{1: 4, 2: map[string]int{"one": 0, "other": 1}[slice]}[attempt]; len(left) != wanted {
+					t.Fatalf("attempt %d: slice %s is asked for %v, want %d rounds", attempt, slice, left, wanted)
+				}
+				for _, index := range left {
+					outcomes[index] = slices[slice][index]
+				}
+				missed.begin()
+				done.keepJudged(request, slice, outcomes)
+				missed.note(slice, outcomes)
+				time.Sleep(3 * time.Millisecond) // fixed-wait: how long a slice asks, which is what is measured
+				missed.end()
+			}
+			got := missedRoundsMove(context.WithValue(context.Background(), roundFailureKey{}, &roundFailure{asked: missed}), request, answered).Summary
+			if got == nil || got.LateMillis < 6 || got.LateMillis > 1000 {
+				t.Fatalf("attempt %d, %v: the summary is %+v, want it to say the round was some 6 ms late", attempt, order, got)
+			}
+			got.LateMillis = 0
+			if !reflect.DeepEqual(*got, want) {
+				t.Errorf("attempt %d, %v: the summary is %+v, want %+v", attempt, order, *got, want)
+			}
+			if err := got.Validate(); err != nil {
+				t.Errorf("attempt %d, %v: %v", attempt, order, err)
+			}
+		}
+	}
+}
+
+// Slices asking side by side are one wait of the round's.
+func TestSlicesAskingSideBySideAreOneWait(t *testing.T) {
+	missed := &missedRounds{}
+	began := time.Now()
+	missed.begin()
+	time.Sleep(20 * time.Millisecond) // fixed-wait: how long one slice asks, which is what is measured
+	missed.begin()
+	time.Sleep(20 * time.Millisecond) // fixed-wait: how long two ask side by side
+	missed.end()
+	if missed.late != 0 {
+		t.Fatalf("%s late with a slice still asking", missed.late)
+	}
+	missed.end()
+	if took := time.Since(began); missed.late < 40*time.Millisecond || missed.late > took {
+		t.Fatalf("two slices that asked for %s between them made the round %s late", took, missed.late)
+	}
+}
+
+// A process that has judged no round yet does not take judging one for
+// nothing: the time of its missed rounds would be asked away.
+func TestARoundsTimeIsNotNothingBeforeOneIsMeasured(t *testing.T) {
+	tail := time.Duration(0)
+	coordinator := &SlotExecutionCoordinator{ports: Ports{PostQueryTail: func(execution.QueryGroupIdentity) time.Duration { return tail }}}
+	missed := &missedRounds{coordinator: coordinator}
+	if got := missed.roundTime(); got != time.Second {
+		t.Errorf("before any is measured a round takes %s, want a second", got)
+	}
+	tail = 40 * time.Millisecond
+	if got := missed.roundTime(); got != tail {
+		t.Errorf("with 40 ms measured a round takes %s", got)
+	}
+	coordinator.ports.PostQueryTail = nil
+	if got := missed.roundTime(); got != time.Second {
+		t.Errorf("with nothing to measure by a round takes %s, want a second", got)
+	}
+}
+
+// What the missed rounds are estimated from is told apart: the primary's own
+// time and series, which decide how many are asked for, and the slowest and
+// the largest answered, which the history may be. A query not answered is no measure of either, and is
+// named.
+func TestTheRoundsOwnAnswersAreToldApart(t *testing.T) {
+	query := func(digest string, primary bool, completeness execution.Completeness, millis, series uint64) execution.PhysicalQueryCompletion {
+		return execution.PhysicalQueryCompletion{PhysicalQuery: execution.PhysicalQueryDigest(digest), Completeness: completeness,
+			Range: &execution.PhysicalQueryRange{Primary: primary}, Stats: execution.ProviderStats{QueryMillis: millis, Series: series}}
+	}
+	late := query("last week", false, execution.CompletenessUnavailable, 30_000, 0)
+	got := ownAnswersOf(execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{
+		query("now", true, execution.CompletenessFull, 40, 7), query("yesterday", false, execution.CompletenessPartial, 9_000, 12), late}})
+	want := ownAnswers{primary: true, primaryMillis: 40, primarySeries: 7, slowest: 9_000, series: 12, unanswered: []execution.PhysicalQueryCompletion{late}, without: true}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the round's answers are %+v, want %+v", got, want)
+	}
+	// Refused by the storage and answered from its settled points: the round
+	// has it, and the storage is no more to be asked for the missed rounds'.
+	settled := query("last week", false, execution.CompletenessFull, 30_000, 7)
+	settled.RouteFacts.HistoryStore = &execution.HistoryStoreFact{Points: 1}
+	got = ownAnswersOf(execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{
+		query("now", true, execution.CompletenessFull, 40, 7), settled}})
+	if want := (ownAnswers{primary: true, primaryMillis: 40, primarySeries: 7, slowest: 40, series: 7, unanswered: []execution.PhysicalQueryCompletion{settled}}); !reflect.DeepEqual(got, want) {
+		t.Errorf("with a history answered from the store the round's answers are %+v, want %+v", got, want)
+	}
+	if got := ownAnswersOf(execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{
+		query("now", true, execution.CompletenessUnavailable, 30_000, 0), query("yesterday", false, execution.CompletenessFull, 10, 1)}}); got.primary {
+		t.Error("a round whose primary was not answered is taken for answered by its history")
+	}
+}

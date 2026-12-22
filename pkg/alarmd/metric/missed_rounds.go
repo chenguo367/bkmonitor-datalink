@@ -22,6 +22,7 @@ import (
 type missedRoundsMetrics struct {
 	rounds, reads, readSeconds   *prometheus.CounterVec
 	recordLost, dependencyFailed prometheus.Counter
+	withoutInput                 prometheus.Counter
 }
 
 // missedReadResults are how a read of missed rounds came back, and
@@ -70,7 +71,14 @@ func newMissedRoundsMetrics() missedRoundsMetrics {
 			Subsystem: metricSubsystem, Name: "dependency_failed_rounds_total",
 			Help: "Rounds whose own query was answered and a query for another input of theirs - the history a ring ratio " +
 				"compares with - was not, for a reason asking again may answer. Such a round is judged without the input " +
-				"and is not judged again.",
+				"and is not judged again. A missed round judged so is not here but in missed_rounds_without_input_total.",
+		}),
+		withoutInput: prometheus.NewCounter(prometheus.CounterOpts{
+			Subsystem: metricSubsystem, Name: "missed_rounds_without_input_total",
+			Help: "Missed rounds asked for again and judged, of missed_rounds_total's reasked, without an input beside their own " +
+				"query - the history a comparison is with: it was not answered, or not asked for, the round asking having " +
+				"had no answer to its own or no time left for it. What compares with it says nothing of the round, neither " +
+				"an alert nor its end; what does not is judged as ever.",
 		}),
 	}
 	for _, outcome := range execution.ReaskOutcomes {
@@ -86,7 +94,7 @@ func newMissedRoundsMetrics() missedRoundsMetrics {
 }
 
 func (m missedRoundsMetrics) collectors() []prometheus.Collector {
-	return []prometheus.Collector{m.rounds, m.reads, m.readSeconds, m.recordLost, m.dependencyFailed}
+	return []prometheus.Collector{m.rounds, m.reads, m.readSeconds, m.recordLost, m.dependencyFailed, m.withoutInput}
 }
 
 // RecordMissedRounds counts rounds that ended in outcome; one outside
@@ -117,6 +125,14 @@ func (r *Recorder) RecordMissedRead(read execution.MissedRead) {
 func (r *Recorder) RecordMissedRoundsRecordLost() {
 	if r != nil {
 		r.phaseTwo.missedRounds.recordLost.Inc()
+	}
+}
+
+// RecordMissedRoundsWithoutInput counts missed rounds judged without an input
+// beside their primary.
+func (r *Recorder) RecordMissedRoundsWithoutInput(rounds uint64) {
+	if r != nil {
+		r.phaseTwo.missedRounds.withoutInput.Add(float64(rounds))
 	}
 }
 

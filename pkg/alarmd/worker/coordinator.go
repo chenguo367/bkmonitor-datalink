@@ -715,7 +715,8 @@ func (coordinator *SlotExecutionCoordinator) Execute(
 	if request.Supplement != nil {
 		// Before the evidence mark is armed: a supplement neither begins nor
 		// completes its Slot, so it has nothing of either to leave behind.
-		return coordinator.executeSupplement(withSlotTrace(ctx, request), request)
+		result, _, err := coordinator.executeSupplement(withSlotTrace(ctx, request), request)
+		return result, err
 	}
 	// Before the attempt's own context is made: its missed rounds are not
 	// its round's.

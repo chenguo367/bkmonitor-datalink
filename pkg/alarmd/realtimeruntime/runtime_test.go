@@ -10,6 +10,7 @@
 package realtimeruntime_test
 
 import (
+	"errors"
 	"reflect"
 	"sort"
 	"sync"
@@ -103,13 +104,15 @@ func TestAGroupNotHeldYetSaysWhereItWaits(t *testing.T) {
 	if got := r.snapshot(&r.holds); !reflect.DeepEqual(got, want) {
 		t.Fatalf("holds = %v, want %v", got, want)
 	}
+	// Each line with what refused its try, as the fixture's reads fail.
+	progress, plans := errors.New("fixture: Progress unread"), errors.New("fixture: Plans unread")
 	wantWaiting := []realtimeruntime.Waiting{
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 1, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 2, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 4, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 8, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 1, Since: now},
-		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 2, Since: now},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 1, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 2, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 4, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepProgress, Attempts: 8, Since: now, Err: progress},
+		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 1, Since: now, Err: plans},
+		{QueryGroup: "g2", Step: realtimeruntime.StepPlans, Attempts: 2, Since: now, Err: plans},
 	}
 	r.mu.Lock()
 	waiting, attempts := append([]realtimeruntime.Waiting(nil), r.waiting...), append([]int(nil), r.attempts...)

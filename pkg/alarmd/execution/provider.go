@@ -593,6 +593,16 @@ type ProviderRouteFacts struct {
 	// period closes (016 B5 section 3). Omitted when none was, so every
 	// other route encodes as it did.
 	EarlyEvents map[string]EarlyEventFact `json:",omitempty"`
+	// HistoryStore says the query was refused and answered from its settled
+	// points instead (access.HistoryStore): the attempts beside it are the
+	// refusal. Omitted on every other route.
+	HistoryStore *HistoryStoreFact `json:",omitempty"`
+}
+
+// HistoryStoreFact is how many settled points a refused history read was
+// answered from.
+type HistoryStoreFact struct {
+	Points int `json:"points"`
 }
 
 // Why a Plan judges no absence this round (ProviderRouteFacts.NoDataWithheld).

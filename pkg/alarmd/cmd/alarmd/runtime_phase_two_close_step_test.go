@@ -43,18 +43,22 @@ func (conn *unansweredConn) Close() error {
 	return err
 }
 
-// A stop that finds a command's context just ended closes a connection the
-// Redis client closed itself. It is a stop that went well; a close that failed
-// is still said, with its step.
-func TestAStopClosesAClientWhoseConnectionIsClosedAlready(t *testing.T) {
+// clientClosedInPart is a client that has closed its one connection itself, the
+// context of the command on it having ended, and not let it go yet.
+func clientClosedInPart(t *testing.T) *redis.Client {
+	t.Helper()
 	near, far := net.Pipe()
-	t.Cleanup(func() { _, _ = near.Close(), far.Close() })
 	conn := &unansweredConn{Conn: near, closed: make(chan struct{}), letGo: make(chan struct{})}
 	client := redis.NewClient(&redis.Options{MaxRetries: -1, ReadTimeout: -1, WriteTimeout: -1,
 		Dialer: func(context.Context, string, string) (net.Conn, error) { return conn, nil }})
 	ctx, cancel := context.WithCancel(testwait.Context(t))
 	answered := make(chan error, 1)
 	go func() { answered <- client.Ping(ctx).Err() }()
+	t.Cleanup(func() {
+		close(conn.letGo)
+		<-answered
+		_, _ = near.Close(), far.Close()
+	})
 	testwait.Until(t, "the command holds the connection", func() bool { return client.PoolStats().TotalConns == 1 })
 	cancel()
 	select {
@@ -62,9 +66,14 @@ func TestAStopClosesAClientWhoseConnectionIsClosedAlready(t *testing.T) {
 	case <-testwait.Expired(t):
 		t.Fatal("the client did not close the connection of the command whose context ended")
 	}
-	err := client.Close()
-	close(conn.letGo)
-	<-answered
+	return client
+}
+
+// A stop that finds a command's context just ended closes a connection the
+// Redis client closed itself. It is a stop that went well; a close that failed
+// is still said, with its step.
+func TestAStopClosesAClientWhoseConnectionIsClosedAlready(t *testing.T) {
+	err := clientClosedInPart(t).Close()
 	if !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Close() error = %v, want the connection said closed already", err)
 	}
@@ -74,5 +83,21 @@ func TestAStopClosesAClientWhoseConnectionIsClosedAlready(t *testing.T) {
 	failed := errors.New("no route to host")
 	if err := closeStep("close control", failed); !errors.Is(err, failed) || err.Error() != "close control: no route to host" {
 		t.Errorf("the step says %v, want the failure and the step", err)
+	}
+}
+
+// Of several clients closed together the one closed already is not said, and
+// does not hide the one whose close failed.
+func TestAClientClosedAlreadyDoesNotHideOneWhoseCloseFailed(t *testing.T) {
+	failing := redis.NewClient(&redis.Options{})
+	if err := failing.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := closeClients("close owned client", []redis.UniversalClient{clientClosedInPart(t), failing}); err == nil ||
+		err.Error() != "close owned client 1: redis: client is closed" {
+		t.Errorf("closing both says %v, want the second's failure alone", err)
+	}
+	if err := closeClients("close owned client", []redis.UniversalClient{clientClosedInPart(t)}); err != nil {
+		t.Errorf("closing the one closed already says %v, want nothing", err)
 	}
 }

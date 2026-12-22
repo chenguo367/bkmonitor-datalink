@@ -49,6 +49,17 @@ func KeptReadOf(ctx context.Context) (KeptRead, bool) {
 // most, their permits' wait included: how late its own alerts are for it.
 const MissedReadMost = 30 * time.Second
 
+// MissedReadReturn is what a read of missed rounds that runs out of its time
+// has to come back in beside what judging the rounds takes: a query its
+// deadline ends returns after it, and the rounds its primary was answered for
+// are still judged then.
+const MissedReadReturn = time.Second
+
+// MissedRoundTimeUnmeasured is what judging one missed round is taken for by
+// a process that measured no round yet: over the slow end of what rounds take
+// after their query (LiveReserve), 0.5 to 0.7 s where it was read.
+const MissedRoundTimeUnmeasured = time.Second
+
 // MissedRoundReader asks a round's missed rounds again (018): one read of the
 // round's own queries over the ranges of all of them, split between them.
 type MissedRoundReader interface {
@@ -68,14 +79,25 @@ type MissedReadRequest struct {
 	Slice InputSlice
 	// Rounds is the missed rounds, oldest first.
 	Rounds []FrozenExecutionContractRef
-	// AnsweredMillis is how long the slowest of the round's own queries took,
-	// and AnsweredSeries the most series one of them was answered with: what
-	// the time and the size of asking for the missed ones are estimated from.
+	// PrimaryMillis is how long the round's own primary query took,
+	// AnsweredMillis how long the slowest of its queries answered did, and
+	// PrimarySeries and AnsweredSeries the most series its primary and one of
+	// them were answered with: what the time and the size of asking for the
+	// missed ones are estimated from.
+	PrimaryMillis  uint64
+	PrimarySeries  uint64
 	AnsweredMillis uint64
 	AnsweredSeries uint64
+	// Unanswered is the round's own queries beside its primary that the
+	// storage did not answer, one answered from its settled points instead
+	// (HistoryStoreFact) among them. The missed rounds' are not asked for: the
+	// same query over a longer range, at once, is one the round would wait for
+	// in vain.
+	Unanswered []PhysicalQueryCompletion
 	// Until is when the last of the missed rounds has to be judged by, and
 	// RoundTime what judging one of them takes: the read is to be back that
-	// long before Until for each round it asks for, and within MissedReadMost.
+	// long before Until for each round it asks for, MissedReadReturn beside
+	// it, and within MissedReadMost.
 	Until     time.Time
 	RoundTime time.Duration
 	// Room takes the memory what is read holds; nil takes none.
@@ -104,16 +126,30 @@ type MissedRead struct {
 	// the trace a query was sent under, for the provider's own record of it.
 	Failure string
 	TraceID string
+	// LeftOut is why an input other than the primary was not asked for or not
+	// kept, for some round or for all: one of the MissedInput words, or of
+	// the outcomes of rounds no one query is sent for; empty for none.
+	LeftOut string
 }
+
+// Why an input of missed rounds other than their primary was not asked for or
+// not kept (MissedRead.LeftOut).
+const (
+	// MissedInputOwnUnanswered is that the round's own was not answered.
+	MissedInputOwnUnanswered = "own_unanswered"
+	// MissedInputNoTime is that it would not be back in the time there is.
+	MissedInputNoTime = "no_time"
+	// MissedInputBusy is that no permit came by when it could still be back.
+	MissedInputBusy = "busy"
+	// MissedInputNoRoom is that its answer did not fit beside the primary's.
+	MissedInputNoRoom = "no_room"
+)
 
 // MissedRoundRead is one missed round's: the read its supplement runs on, or
 // the outcome that ends it without one.
 type MissedRoundRead struct {
 	Read    KeptRead
 	Outcome ReaskOutcome
-	// WithoutInput says an input other than the primary was not read: the
-	// round is judged without it, as a round is whose own read of it failed.
-	WithoutInput bool
 	// Release gives back what the read still holds of the room, whatever of
 	// it was replayed; nil without a read.
 	Release func()

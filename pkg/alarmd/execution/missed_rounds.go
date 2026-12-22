@@ -86,6 +86,14 @@ type ReaskSummary struct {
 	// Open says the run is not over: these were given up while no round was
 	// answered yet, and the ones accounted for next join them (After).
 	Open bool `json:"open,omitempty"`
+	// WithoutInput is how many of the rounds asked for again were judged
+	// without an input beside their primary that was not answered, a
+	// comparison's history: the Levels that need it say nothing of them. A
+	// count of its own, no outcome: a build before it reads the record.
+	WithoutInput uint64 `json:"without_input,omitempty"`
+	// LateMillis is how much later than on its own the round that asked for
+	// them was judged, asking and judging them: its alerts are as late.
+	LateMillis int64 `json:"late_ms,omitempty"`
 }
 
 // NewReaskSummary is the summary of rounds from first to last, each outcome
@@ -115,6 +123,7 @@ func (summary *ReaskSummary) After(before *ReaskSummary) *ReaskSummary {
 	}
 	joined := NewReaskSummary(before.First, summary.Last, counts)
 	joined.Open = summary.Open
+	joined.WithoutInput, joined.LateMillis = before.WithoutInput+summary.WithoutInput, before.LateMillis+summary.LateMillis
 	return joined
 }
 
@@ -129,6 +138,13 @@ func (summary ReaskSummary) Validate() error {
 		if counted.Rounds == 0 || index > 0 && reaskOutcomeRank(summary.Outcomes[index-1].Outcome) >= reaskOutcomeRank(counted.Outcome) {
 			return errors.New("alarmd execution: a reask summary counts each outcome once, in order")
 		}
+	}
+	reasked := uint64(0)
+	if summary.Outcomes[0].Outcome == ReaskReasked {
+		reasked = summary.Outcomes[0].Rounds
+	}
+	if summary.WithoutInput > reasked || summary.LateMillis < 0 {
+		return errors.New("alarmd execution: a reask summary's rounds judged without an input are of those judged")
 	}
 	return nil
 }

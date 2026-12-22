@@ -185,3 +185,8 @@ func SetNoDataSegmentGroups(coordinator *SlotExecutionCoordinator, groups int) {
 func RetainedInputOf(consumer execution.QueryExecutionConsumer) uint64 {
 	return consumer.(*streamedExecution).retainedByPhase[retainPhaseInput]
 }
+
+// RetainedInputPeakOf is the most of it the Slot has held.
+func RetainedInputPeakOf(consumer execution.QueryExecutionConsumer) uint64 {
+	return consumer.(*streamedExecution).phasePeak[retainPhaseInput]
+}

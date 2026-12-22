@@ -45,6 +45,40 @@ type missedRounds struct {
 	slices map[string][]execution.ReaskOutcome
 	// longest is the longest a supplement of this attempt took.
 	longest time.Duration
+	// asking is how many slices ask for the rounds and judge them now, since
+	// when one has, and late how long some had before: how much later the
+	// round is judged for them.
+	asking int
+	since  time.Time
+	late   time.Duration
+}
+
+// reaskedWithoutInput is a missed round judged (execution.ReaskReasked)
+// without an input beside its primary, which was not answered: what compares
+// with it has nothing to say of the round. It is the worker's own word, told
+// apart until the round's commit counts it (ReaskSummary.WithoutInput).
+const reaskedWithoutInput execution.ReaskOutcome = "reasked_without_input"
+
+// judgedLate is whether outcome is of a round that was judged.
+func judgedLate(outcome execution.ReaskOutcome) bool {
+	return outcome == execution.ReaskReasked || outcome == reaskedWithoutInput
+}
+
+// begin and end hold a slice's part of what the round waits for.
+func (missed *missedRounds) begin() {
+	missed.mu.Lock()
+	defer missed.mu.Unlock()
+	if missed.asking++; missed.asking == 1 {
+		missed.since = time.Now()
+	}
+}
+
+func (missed *missedRounds) end() {
+	missed.mu.Lock()
+	defer missed.mu.Unlock()
+	if missed.asking--; missed.asking == 0 {
+		missed.late += time.Since(missed.since)
+	}
 }
 
 // missedRoundsFor is the missed rounds request asks for, nil for none.
@@ -57,13 +91,14 @@ func (coordinator *SlotExecutionCoordinator) missedRoundsFor(ctx context.Context
 }
 
 // note keeps what became of the rounds in one slice. A round is asked for
-// again when every slice was: the first that was not says why.
+// again when every slice was: the first that was not says why. It is judged
+// without an input when some slice was.
 func (missed *missedRounds) note(slice string, outcomes []execution.ReaskOutcome) {
 	missed.mu.Lock()
 	defer missed.mu.Unlock()
 	missed.slices[slice] = outcomes
 	for index, outcome := range outcomes {
-		if held := missed.outcomes[index]; held == "" || held == execution.ReaskReasked {
+		if held := missed.outcomes[index]; held == "" || held == execution.ReaskReasked || held == reaskedWithoutInput && !judgedLate(outcome) {
 			missed.outcomes[index] = outcome
 		}
 	}
@@ -81,13 +116,17 @@ func (missed *missedRounds) in(slice string) []execution.ReaskOutcome {
 
 // roundTime is how long judging one of the rounds takes: as the Query
 // Group's rounds take after their query, until one was judged here - written
-// whole, which a round is not when its series are steady.
+// whole, which a round is not when its series are steady - and as
+// execution.MissedRoundTimeUnmeasured where neither was measured.
 func (missed *missedRounds) roundTime() time.Duration {
 	missed.mu.Lock()
 	longest := missed.longest
 	missed.mu.Unlock()
 	if tail := missed.coordinator.ports.PostQueryTail; tail != nil {
 		longest = max(longest, tail(missed.request.Contract.Slot.QueryGroup))
+	}
+	if longest <= 0 {
+		return execution.MissedRoundTimeUnmeasured
 	}
 	return longest
 }
@@ -108,8 +147,8 @@ func (missed *missedRounds) roundTime() time.Duration {
 // the attempt ends as it does for its own.
 func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completion execution.QueryExecutionCompletion) error {
 	stream.missedEnded = time.Time{}
-	answered, millis, series := answeredPrimary(completion)
-	if !answered {
+	own := ownAnswersOf(completion)
+	if !own.primary {
 		return nil
 	}
 	slice, missed := stream.slice.leaf.Slice, stream.missed
@@ -129,7 +168,9 @@ func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completi
 	step := &missedStep{missed: missed, room: &missedRoom{stream: stream}, until: stream.missedUntil(ctx),
 		left: left, outcomes: outcomes}
 	defer step.room.close()
-	err := step.run(stepCtx, slice, millis, series)
+	missed.begin()
+	err := step.run(stepCtx, slice, own)
+	missed.end()
 	// The next attempt asks again for whatever this one did not judge: until
 	// the round is committed the slice may be short of it, and what kept
 	// them from being judged now need not then.
@@ -187,20 +228,38 @@ func (run *sliceRun) landSlice(stream *streamedExecution, leaf inputslice.Leaf) 
 	return stream.slices.landSliceRead(&stream.slice, leaf)
 }
 
-// answeredPrimary is whether the primary query of the read was answered, whole
-// or in part - a Query Group read by queries has one, its Plans' window being
-// the query's own step - how long the slowest query answered took, and the most series
-// one of them was answered with.
-func answeredPrimary(completion execution.QueryExecutionCompletion) (bool, uint64, uint64) {
-	answered, slowest, series := false, uint64(0), uint64(0)
+// ownAnswers is how the round's own queries were answered.
+type ownAnswers struct {
+	// primary is whether the primary query was, whole or in part - a Query
+	// Group read by queries has one, its Plans' window being the query's own
+	// step - primaryMillis how long it took and primarySeries the series it
+	// was answered with.
+	primary                      bool
+	primaryMillis, primarySeries uint64
+	// slowest is how long the slowest query answered took, and series the
+	// most series one of them was answered with.
+	slowest, series uint64
+	// unanswered is the queries the storage did not answer, and without
+	// whether one of them was not from its settled points either
+	// (HistoryStoreFact). How long one took is no measure of an answer.
+	unanswered []execution.PhysicalQueryCompletion
+	without    bool
+}
+
+func ownAnswersOf(completion execution.QueryExecutionCompletion) ownAnswers {
+	own := ownAnswers{}
 	for _, query := range completion.PhysicalQueries {
-		if query.Completeness == execution.CompletenessUnavailable {
+		if none := query.Completeness == execution.CompletenessUnavailable; none || query.RouteFacts.HistoryStore != nil {
+			own.unanswered, own.without = append(own.unanswered, query), own.without || none
 			continue
 		}
-		answered = answered || query.Range != nil && query.Range.Primary
-		slowest, series = max(slowest, query.Stats.QueryMillis), max(series, query.Stats.Series)
+		if query.Range != nil && query.Range.Primary {
+			own.primary, own.primaryMillis = true, max(own.primaryMillis, query.Stats.QueryMillis)
+			own.primarySeries = max(own.primarySeries, query.Stats.Series)
+		}
+		own.slowest, own.series = max(own.slowest, query.Stats.QueryMillis), max(own.series, query.Stats.Series)
 	}
-	return answered, slowest, series
+	return own
 }
 
 // laterSlices is what reading the slices after the one just read takes: the
@@ -231,7 +290,8 @@ func (stream *streamedExecution) missedUntil(ctx context.Context) time.Time {
 	until := execution.ExecutionDeadline(ctx)
 	if until.IsZero() {
 		missed := stream.missed
-		return missed.coordinator.now().Add(execution.MissedReadMost + time.Duration(len(missed.outcomes))*missed.roundTime())
+		return missed.coordinator.now().Add(execution.MissedReadMost + execution.MissedReadReturn +
+			time.Duration(len(missed.outcomes))*missed.roundTime())
 	}
 	return until.Add(-stream.slice.later)
 }
@@ -247,7 +307,7 @@ type missedStep struct {
 	outcomes []execution.ReaskOutcome
 }
 
-func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, millis, series uint64) error {
+func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, own ownAnswers) error {
 	missed := step.missed
 	reask, ports := missed.request.Reask, missed.coordinator.ports
 	rounds := make([]execution.FrozenExecutionContractRef, len(step.left))
@@ -257,7 +317,8 @@ func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, mil
 	read := execution.MissedRead{}
 	if ports.MissedRounds != nil {
 		read = ports.MissedRounds.ReadMissedRounds(ctx, execution.MissedReadRequest{Contract: missed.request.Contract,
-			AttemptNo: missed.request.AttemptNo, Slice: slice, Rounds: rounds, AnsweredMillis: millis, AnsweredSeries: series,
+			AttemptNo: missed.request.AttemptNo, Slice: slice, Rounds: rounds, PrimaryMillis: own.primaryMillis,
+			PrimarySeries: own.primarySeries, AnsweredMillis: own.slowest, AnsweredSeries: own.series, Unanswered: own.unanswered,
 			Until: step.until, RoundTime: missed.roundTime(), Room: step.room})
 	}
 	if len(read.Rounds) != len(rounds) {
@@ -302,9 +363,6 @@ func (step *missedStep) judge(ctx context.Context, reads []execution.MissedRound
 			step.outcomes[index] = execution.ReaskNoTime
 		} else {
 			step.outcomes[index], held = missed.supplement(ctx, missed.request.Reask.Rounds[index], read.Read)
-			if counter := missed.coordinator.ports.MissedRoundCounts; counter != nil && read.WithoutInput && step.outcomes[index] == execution.ReaskReasked {
-				counter.RecordDependencyFailedRound()
-			}
 		}
 		read.Release()
 		left--
@@ -340,7 +398,7 @@ func (missed *missedRounds) supplement(ctx context.Context, round execution.Slot
 	defer coordinator.ports.State.ReleaseSlotWitnesses(round.Contract.Slot)
 	ctx = execution.WithKeptRead(execution.WithCommitBeside(ctx), read)
 	defer execution.LeaveCommit(ctx, execution.SlotStageEvaluate)
-	result, err := coordinator.executeSupplement(withSlotTrace(ctx, round), round)
+	result, inputs, err := coordinator.executeSupplement(withSlotTrace(ctx, round), round)
 	missed.mu.Lock()
 	missed.longest = max(missed.longest, time.Since(began))
 	missed.mu.Unlock()
@@ -359,6 +417,8 @@ func (missed *missedRounds) supplement(ctx context.Context, round execution.Slot
 			execution.SlotNotCommittedOutputFailed, fmt.Errorf("the events of %d series were not written", result.Supplement.Unsent))}
 	case result.Supplement.Refused > 0:
 		return execution.ReaskSupplementFailed, nil
+	case ownAnswersOf(inputs).without:
+		return reaskedWithoutInput, nil
 	}
 	return execution.ReaskReasked, nil
 }
@@ -374,10 +434,15 @@ func (step *missedStep) observe(ctx context.Context, slice execution.InputSlice,
 		Last:   int64(rounds[step.left[len(step.left)-1]].Contract.Slot.EvaluationTime),
 		Rounds: len(step.left), Queries: read.Queries, WaitedMillis: read.Waited.Milliseconds(),
 		TookMillis: read.Took.Milliseconds(), JudgedMillis: judged.Milliseconds(), Failure: read.Failure, TraceID: read.TraceID,
-		Slice: slice.Digest()}
+		LeftOut: read.LeftOut, Slice: slice.Digest()}
 	counts := map[execution.ReaskOutcome]int{}
 	for _, index := range step.left {
-		counts[step.outcomes[index]]++
+		outcome := step.outcomes[index]
+		if outcome == reaskedWithoutInput {
+			outcome = execution.ReaskReasked
+			facts.WithoutInput++
+		}
+		counts[outcome]++
 	}
 	for _, outcome := range execution.ReaskOutcomes {
 		if counts[outcome] > 0 {
@@ -480,8 +545,8 @@ func (done *missedDone) keepJudged(request execution.SlotExecutionRequest, slice
 	done.mu.Lock()
 	defer done.mu.Unlock()
 	for index, missed := range request.Reask.Rounds {
-		if outcomes[index] == execution.ReaskReasked {
-			done.keepLocked(request.Contract.Slot.QueryGroup, slice, missed.Contract.Slot.EvaluationTime, execution.ReaskReasked)
+		if judgedLate(outcomes[index]) {
+			done.keepLocked(request.Contract.Slot.QueryGroup, slice, missed.Contract.Slot.EvaluationTime, outcomes[index])
 		}
 	}
 }

@@ -182,6 +182,11 @@ type streamedExecution struct {
 	// whole, which it gives back as it hands them on: part of the input
 	// phase, settled to the aligned tables at the completion.
 	namedReserved uint64
+	// settledHeld is what is held for the series of a settled history not yet
+	// consumed, charged to the input phase; settledQuery is the query whose
+	// shared bindings are held for among them (SettledSeriesConsumer).
+	settledHeld  uint64
+	settledQuery execution.PhysicalQueryDigest
 }
 
 // slotStream is what a Slot's streamedExecution holds for the Slot as a
@@ -1117,10 +1122,15 @@ func (stream *streamedExecution) ConsumeSeries(ctx context.Context, batch execut
 	if _, held := stream.inputHolds[series]; !held {
 		retained += seriesBookkeepingBytes
 	}
-	if err := stream.admitSliceInput(ctx, batch, retained); err != nil {
-		return err
+	// A settled history's series has its room held already, and was judged by
+	// the slice's limit as that was taken (TakeSettled).
+	held := stream.useSettled(retained)
+	if held == 0 {
+		if err := stream.admitSliceInput(ctx, batch, retained); err != nil {
+			return err
+		}
 	}
-	if err := stream.reserveProvisional(ctx, batch.Delivery.Series, retained); err != nil {
+	if err := stream.reserveProvisional(ctx, batch.Delivery.Series, retained-held); err != nil {
 		return stream.nameUnsliceableRefusal(err)
 	}
 	stream.addSeries(int64(batch.Delivery.Series))
@@ -1372,6 +1382,7 @@ func (stream *streamedExecution) releaseProvisional() {
 	stream.coordinator.releaseProvisional(stream.series, stream.retainedTotal())
 	stream.namedOutputs = nil
 	stream.series, stream.retainedByPhase, stream.namedReserved = 0, [retainPhaseCount]uint64{}, 0
+	stream.settledHeld, stream.settledQuery = 0, ""
 	stream.retainedInputNow.Store(0)
 	for phase := range stream.retainedNow {
 		stream.retainedNow[phase].Store(0)

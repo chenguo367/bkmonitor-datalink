@@ -47,6 +47,9 @@ const (
 	CallerRuntimeState = "runtime_state"
 	// CallerQueryCooldown is the shared query cooldowns.
 	CallerQueryCooldown = "query_cooldown"
+	// CallerHistoryStore is the settled points of queries whose storage
+	// refuses to read their history back.
+	CallerHistoryStore = "history_store"
 	// CallerFleet is the fleet snapshots and observation windows.
 	CallerFleet = "fleet"
 	// CallerCMDBCache is the host and topology cache series admission reads.
@@ -90,7 +93,7 @@ const (
 
 // Callers is every caller name, for callers that must enumerate them.
 var Callers = []string{CallerDirectoryRead, CallerDiagnosticWrite, CallerDiagnosticRead, CallerCostProjection,
-	CallerStrategySource, CallerLegacyEffectiveTime, CallerControlPlane, CallerOwnership, CallerRuntimeState, CallerQueryCooldown,
+	CallerStrategySource, CallerLegacyEffectiveTime, CallerControlPlane, CallerOwnership, CallerRuntimeState, CallerQueryCooldown, CallerHistoryStore,
 	CallerFleet, CallerCMDBCache, CallerTargetGroup, CallerDynamicConfig, CallerSpaceRoute, CallerLinkd, CallerStoreCensus,
 	CallerLegacyOutput, CallerLegacyPodCache, CallerEffectiveMaintenance, CallerLeaseConfirmation,
 	CallerCatalogTimelineRenewal, CallerCatalogObjectRenewal, CallerCatalogContextRenewal}

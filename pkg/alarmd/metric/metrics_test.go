@@ -33,6 +33,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/filterclose"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/historystore"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/memoryline"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/newopens"
@@ -1040,13 +1041,19 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("fleet_round_memory_window_sized_objects"): 1,
 		fqName("fleet_round_memory_line_held_objects"):    1,
 		fqName("target_group_groups"):                     len(TargetGroupStates),
-		fqName("target_group_refresh_failed"):             1,
-		fqName("loop_turn_age_seconds"):                   len(LivenessLoops),
-		fqName("loop_turn_duration_seconds"):              histogramSeries(len(LivenessLoops), len(loopTurnDurationBuckets)),
-		fqName("executions_past_deadline"):                1,
-		fqName("assignment_index_read_total"):             4,
-		fqName("assignment_index_confirm_total"):          4,
-		fqName("assignment_record_read_total"):            2,
+		// The history store's windows and points, one series an outcome (017).
+		fqName("history_store_settled_total"):    len(historystore.SettleOutcomes),
+		fqName("history_store_points_total"):     len(historystore.PointOutcomes),
+		fqName("history_store_rechecked_total"):  len(historystore.RecheckOutcomes),
+		fqName("history_store_doubted_total"):    len(historystore.Doubts),
+		fqName("history_store_queries"):          1,
+		fqName("target_group_refresh_failed"):    1,
+		fqName("loop_turn_age_seconds"):          len(LivenessLoops),
+		fqName("loop_turn_duration_seconds"):     histogramSeries(len(LivenessLoops), len(loopTurnDurationBuckets)),
+		fqName("executions_past_deadline"):       1,
+		fqName("assignment_index_read_total"):    4,
+		fqName("assignment_index_confirm_total"): 4,
+		fqName("assignment_record_read_total"):   2,
 		// Four outcomes without a refusal, plus a conflict for each refusal
 		// OTHER included, each under every skip reason, and an applied skip
 		// that threw away a Slot in flight under every reason: all created at
@@ -1128,6 +1135,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("missed_round_read_seconds_total")] = len(missedReadParts)
 	bounds[fqName("missed_rounds_record_lost_total")] = 1
 	bounds[fqName("dependency_failed_rounds_total")] = 1
+	bounds[fqName("missed_rounds_without_input_total")] = 1
 	bounds[fqName("ownership_local_check_total")] = len(ownership.OwnershipCheckCells())
 	// The segment shadow: every outcome and event by every period class and
 	// family, the outcomes in each round.

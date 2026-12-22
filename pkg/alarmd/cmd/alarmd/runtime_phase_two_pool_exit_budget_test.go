@@ -673,9 +673,11 @@ func TestARoundLateBehindThePoolsOwnReplayDoesNotKeepTheQueryGroupIn(t *testing.
 func TestTheReadOfTheMissedRoundsDoesNotKeepTheQueryGroupIn(t *testing.T) {
 	for _, test := range []struct {
 		latency time.Duration
-		// asked is whether the replay's 55 s hold a second such query.
+		// asked is whether the replay's 55 s hold a second such query, the
+		// second its answer has to come back in, and the one a round is taken
+		// to be judged in by a worker that has judged none yet.
 		asked bool
-	}{{10 * time.Second, true}, {27 * time.Second, true}, {29 * time.Second, false}} {
+	}{{10 * time.Second, true}, {26 * time.Second, true}, {27 * time.Second, false}, {29 * time.Second, false}} {
 		for _, lead := range []time.Duration{time.Minute, time.Second} {
 			t.Run(fmt.Sprintf("answers in %s, replayed %s at most before a round is ready", test.latency, lead), func(t *testing.T) {
 				h := newPoolProbeHarness(t, poolSlowerThanANormalRound)

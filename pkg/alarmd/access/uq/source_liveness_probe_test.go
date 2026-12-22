@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,12 +55,12 @@ func TestAProbeReadsTheShapesTheQueryServiceAnswers(t *testing.T) {
 	} {
 		var gotPath, gotSpace string
 		var gotBody []byte
+		var ahead sync.Once
 		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 			body, _ := io.ReadAll(request.Body)
-			if gotBody == nil {
-				// The probe ahead; the round's own follows it.
-				gotPath, gotSpace, gotBody = request.URL.Path, request.Header.Get(headerSpace), body
-			}
+			// The probe ahead; the round's own follows it, and may be
+			// answered while one that timed out still is.
+			ahead.Do(func() { gotPath, gotSpace, gotBody = request.URL.Path, request.Header.Get(headerSpace), body })
 			if test.hang {
 				<-request.Context().Done()
 				return

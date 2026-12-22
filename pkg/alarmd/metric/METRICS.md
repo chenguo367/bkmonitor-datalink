@@ -699,7 +699,7 @@ Columnar Dataset runs (one series' consecutive points) that keep their record id
 
 ## alarmd_dependency_failed_rounds_total
 
-Rounds whose own query was answered and a query for another input of theirs - the history a ring ratio compares with - was not, for a reason asking again may answer. Such a round is judged without the input and is not judged again.
+Rounds whose own query was answered and a query for another input of theirs - the history a ring ratio compares with - was not, for a reason asking again may answer. Such a round is judged without the input and is not judged again. A missed round judged so is not here but in missed_rounds_without_input_total.
 
 ## alarmd_diagnostic_redis_dial_retries_total
 
@@ -1098,6 +1098,34 @@ Coverage fact sets the observer refused as not describing one run, by the rule t
 Labels: `cause`
 
 Series a run produced Level outcomes for without summarising a detection window, by cause. resumed: State was already applied at this Slot's version, so the round was bookkeeping and not an evaluation. constrained: State could not be loaded, so there was nothing to evaluate. Read beside history_coverage levels -- levels plus these is what the run actually handled, and levels alone is not how many Levels the object is watched on.
+
+## alarmd_history_store_doubted_total
+
+Labels: `what`
+
+What was taken back of the points before a window whose data came between its two reads, theirs having come while it was held up (017): points, whole ones, each then missing; values, those of the series held up when they are fewer than half, each then a null no comparison is made with - never of an item with logs or events, which would take the null for zero.
+
+## alarmd_history_store_points_total
+
+Labels: `outcome`
+
+Points the comparisons of a refused history read were for, by what the store held (017): served, held and, where every one of the read's was, judged with; warming, from before the query was first settled; missing, later than that and not held; corrupt, held and not whole; store_failed, the store not read; no_room, the Slot having no memory for them beside its own reads; unused, held for a round that was given up or out of time; sliced, asked for by a slice of its query group, which the store does not answer; recent, of a read that reaches up to the ten minutes not settled yet, which it does not answer either; coarse, of a query whose points are over seven minutes apart or its Slots over ten, whose windows are not settled: data held up could be let go between two of them, seen by neither. A read is answered only with every one of its points served.
+
+## alarmd_history_store_queries
+
+Queries whose history this process has seen refused within two hours, and whose windows it settles (017).
+
+## alarmd_history_store_rechecked_total
+
+Labels: `outcome`
+
+Settled windows by what a second read, eighteen minutes after they ended, found (017): same, the points already kept; corrected, others, kept instead; released, the same and windows before it found held up with it, taken back (history_store_doubted_total); refused, failed, partial, unreadable, missed and not_stored, no second read or not kept, as in history_store_settled_total, the first standing; over_budget, others the runtime Redis has no room for, the first taken out.
+
+## alarmd_history_store_settled_total
+
+Labels: `outcome`
+
+Windows of queries whose storage refuses to read their history back, by what became of them ten minutes after they ended (017): ok, read again and their points kept; backfilled, the same for a window from before this process had the query; held, such a window whose points were kept already; refused, the storage refused this read too; failed, no answer in the ten minutes more it was tried again each minute; partial, a part of one; unreadable, one with a point outside the window's times or a value that is no number; late, not read, the group's data last arriving later than that; arrival_unmeasured, not read, nobody having measured when it arrives; missed, no query permit free before the storage would refuse it; over_budget, read and not kept, the runtime Redis having no room; not_stored, read and the write failed, each time in those ten minutes more.
 
 ## alarmd_host_disable_monitor_states
 
@@ -1514,6 +1542,10 @@ Times the missed rounds of a Query Group were lost with the process that held th
 Labels: `outcome`
 
 Rounds whose query was not answered, once each as it is accounted for, by what became of it. A round missed is asked for again by the first round after it that is answered, before that one is judged. reasked: judged on the later answer, its alerts at their own time. Every other outcome is a round not judged, by why: too_many, older than the rounds one round asks for (its longest trigger window, 5 to 10); contract_expired, past what is kept of it; config_changed, of a strategy or query since changed; no_time, the answered round had no time left for it; busy, no permit of the query budget came in that time; ask_failed, the read was not answered or was refused; no_room, no memory for its answer; near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a part was answered; not_transient, it failed for a reason asking again does not answer; plan_failed, it could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds still waiting for an answered round are not here yet.
+
+## alarmd_missed_rounds_without_input_total
+
+Missed rounds asked for again and judged, of missed_rounds_total's reasked, without an input beside their own query - the history a comparison is with: it was not answered, or not asked for, the round asking having had no answer to its own or no time left for it. What compares with it says nothing of the round, neither an alert nor its end; what does not is judged as ever.
 
 ## alarmd_multi_detect_recovery_held_total
 

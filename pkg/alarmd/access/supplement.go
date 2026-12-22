@@ -102,10 +102,9 @@ func (source *Source) executeSupplement(
 		return execution.QueryExecutionCompletion{}, err
 	}
 	scopes := buildPlanScopes(prepared.Header.DuePlans, consumer.ResolvedTargets(), consumer.ResolvedScopeGroups())
-	completion := execution.QueryExecutionCompletion{PhysicalQueries: make([]execution.PhysicalQueryCompletion, 0, len(prepared.Queries))}
-	for _, query := range prepared.Queries {
+	answers, adapters := make([]execution.ProviderCompletion, len(prepared.Queries)), make([]*seriesAdapter, len(prepared.Queries))
+	for index, query := range prepared.Queries {
 		if len(query.Requirements) == 0 {
-			completion = completeReadinessInvalidQuery(completion, query, request.AttemptNo)
 			continue
 		}
 		adapter := &seriesAdapter{consumer: consumer, query: query, attemptNo: request.AttemptNo,
@@ -117,7 +116,27 @@ func (source *Source) executeSupplement(
 		if !trustedProviderCompletion(query.Spec.Digest, replayed) {
 			return execution.QueryExecutionCompletion{}, errors.New("alarmd access: kept read returned an untrusted completion")
 		}
-		completion = appendQueryCompletion(completion, query, adapter.reconcileCompletion(replayed), request.AttemptNo)
+		answers[index], adapters[index] = adapter.reconcileCompletion(replayed), adapter
+	}
+	// A refused history's settled points last, in the room the rest left, as
+	// a round's own are (answerFromHistory).
+	if missed, ok := read.(*missedRead); ok {
+		for index, query := range prepared.Queries {
+			if adapters[index] == nil {
+				continue
+			}
+			if answers[index], err = source.handSettled(ctx, query, missed.takeSettled(query.Spec.Digest), answers[index], adapters[index]); err != nil {
+				return execution.QueryExecutionCompletion{}, fmt.Errorf("alarmd access: deliver settled history: %w", err)
+			}
+		}
+	}
+	completion := execution.QueryExecutionCompletion{PhysicalQueries: make([]execution.PhysicalQueryCompletion, 0, len(prepared.Queries))}
+	for index, query := range prepared.Queries {
+		if adapters[index] == nil {
+			completion = completeReadinessInvalidQuery(completion, query, request.AttemptNo)
+			continue
+		}
+		completion = appendQueryCompletion(completion, query, answers[index], request.AttemptNo)
 	}
 	completion.AllRequiredCompleted = true
 	return completion, nil

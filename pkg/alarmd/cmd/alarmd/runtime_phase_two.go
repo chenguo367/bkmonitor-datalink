@@ -31,6 +31,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet/ui"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/historystore"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/obchannel"
@@ -744,8 +745,12 @@ type phaseTwoWorkerBundleDependencies struct {
 	// Lookback is the late-data lookback on the query path, nil when this
 	// process does not run it. The bundle runs its rechecks and drops the
 	// samples of a Query Group the moment it stops owning it.
-	Lookback  *lookback.Engine
-	ReadHolds *productionReadHolds
+	Lookback *lookback.Engine
+	// HistoryKeeper settles and answers the points of queries whose storage
+	// refuses to read their history back (017); the bundle runs its settling
+	// reads.
+	HistoryKeeper *historystore.Keeper
+	ReadHolds     *productionReadHolds
 	// RefreshPlatformSettings reads the platform's dynamic configuration
 	// into the process copy and brings what evaluates by it up to date; run
 	// once at start and then once a minute.
@@ -3392,6 +3397,13 @@ func (bundle *phaseTwoWorkerBundle) startMaintenance() {
 		go func() {
 			defer bundle.maintenanceWG.Done()
 			runLookback(bundle.maintenanceCtx, bundle.dependencies.Lookback)
+		}()
+	}
+	if bundle.dependencies.HistoryKeeper != nil {
+		bundle.maintenanceWG.Add(1)
+		go func() {
+			defer bundle.maintenanceWG.Done()
+			bundle.dependencies.HistoryKeeper.Run(bundle.maintenanceCtx, historyStoreTick)
 		}()
 	}
 	if bundle.dependencies.Config.HasRole(roles.Worker) {

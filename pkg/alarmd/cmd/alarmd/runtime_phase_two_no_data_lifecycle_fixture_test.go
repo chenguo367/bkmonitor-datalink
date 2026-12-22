@@ -92,6 +92,18 @@ type lifecycleStrategy struct {
 	triggerCount, recoveryWindow int
 	// global makes it a global business strategy (is_global_strategy).
 	global bool
+	// base is the evaluation time of round 1; zero is the next minute of the
+	// wall clock.
+	base int64
+	// interval is the item's aggregation interval; zero is lifecycleInterval.
+	interval int64
+}
+
+func (strategy lifecycleStrategy) period() int64 {
+	if strategy.interval != 0 {
+		return strategy.interval
+	}
+	return lifecycleInterval
 }
 
 type lifecycleFixture struct {
@@ -162,10 +174,13 @@ func startLifecycleFixtureWith(t *testing.T, strategy lifecycleStrategy, hostRec
 func startLifecycleFixtureOn(t *testing.T, address string, client *redis.Client, strategy lifecycleStrategy,
 	hostRecords map[string]string, configure func(*config.Config)) *lifecycleFixture {
 	t.Helper()
-	fixture := &lifecycleFixture{t: t, address: address, redis: client, interval: lifecycleInterval,
+	fixture := &lifecycleFixture{t: t, address: address, redis: client, interval: strategy.period(),
 		clock: &atomic.Int64{}, sink: &followsSink{mode: followsOK}, reporting: []string{lifecycleHostA}, value: 5}
 	base := time.Now().Unix()
 	base += fixture.interval - base%fixture.interval
+	if strategy.base != 0 {
+		base = strategy.base
+	}
 	fixture.base = base
 	fixture.clock.Store(base * 1000)
 	fixture.tracker = fleet.NewTracker(nil, "lifecycle", func() time.Time { return time.UnixMilli(fixture.clock.Load()) })
@@ -314,7 +329,7 @@ func (fixture *lifecycleFixture) install(strategy lifecycleStrategy) {
 	item := document["items"].([]any)[0].(map[string]any)
 	item["name"] = "CPU usage"
 	query := item["query_configs"].([]any)[0].(map[string]any)
-	query["agg_interval"] = lifecycleInterval
+	query["agg_interval"] = strategy.period()
 	query["agg_dimension"] = []any{"bk_target_ip", "bk_target_cloud_id"}
 	if strategy.targets != nil {
 		values := make([]any, 0, len(strategy.targets))

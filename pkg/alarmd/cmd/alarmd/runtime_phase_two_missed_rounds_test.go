@@ -42,7 +42,10 @@ type outageUQ struct {
 	server *httptest.Server
 	down   atomic.Bool
 	origin atomic.Int64
-	values map[string]func(slot int64) float64
+	// refused says which queries are refused while it is up: 400, as the
+	// storage refuses one that reads too many samples.
+	refused atomic.Pointer[func(outageQuery) bool]
+	values  map[string]func(slot int64) float64
 
 	mu    sync.Mutex
 	asked []outageQuery
@@ -79,10 +82,15 @@ func startOutageUQ(t *testing.T, values map[string]func(slot int64) float64) *ou
 		slotOf := func(minute int64) int64 { return (minute + 60 - uq.origin.Load()) / 60 }
 		first, down := (start+59)/60*60, uq.down.Load()
 		uq.mu.Lock()
-		uq.asked = append(uq.asked, outageQuery{first: slotOf(first), last: slotOf((end - 1) / 60 * 60), down: down})
+		query := outageQuery{first: slotOf(first), last: slotOf((end - 1) / 60 * 60), down: down}
+		uq.asked = append(uq.asked, query)
 		uq.mu.Unlock()
 		if down {
 			writer.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		if refused := uq.refused.Load(); refused != nil && (*refused)(query) {
+			http.Error(writer, `{"error":"the query processes more than the maximum allowed samples"}`, http.StatusBadRequest)
 			return
 		}
 		series := make([]string, 0, len(hosts))
@@ -192,6 +200,14 @@ type outageRun struct {
 	// the week before, and is what each series had then, by the Slot a week
 	// on.
 	weekBack func(slot int64) float64
+	// recovers has the alerts of the strategies 1001 and 1004 end at the
+	// first round that says so: the deployment is one without the link, whose
+	// recoveries go out for the alerts the process opened.
+	recovers bool
+	// refused says which queries the service refuses, up.
+	refused func(outageQuery) bool
+	// ended is shown the worker that ran the last Slot.
+	ended func(holder *workerOfTwo)
 	// refuse is what the sink says of each batch, a Slot's, from the round
 	// after the outage on.
 	refuse func(slot int64, events []contract.TriggerEventV1) error
@@ -228,16 +244,47 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 		}
 	}
 	uq := startOutageUQ(t, series)
-	fixture := startTwoWorkerFixtureWith(t, func(cfg *config.Config) { cfg.PhaseTwo.Access.UQEndpoint = uq.server.URL },
+	fixture := startTwoWorkerFixtureWith(t, func(cfg *config.Config) {
+		cfg.PhaseTwo.Access.UQEndpoint = uq.server.URL
+		if run.recovers {
+			cfg.PhaseTwo.Linkd, cfg.PhaseTwo.Output.Protocol = config.LinkdConfig{}, config.OutputProtocolNative
+		}
+	},
 		func(ctx context.Context, client *redis.Client, _ config.Config) {
+			recovers := func(strategy map[string]any) {
+				if !run.recovers {
+					return
+				}
+				strategy["strategy_revision"] = 7
+				for _, detect := range strategy["detects"].([]any) {
+					detect.(map[string]any)["trigger_config"] = map[string]any{"count": 1, "check_window": 1}
+				}
+			}
+			if stored, err := client.Get(ctx, "alarm-config.strategy_1002").Bytes(); run.recovers && err == nil {
+				// The protocol takes a strategy with its revision: the
+				// fixture's own strategy too.
+				var strategy map[string]any
+				if err := json.Unmarshal(stored, &strategy); err != nil {
+					t.Fatal(err)
+				}
+				strategy["strategy_revision"] = 7
+				revised, err := json.Marshal(strategy)
+				if err != nil {
+					t.Fatal(err)
+				}
+				client.Set(ctx, "alarm-config.strategy_1002", revised, 0)
+			}
 			strategies := map[int64][]byte{
-				1001: sharedGroupStrategy(t, 1001, 1725000000, nil),
+				1001: sharedGroupStrategy(t, 1001, 1725000000, recovers),
 				// Fires on what the outage's rounds, and the ones after,
 				// had together; its window is how many rounds are judged
 				// late at most.
 				1003: sharedGroupStrategy(t, 1003, 1725000000, func(strategy map[string]any) {
 					for _, detect := range strategy["detects"].([]any) {
 						detect.(map[string]any)["trigger_config"] = map[string]any{"count": 4, "check_window": 8}
+					}
+					if run.recovers {
+						strategy["strategy_revision"] = 7
 					}
 				}),
 			}
@@ -247,11 +294,15 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 						algorithm.(map[string]any)["type"] = "SimpleYearRound"
 						algorithm.(map[string]any)["config"] = map[string]any{"floor": nil, "ceil": 50}
 					}
+					recovers(strategy)
 				})
 			}
 			installSharedGroup(t, ctx, client, strategies)
 		}, plans)
 	uq.origin.Store(fixture.base)
+	if run.refused != nil {
+		uq.refused.Store(&run.refused)
+	}
 	group, holder := fixture.queryGroup, fixture.a
 	workers := []*workerOfTwo{fixture.a, fixture.b}
 	slotAt := func(slot int64) execution.EvaluationTime { return execution.EvaluationTime(fixture.base + slot*60) }
@@ -302,6 +353,9 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 	}
 	if ended := holder.slotEndings(group)[slotAt(run.end)]; ended == "" {
 		t.Fatalf("Slot %d, the last after the outage, did not end; endings %v", run.end, holder.slotEndings(group))
+	}
+	if run.ended != nil {
+		run.ended(holder)
 	}
 	var events []contract.TriggerEventV1
 	for _, worker := range workers {

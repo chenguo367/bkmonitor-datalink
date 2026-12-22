@@ -65,12 +65,9 @@ func openProductionControlRoleBundle(
 	// ownedClosers close what was opened for this process and handed back only as its close (openSpaceRoute).
 	var ownedClosers []func() error
 	closeOwned := func() error {
-		var errs []error
-		for _, client := range ownedClients {
-			errs = append(errs, client.Close())
-		}
-		for _, closeOne := range ownedClosers {
-			errs = append(errs, closeOne())
+		errs := []error{closeClients("close owned client", ownedClients)}
+		for index, closeOne := range ownedClosers {
+			errs = append(errs, closeStep(fmt.Sprintf("close owned route %d", index), closeOne()))
 		}
 		return errors.Join(errs...)
 	}

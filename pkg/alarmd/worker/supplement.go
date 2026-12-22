@@ -63,11 +63,12 @@ func (run *supplementRun) scoped(series execution.SeriesIdentityDigest) bool {
 // read, and it differs from the Slot in three places only: it takes the
 // scope's series and no other, it skips a series whose State has reached the
 // Slot rather than failing on it, and it writes no marker, memory or
-// Progress. The outcome of every series is counted by name on the result.
+// Progress. The outcome of every series is counted by name on the result,
+// beside it is how each of the queries it was evaluated on was answered.
 func (coordinator *SlotExecutionCoordinator) executeSupplement(
 	ctx context.Context,
 	request execution.SlotExecutionRequest,
-) (execution.SlotExecutionResult, error) {
+) (execution.SlotExecutionResult, execution.QueryExecutionCompletion, error) {
 	stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request, supplement: newSupplementRun(*request.Supplement)}}
 	defer stream.releaseProvisional()
 	ctx = withRetainedOwner(ctx, stream)
@@ -81,11 +82,11 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 		if !errors.Is(err, execution.ErrSupplementKeptReadAbsent) {
 			coordinator.observeQueryFailure(ctx, request.Operation, started, "execute", err)
 		}
-		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: supplement query: %w", err)
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: supplement query: %w", err)
 	}
 	if err := stream.complete(ctx, completion); err != nil {
 		coordinator.observeQueryFailure(ctx, request.Operation, started, "stream_complete", err)
-		return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: complete supplement: %w", err)
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: complete supplement: %w", err)
 	}
 	if stream.summary.planCount() > 0 {
 		err = coordinator.ports.Sequencer.Sequence(ctx, sequencingScope(stream.header, stream.stateItems, stream.gapItems),
@@ -93,16 +94,16 @@ func (coordinator *SlotExecutionCoordinator) executeSupplement(
 				return coordinator.finalizeSupplement(sequenceCtx, request, stream)
 			})
 		if err != nil {
-			return execution.SlotExecutionResult{}, fmt.Errorf("alarmd worker: finalize supplement: %w", err)
+			return execution.SlotExecutionResult{}, completion, fmt.Errorf("alarmd worker: finalize supplement: %w", err)
 		}
 	}
 	facts := stream.supplement.facts
 	if facts.Decided() != facts.Candidates {
-		return execution.SlotExecutionResult{}, fmt.Errorf(
+		return execution.SlotExecutionResult{}, completion, fmt.Errorf(
 			"alarmd worker: supplement decided %d of its %d series", facts.Decided(), facts.Candidates)
 	}
 	return execution.SlotExecutionResult{Result: observability.ResultSuccess, ReasonCode: observability.ReasonNone,
-		Supplement: &facts, Usage: stream.budgetUsage(), Timing: stream.timing()}, nil
+		Supplement: &facts, Usage: stream.budgetUsage(), Timing: stream.timing()}, completion, nil
 }
 
 // supplementTakes decides, before any State is read, whether a prepared

@@ -203,14 +203,16 @@ const (
 // Steps is the closed set of the steps a holding waits at.
 func Steps() []string { return []string{StepProgress, StepPlans, StepPrime, StepReader} }
 
-// Waiting is a holding not held yet: the group, the step it waits at, the times it has tried and since when - the
-// line (realtime_hold_waiting) that says where a group long not held is stuck, written at the first, second, fourth,
-// eighth... try of a step, so its lines are bounded.
+// Waiting is a holding not held yet: the group, the step it waits at, the times it has tried, since when and what
+// refused this try - the line (realtime_hold_waiting) that says where a group long not held is stuck and on what,
+// written at the first, second, fourth, eighth... try of a step, so its lines are bounded. A prime past its bound
+// has no error: its time ran out.
 type Waiting struct {
 	QueryGroup execution.QueryGroupIdentity
 	Step       string
 	Attempts   int
 	Since      time.Time
+	Err        error
 }
 
 // HeldLine is a group held: its topic, how many Plans, the period its replay begins at, and how long registering with
@@ -1440,7 +1442,7 @@ func (runtime *Runtime) settle(queryGroup execution.QueryGroupIdentity, current 
 // is let go of; what it came to, and the line of a group held.
 func (runtime *Runtime) holdSteps(ctx context.Context, queryGroup execution.QueryGroupIdentity, current *holding) outcome {
 	tries := map[string]*stepTries{}
-	retry := func(step, result string) bool {
+	retry := func(step, result string, err error) bool {
 		attempt := tries[step]
 		if attempt == nil {
 			attempt = &stepTries{since: runtime.config.Now()}
@@ -1452,7 +1454,7 @@ func (runtime *Runtime) holdSteps(ctx context.Context, queryGroup execution.Quer
 		runtime.mu.Unlock()
 		runtime.observeHold(result)
 		if attempt.n&(attempt.n-1) == 0 && runtime.config.ObserveWaiting != nil {
-			runtime.config.ObserveWaiting(Waiting{QueryGroup: queryGroup, Step: step, Attempts: attempt.n, Since: attempt.since})
+			runtime.config.ObserveWaiting(Waiting{QueryGroup: queryGroup, Step: step, Attempts: attempt.n, Since: attempt.since, Err: err})
 		}
 		return runtime.config.Wait(ctx, attempt.n) == nil
 	}
@@ -1463,14 +1465,14 @@ func (runtime *Runtime) holdSteps(ctx context.Context, queryGroup execution.Quer
 	for {
 		next, err := runtime.config.NextSlot(ctx, queryGroup)
 		if err != nil {
-			if !retry(StepProgress, HoldProgressUnread) {
+			if !retry(StepProgress, HoldProgressUnread, err) {
 				return outcome{result: HoldSuperseded}
 			}
 			continue
 		}
 		contractRef, frozen, err = runtime.config.FrozenPlanAt(ctx, queryGroup, next)
 		if err != nil {
-			if !retry(StepPlans, HoldPlansUnread) {
+			if !retry(StepPlans, HoldPlansUnread, err) {
 				return outcome{result: HoldSuperseded}
 			}
 			continue
@@ -1485,7 +1487,7 @@ func (runtime *Runtime) holdSteps(ctx context.Context, queryGroup execution.Quer
 
 // holdFrozen holds queryGroup for the Plan frozen, as holdSteps read it.
 func (runtime *Runtime) holdFrozen(ctx context.Context, queryGroup execution.QueryGroupIdentity, current *holding,
-	contractRef execution.FrozenExecutionContractRef, frozen access.FrozenPlan, retry func(step, result string) bool) outcome {
+	contractRef execution.FrozenExecutionContractRef, frozen access.FrozenPlan, retry func(step, result string, err error) bool) outcome {
 	if !realtimeperiod.ReadsRealtime(frozen) {
 		return outcome{result: HoldNotRealtime}
 	}
@@ -1519,7 +1521,7 @@ func (runtime *Runtime) holdFrozen(ctx context.Context, queryGroup execution.Que
 	for {
 		registered, wait, err := runtime.register(ctx, queryGroup, current, key, input.Input.SourceKind, group)
 		if err != nil {
-			if !retry(StepReader, HoldReaderUnopened) {
+			if !retry(StepReader, HoldReaderUnopened, err) {
 				return outcome{result: HoldSuperseded}
 			}
 			continue
