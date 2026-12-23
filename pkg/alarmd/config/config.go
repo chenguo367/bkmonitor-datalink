@@ -211,9 +211,9 @@ type KafkaOutputConfig struct {
 }
 
 type KafkaConfig struct {
-	LegacyAdapter LegacyAdapterConfig `yaml:"legacy_adapter"`
-	Brokers       []string            `yaml:"brokers"`
-	TriggerEvent  KafkaOutputConfig   `yaml:"trigger_event"`
+	KafkaClusterConfig `yaml:",inline"`
+	LegacyAdapter      LegacyAdapterConfig `yaml:"legacy_adapter"`
+	TriggerEvent       KafkaOutputConfig   `yaml:"trigger_event"`
 	// ClientID and BrokerVersion identify this producer to the broker and fix
 	// the protocol it speaks. Neither is something a deployment knows better
 	// than the product: the identity is the product's name and the version is
@@ -235,6 +235,7 @@ func (c KafkaConfig) outputCoordinates(output KafkaOutputConfig) enginekafka.Dec
 		ClientID:        c.ClientID,
 		BrokerVersion:   c.BrokerVersion,
 		MaxMessageBytes: output.MaxMessageBytes,
+		Security:        c.Security(),
 	}
 }
 
@@ -446,7 +447,8 @@ func Default() Config {
 			DiagnosticsListen: "127.0.0.1:6060",
 		},
 		Kafka: KafkaConfig{
-			ClientID: "alarmd", BrokerVersion: enginekafka.MinimumBrokerVersion,
+			KafkaClusterConfig: KafkaClusterConfig{SASL: enginekafka.SASLNone},
+			ClientID:           "alarmd", BrokerVersion: enginekafka.MinimumBrokerVersion,
 			TriggerEvent:  KafkaOutputConfig{Topic: "alarmd_event", MaxMessageBytes: defaultOutputMaxMessageBytes},
 			LegacyAdapter: LegacyAdapterConfig{Topic: "alarmd_0bkmonitor_backend_event"},
 		},
@@ -1105,6 +1107,9 @@ func (c Config) validateCommon() error {
 func (c Config) validateGoAccessRuntime() error {
 	selected := c.EffectiveRoles()
 	business := selected.Has(roles.Control) || selected.Has(roles.Worker)
+	if err := c.Kafka.stated("kafka"); err != nil {
+		return err
+	}
 	if business {
 		// Control emits source-driven global closes; Worker emits execution
 		// results. Both therefore retain the output and alert-link contracts.
@@ -1116,6 +1121,12 @@ func (c Config) validateGoAccessRuntime() error {
 		}
 		if err := c.Kafka.validateCompatibilityOutput(); err != nil {
 			return fmt.Errorf("compatibility output configuration: %w", err)
+		}
+	}
+	if !business && c.SRE.Feed.Configured() {
+		// The channel reads the feed's events back from the output's Kafka.
+		if err := c.Kafka.secured("kafka"); err != nil {
+			return err
 		}
 	}
 	if err := c.validateRedis(); err != nil {

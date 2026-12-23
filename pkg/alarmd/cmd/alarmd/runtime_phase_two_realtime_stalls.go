@@ -25,6 +25,9 @@ import (
 // and, for each fleet publish, by topic, the groups stalled now and since when and the periods of the last
 // fleet.RealtimeStallWindow judged on the aggregation link and not judged. A group is stalled from the first period
 // its stream fell short of to the first it did not.
+//
+// Groups judged on the query service for their channels not being read, rather than for a series missing, are one line
+// a Kafka cluster too, past realtimeChannelUnreadAfter (016 B17 section 6).
 type realtimeStalls struct {
 	lines realtimeLines
 	now   func() time.Time
@@ -33,40 +36,58 @@ type realtimeStalls struct {
 	groups map[execution.QueryGroupIdentity]*groupStall
 	// recent is the stalled periods heard, oldest first, kept for the window.
 	recent []stalledPeriod
+	// unread is each Kafka cluster a line was written for as not read for long, and the end of the period it last was.
+	unread map[string]int64
 }
 
-// groupStall is a group stalled now: its topic, its first stalled period, and how its stalled periods came out.
+// realtimeChannelUnreadAfter is how long some group's periods on a Kafka cluster are judged on the query service for
+// its channel not read, on end, before the cluster is written as such, and realtimeChannelUnreadEvery how often after.
+const (
+	realtimeChannelUnreadAfter = 10 * time.Minute
+	realtimeChannelUnreadEvery = time.Hour
+)
+
+// groupStall is a group stalled now: its topic, on which cluster, its first stalled period and why its latest was, and
+// how its stalled periods came out; unreadSince is the first of its latest periods on end judged off a channel not
+// read, zero when the latest was not.
 type groupStall struct {
-	topic      string
-	since      int64
-	judgedOnVM int
-	unjudged   int
+	cluster     string
+	topic       string
+	since       int64
+	reason      string
+	unreadSince int64
+	judgedOnVM  int
+	unjudged    int
+	// last is the latest period heard of it: one no period is heard of for the window is not judged here any more, its
+	// last Slot having ended after the worker let go of it.
+	last int64
 }
 
 // stalledPeriod is one period a group's stream fell short of.
 type stalledPeriod struct {
-	topic  string
-	start  int64
-	judged bool
+	cluster string
+	topic   string
+	start   int64
+	judged  bool
 }
 
 func newRealtimeStalls(lines realtimeLines, now func() time.Time) *realtimeStalls {
-	return &realtimeStalls{lines: lines, now: now, groups: map[execution.QueryGroupIdentity]*groupStall{}}
+	return &realtimeStalls{lines: lines, now: now, groups: map[execution.QueryGroupIdentity]*groupStall{}, unread: map[string]int64{}}
 }
 
 // observe hears a period concluded, and writes the line of a stall begun or ended by it.
 func (stalls *realtimeStalls) observe(facts realtimeperiod.StallFacts) {
 	stalled := facts.Stalled()
-	judged := facts.Result == realtimeperiod.VMReadJudged
+	judged := facts.Result == realtimeperiod.VMReadJudged || facts.Result == realtimeperiod.VMReadShort
 	stalls.mu.Lock()
 	group := stalls.groups[facts.QueryGroup]
 	var entered bool
 	var left *groupStall
 	switch {
 	case stalled:
-		stalls.recent = append(stalls.recent, stalledPeriod{topic: facts.Topic, start: facts.PeriodStart, judged: judged})
+		stalls.recent = append(stalls.recent, stalledPeriod{cluster: facts.Cluster, topic: facts.Topic, start: facts.PeriodStart, judged: judged})
 		if group == nil {
-			group = &groupStall{topic: facts.Topic, since: facts.PeriodStart}
+			group = &groupStall{cluster: facts.Cluster, topic: facts.Topic, since: facts.PeriodStart}
 			stalls.groups[facts.QueryGroup], entered = group, true
 		}
 		if judged {
@@ -74,12 +95,23 @@ func (stalls *realtimeStalls) observe(facts realtimeperiod.StallFacts) {
 		} else {
 			group.unjudged++
 		}
+		group.last = facts.PeriodStart
+		switch group.reason = facts.Trigger; {
+		case !facts.ChannelUnread():
+			group.unreadSince = 0
+		case group.unreadSince == 0:
+			group.unreadSince = facts.PeriodStart
+		}
 	case group != nil:
 		delete(stalls.groups, facts.QueryGroup)
 		left = group
 	}
 	stalls.pruneLocked()
+	cluster := stalls.clusterLocked(facts)
 	stalls.mu.Unlock()
+	if cluster != nil {
+		cluster()
+	}
 	if entered {
 		// Why it was read, what it was judged on, and - read and not answered whole - why not.
 		detail := facts.Trigger + "/" + facts.Result
@@ -105,7 +137,44 @@ func (stalls *realtimeStalls) observe(facts realtimeperiod.StallFacts) {
 	}
 }
 
-// pruneLocked lets go of the stalled periods past the window.
+// clusterLocked is the line the cluster of a period just heard is due, nil for none: its channels not read for
+// realtimeChannelUnreadAfter as the period ends, once and then every realtimeChannelUnreadEvery, and read again once no
+// group is judged off one.
+func (stalls *realtimeStalls) clusterLocked(facts realtimeperiod.StallFacts) func() {
+	written, was := stalls.unread[facts.Cluster]
+	line := observability.RealtimeHoldingFacts{Cluster: facts.Cluster, PeriodStartUnixMilli: facts.PeriodStart * 1000, Reasons: map[string]int{}}
+	since := int64(0)
+	for _, group := range stalls.groups {
+		if group.cluster != facts.Cluster || group.unreadSince == 0 {
+			continue
+		}
+		if since == 0 || group.unreadSince < since {
+			since = group.unreadSince
+		}
+		line.Groups++
+		line.Reasons[group.reason]++
+		line.JudgedOnVM, line.Unjudged = line.JudgedOnVM+group.judgedOnVM, line.Unjudged+group.unjudged
+	}
+	line.SinceUnixMilli = since * 1000
+	ended := facts.PeriodStart + execution.RealtimePeriodSeconds
+	switch {
+	case since == 0 && was:
+		delete(stalls.unread, facts.Cluster)
+		return func() {
+			stalls.lines.write("", observability.StageRealtimeChannelReadAgain, observability.ResultSuccess, "", nil, line)
+		}
+	case since == 0 || ended-since < int64(realtimeChannelUnreadAfter/time.Second) ||
+		was && ended-written < int64(realtimeChannelUnreadEvery/time.Second):
+		return nil
+	}
+	stalls.unread[facts.Cluster] = ended
+	return func() {
+		stalls.lines.write("", observability.StageRealtimeChannelUnread, observability.ResultDegraded,
+			observability.ReasonRealtimeChannelUnread, nil, line)
+	}
+}
+
+// pruneLocked lets go of the stalled periods past the window, and of the groups none of whose periods is within it.
 func (stalls *realtimeStalls) pruneLocked() {
 	from := stalls.now().Add(-fleet.RealtimeStallWindow).Unix()
 	kept := 0
@@ -113,16 +182,69 @@ func (stalls *realtimeStalls) pruneLocked() {
 		kept++
 	}
 	stalls.recent = stalls.recent[kept:]
+	for queryGroup, group := range stalls.groups {
+		if group.last < from {
+			stalls.dropLocked(queryGroup)
+		}
+	}
 }
 
-// forget lets go of a group the worker let go of: it is no longer stalled here, and no line says it left.
+// forget lets go of a group the worker let go of: it is no longer stalled here, and no line says it left. A cluster
+// with no other group judged off its channel is let go of the same.
 func (stalls *realtimeStalls) forget(queryGroup execution.QueryGroupIdentity) {
 	if stalls == nil {
 		return
 	}
 	stalls.mu.Lock()
 	defer stalls.mu.Unlock()
+	stalls.dropLocked(queryGroup)
+}
+
+func (stalls *realtimeStalls) dropLocked(queryGroup execution.QueryGroupIdentity) {
+	group := stalls.groups[queryGroup]
+	if group == nil {
+		return
+	}
 	delete(stalls.groups, queryGroup)
+	for _, other := range stalls.groups {
+		if other.cluster == group.cluster && other.unreadSince != 0 {
+			return
+		}
+	}
+	delete(stalls.unread, group.cluster)
+}
+
+// offChannel is the groups whose latest period was judged on the query service for their channel not being read, for a
+// fleet publish: at most fleet.RealtimeOffChannelListed, the longest first, and how many there are.
+func (stalls *realtimeStalls) offChannel() (map[string]fleet.RealtimeOffChannel, int) {
+	if stalls == nil {
+		return nil, 0
+	}
+	stalls.mu.Lock()
+	defer stalls.mu.Unlock()
+	stalls.pruneLocked()
+	var groups []execution.QueryGroupIdentity
+	for queryGroup, group := range stalls.groups {
+		if group.unreadSince != 0 {
+			groups = append(groups, queryGroup)
+		}
+	}
+	sort.Slice(groups, func(i, j int) bool {
+		left, right := stalls.groups[groups[i]].unreadSince, stalls.groups[groups[j]].unreadSince
+		if left != right {
+			return left < right
+		}
+		return groups[i] < groups[j]
+	})
+	if len(groups) == 0 {
+		return nil, 0
+	}
+	listed := make(map[string]fleet.RealtimeOffChannel, min(len(groups), fleet.RealtimeOffChannelListed))
+	for _, queryGroup := range groups[:min(len(groups), fleet.RealtimeOffChannelListed)] {
+		group := stalls.groups[queryGroup]
+		listed[string(queryGroup)] = fleet.RealtimeOffChannel{Reason: group.reason, SinceUnix: group.unreadSince}
+	}
+	return listed, len(groups)
 }
 
 // facts is the stalls by topic for a fleet publish: each topic with a group stalled now or a stalled period in the
@@ -135,22 +257,33 @@ func (stalls *realtimeStalls) facts() ([]fleet.RealtimeTopicStall, int) {
 	stalls.mu.Lock()
 	defer stalls.mu.Unlock()
 	stalls.pruneLocked()
-	byTopic := map[string]*fleet.RealtimeTopicStall{}
-	topic := func(name string) *fleet.RealtimeTopicStall {
-		if byTopic[name] == nil {
-			byTopic[name] = &fleet.RealtimeTopicStall{Topic: name}
+	type channel struct{ cluster, topic string }
+	byTopic := map[channel]*fleet.RealtimeTopicStall{}
+	topic := func(cluster, name string) *fleet.RealtimeTopicStall {
+		key := channel{cluster: cluster, topic: name}
+		if byTopic[key] == nil {
+			byTopic[key] = &fleet.RealtimeTopicStall{Cluster: cluster, Topic: name}
 		}
-		return byTopic[name]
+		return byTopic[key]
 	}
+	reasons := map[*fleet.RealtimeTopicStall]map[string]int{}
 	for _, group := range stalls.groups {
-		entry := topic(group.topic)
+		entry := topic(group.cluster, group.topic)
+		if reasons[entry] == nil {
+			reasons[entry] = map[string]int{}
+		}
+		reasons[entry][group.reason]++
+		if most := reasons[entry][entry.Reason]; entry.Reason == "" || reasons[entry][group.reason] > most ||
+			reasons[entry][group.reason] == most && group.reason < entry.Reason {
+			entry.Reason = group.reason
+		}
 		entry.StalledGroups++
 		if entry.SinceUnix == 0 || group.since < entry.SinceUnix {
 			entry.SinceUnix = group.since
 		}
 	}
 	for _, period := range stalls.recent {
-		entry := topic(period.topic)
+		entry := topic(period.cluster, period.topic)
 		if period.judged {
 			entry.JudgedOnVM++
 		} else {
@@ -168,7 +301,10 @@ func (stalls *realtimeStalls) facts() ([]fleet.RealtimeTopicStall, int) {
 		if out[i].SinceUnix != out[j].SinceUnix {
 			return out[i].SinceUnix < out[j].SinceUnix
 		}
-		return out[i].Topic < out[j].Topic
+		if out[i].Topic != out[j].Topic {
+			return out[i].Topic < out[j].Topic
+		}
+		return out[i].Cluster < out[j].Cluster
 	})
 	return out[:min(len(out), fleet.RealtimeStallsListed)], len(out)
 }

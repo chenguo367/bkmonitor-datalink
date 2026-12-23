@@ -12,10 +12,12 @@ package realtimeperiod
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"slices"
 	"sort"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/admission"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
@@ -33,9 +35,67 @@ const (
 	VMReadTriggerTakeOver    = "take_over"
 )
 
+// Why a period was read from the aggregate path for its channel not having been read at all, or not whole (016 B17):
+// its watermark not come in the time a period waits for it; a stretch of the topic gone, or a message of it not
+// decoded, within it; its group not held here, its reader not open; or the worker not configured with the group's
+// cluster.
+const (
+	VMReadTriggerClosedByClock = "closed_by_clock"
+	VMReadTriggerCoverageGap   = "coverage_gap"
+	VMReadTriggerDecodeFailed  = "decode_failed"
+	VMReadTriggerNotHeld       = "not_held"
+	VMReadTriggerUnconfigured  = "unconfigured"
+)
+
 // VMReadTriggers is the closed set of why a period was read from the aggregate path.
 func VMReadTriggers() []string {
-	return []string{VMReadTriggerPhaseNotOK, VMReadTriggerTopicSilent, VMReadTriggerSeriesDrop, VMReadTriggerTakeOver}
+	return []string{VMReadTriggerPhaseNotOK, VMReadTriggerTopicSilent, VMReadTriggerSeriesDrop, VMReadTriggerTakeOver,
+		VMReadTriggerClosedByClock, VMReadTriggerCoverageGap, VMReadTriggerDecodeFailed, VMReadTriggerNotHeld, VMReadTriggerUnconfigured}
+}
+
+// channelUnread says trigger is the channel not read, or not whole: the period is judged on the aggregate path in the
+// stream's place, where every other trigger judges it beside a stream that was read.
+func channelUnread(trigger string) bool {
+	switch trigger {
+	case VMReadTriggerClosedByClock, VMReadTriggerCoverageGap, VMReadTriggerDecodeFailed, VMReadTriggerNotHeld, VMReadTriggerUnconfigured:
+		return true
+	}
+	return false
+}
+
+// channelWide says trigger is of the group's channel rather than of the group: what every group of the topic, or of
+// the cluster, is read for at once.
+func channelWide(trigger string) bool {
+	return channelUnread(trigger) || trigger == VMReadTriggerPhaseNotOK || trigger == VMReadTriggerTopicSilent
+}
+
+// triggerOfPartial is the trigger a period read PARTIAL for partial is read from the aggregate path by, "" for a reason
+// that is not its channel's: a share the group's series went past is as full of the series read back.
+func triggerOfPartial(partial string) string {
+	switch partial {
+	case PeriodPartialClosedByClock:
+		return VMReadTriggerClosedByClock
+	case PeriodPartialCoverageGap:
+		return VMReadTriggerCoverageGap
+	case PeriodPartialDecodeFailed:
+		return VMReadTriggerDecodeFailed
+	}
+	return ""
+}
+
+// channelReadSpread is over how many seconds the groups of a channel ask the aggregate path, each at its own
+// (ChannelReadStagger): a cluster cut off has every group on it to be read in the same second otherwise. With the read's
+// own time it still ends by when the Slot's queries are due: start + 150, 14 s and 10 s are start + 174, and they are
+// due 5 s, what the Slot takes after them, before the Slot is at start + 180
+// (execution.RealtimeCompletionDeadlineOffsetSeconds).
+const channelReadSpread = 15
+
+// ChannelReadStagger is how many seconds after its turn queryGroup is read from the aggregate path for its channel's
+// sake: always the same for a group, so its periods stay a period apart.
+func ChannelReadStagger(queryGroup execution.QueryGroupIdentity) int64 {
+	hash := fnv.New32a()
+	_, _ = hash.Write([]byte(queryGroup))
+	return int64(hash.Sum32() % channelReadSpread)
 }
 
 // What a period read from the aggregate path was judged on (016 B13 section 8).
@@ -49,6 +109,9 @@ const (
 	// VMReadAbsent: it held no series of the period, and the period was judged on the stream's own records - none, when
 	// the stream carried none either, judged as no data.
 	VMReadAbsent = "vm_absent"
+	// VMReadShort: the period's channel was not read, or not whole, and the two together held fewer series than the
+	// group had: judged on what they held, nothing said of the absence of the rest, and asked for again (016 B17).
+	VMReadShort = "vm_short"
 	// VMReadFailed: it did not answer whole - failed, timed out, or answered in part - and the period's Plans read it
 	// PARTIAL (PeriodPartialVMReadFailed), judged on nothing; or, the read seeding the baseline after a take-over, the
 	// period was judged on the stream's own records, as before the aggregate path was read at all.
@@ -60,13 +123,17 @@ const (
 
 // VMReadResults is the closed set of what a period read from the aggregate path was judged on.
 func VMReadResults() []string {
-	return []string{VMReadJudged, VMReadRealtimeKept, VMReadAbsent, VMReadFailed, VMReadSwitchoverSkipped}
+	return []string{VMReadJudged, VMReadRealtimeKept, VMReadAbsent, VMReadShort, VMReadFailed, VMReadSwitchoverSkipped}
 }
 
 const (
 	// stallBaselinePeriods is how many of a group's last periods judged its baseline is the most series of (016 B13
 	// section 4).
 	stallBaselinePeriods = 5
+	// shortPeriodsMost is how many periods of one outage of a group's channel are read short before what the aggregate
+	// path holds is taken for what there is, and absence judged on it: a polled group says the same absence from the same
+	// answer (016 B17 section 5).
+	shortPeriodsMost = 5
 	// vmFirstReadAfter is when after its start a period is first read from the aggregate path: the aggregate path holds
 	// a point 30-34 s after its event time (p99 34 s, 016 B10 4.3), so by start + 100 it holds the period's last point
 	// with 6 s to spare.
@@ -87,6 +154,11 @@ const (
 type stallGroup struct {
 	judged []int
 	period stallPeriod
+	// behind says the last period concluded was read for its reader being behind or not open: the next one need not wait
+	// for it as long (channelReadAt).
+	behind bool
+	// short is how many periods were read short since the channel was last read whole (shortPeriodsMost).
+	short int
 }
 
 // stallPeriod is a period being read: why, how many of its reads are spent, and what it was judged on once concluded.
@@ -99,6 +171,17 @@ type stallPeriod struct {
 	reads     int
 	concluded bool
 	input     PeriodInput
+	outcome   stallOutcome
+}
+
+// stallOutcome is what a period concluded tells its delivery beside its records: short, that no absence is judged on
+// them; askAgain, why the period is to be asked for again, "" for not; unread, that the aggregate path did not answer for it, so
+// one whose channel was not read whole is still not; and failure, why it did not, "" where it was not asked.
+type stallOutcome struct {
+	short    bool
+	askAgain execution.AskAgain
+	unread   bool
+	failure  string
 }
 
 // baseline is the most series the group's last periods were judged on, and whether there is one.
@@ -135,8 +218,13 @@ type stallPlan struct {
 // held more series than the stream carried. A read that did not answer whole reads the period PARTIAL, by a reason
 // named and counted. A period is concluded once: asked again - a Slot deferred, or retried - it is what it was
 // concluded to. The Slot's own context ending ends the read without concluding the period, which is read again.
+//
+// channel is why the period's channel was not read whole, "" when it was (016 B17): the period is read from the
+// aggregate path then whatever the stream carried, input being what it did - nothing, for a group not held here - and
+// is judged whole on the two, or said to be short of the group's baseline and asked for again.
 func (source *Source) judgeStall(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer,
-	period closingPeriod, input PeriodInput, partitions map[int32]realtimeinput.PartitionProgress, known bool, now time.Time) (PeriodInput, error) {
+	frozen access.FrozenPlan, period closingPeriod, input PeriodInput, channel string,
+	partitions map[int32]realtimeinput.PartitionProgress, known bool, now time.Time) (PeriodInput, stallOutcome, error) {
 	queryGroup := request.Contract.Slot.QueryGroup
 	source.mu.Lock()
 	group := source.stalls[queryGroup]
@@ -149,14 +237,22 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 	}
 	current := group.period
 	baseline, seeded := group.baseline()
+	shortSpent := group.short >= shortPeriodsMost
 	source.mu.Unlock()
 	if current.concluded {
-		return current.input, nil
+		return current.input, current.outcome, nil
 	}
-	plans := source.stallPlans(queryGroup, period, input)
+	plans := source.stallPlans(queryGroup, frozen, period, input)
 	streamSeries := seriesOf(input, plans)
-	if !current.decided {
-		current.decided = true
+	switch {
+	case current.reads > 0:
+		// Being read: what it is read for stands.
+	case channel != "":
+		current.decided, current.trigger = true, channel
+	case !current.decided, current.trigger == VMReadTriggerNotHeld, current.trigger == VMReadTriggerUnconfigured:
+		// Not asked yet, or asked while the group was not held here and held since: its stream says. A period taken from
+		// the buckets short of its watermark stays what it was taken as - what came after was not kept.
+		current.decided, current.trigger = true, ""
 		if source.config.Health != nil {
 			current.trigger = source.config.Health.Unhealthy(ctx, period.group, partitions, known, now)
 		}
@@ -169,7 +265,7 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 		default:
 			// Healthy, and whole by its baseline: the stream's own, nothing read.
 			source.observeConcluded(period, "", "", "")
-			return source.concludeStall(queryGroup, current, input, streamSeries, true), nil
+			return source.concludeStall(queryGroup, current, input, stallOutcome{}, streamSeries, true)
 		}
 	}
 	if len(plans) == 0 {
@@ -177,21 +273,21 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 		// the stream's own, and no count the baseline could take, or a run of such periods would wear it down to
 		// nothing.
 		source.observeConcluded(period, "", "", "")
-		return source.concludeStall(queryGroup, current, input, 0, false), nil
+		return source.concludeStall(queryGroup, current, input, stallOutcome{unread: true}, 0, false)
 	}
-	readAt := time.Unix(period.start, 0).Add(vmFirstReadAfter)
-	secondAt := time.Unix(period.start, 0).Add(vmSecondReadAfter)
+	turn := time.Unix(period.start, 0)
+	if channelWide(current.trigger) {
+		turn = turn.Add(time.Duration(ChannelReadStagger(queryGroup)) * time.Second)
+	}
+	readAt, secondAt := turn.Add(vmFirstReadAfter), turn.Add(vmSecondReadAfter)
 	if current.reads > 0 {
 		readAt = secondAt
 	}
 	if now.Before(readAt) {
 		source.keepStall(queryGroup, current)
-		return PeriodInput{}, stallDeferred(period, readAt)
+		return PeriodInput{}, stallOutcome{}, stallDeferred(period, readAt)
 	}
-	items := make([]contract.RealtimeItemV2, 0, len(plans))
-	for _, plan := range plans {
-		items = append(items, plan.item)
-	}
+	items := itemsOf(plans)
 	reserver, _ := consumer.(execution.RetainedBytesReserver)
 	read, err := source.readVM(ctx, request, reserver, period, items)
 	release := func() {
@@ -204,7 +300,7 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 		// answer for. The period is read again when its Slot is.
 		release()
 		source.keepStall(queryGroup, current)
-		return PeriodInput{}, fmt.Errorf("alarmd realtimeperiod: read the aggregate path: %w", ctx.Err())
+		return PeriodInput{}, stallOutcome{}, fmt.Errorf("alarmd realtimeperiod: read the aggregate path: %w", ctx.Err())
 	}
 	current.reads++
 	now = source.now()
@@ -212,14 +308,11 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 		source.observeConcluded(period, current.trigger, VMReadSwitchoverSkipped, "")
 		partial := input
 		partial.PlanPartial = source.withPlanPartial(period, input.PlanPartial, PeriodPartialSaltSwitchover)
-		return source.concludeStall(queryGroup, current, partial, 0, false), nil
+		return source.concludeStall(queryGroup, current, partial, stallOutcome{unread: true}, 0, false)
 	}
 	if err != nil || !read.Complete {
 		release()
-		failure := read.Failure
-		if !slices.Contains(VMReadFailures(), failure) {
-			failure = VMReadFailureUnavailable
-		}
+		failure := vmReadFailureOf(read)
 		if source.config.ObserveVMReadFailure != nil {
 			source.config.ObserveVMReadFailure(failure)
 		}
@@ -227,42 +320,89 @@ func (source *Source) judgeStall(ctx context.Context, request execution.QueryExe
 			// No permit by the first read's deadline: the read waits for the second's turn rather than going past the
 			// process's query budget.
 			source.keepStall(queryGroup, current)
-			return PeriodInput{}, stallDeferred(period, secondAt)
+			return PeriodInput{}, stallOutcome{}, stallDeferred(period, secondAt)
 		}
 		source.observeConcluded(period, current.trigger, VMReadFailed, failure)
 		if current.trigger == VMReadTriggerTakeOver {
 			// The seed read says nothing of the stream: the period is judged on the stream's own records, as it was
 			// before the aggregate path was read at all - a new reading failing never turns a period that was judged
 			// into one that is not - and the next period is read to seed the baseline again.
-			return source.concludeStall(queryGroup, current, input, 0, false), nil
+			return source.concludeStall(queryGroup, current, input, stallOutcome{}, 0, false)
 		}
 		partial := input
 		partial.PlanPartial = source.withPlanPartial(period, input.PlanPartial, PeriodPartialVMReadFailed)
+		outcome := stallOutcome{unread: true, failure: failure}
+		if vmReadMayAnswerLater(failure) {
+			outcome.askAgain = execution.AskAgainUnanswered
+			if channelUnread(current.trigger) {
+				partial = withoutUnsettled(partial, plans, nil)
+			}
+		}
 		// Judged on nothing: no count the baseline could take.
-		return source.concludeStall(queryGroup, current, partial, 0, false), nil
+		return source.concludeStall(queryGroup, current, partial, outcome, 0, false)
 	}
 	points := source.ownPoints(period, plans, read.Points)
-	source.observeIdentity(period, current.trigger, plans, input, points)
+	if !channelUnread(current.trigger) {
+		source.observeIdentity(period, current.trigger, plans, input, points)
+	}
 	series := seriesOfPoints(plans, points)
 	if current.reads == 1 && series < max(baseline, streamSeries) && now.Before(secondAt) {
 		// The aggregate path a step behind: read again at start + 150, and judged on that read. This one's points are
 		// let go of with the execution that holds them.
 		release()
 		source.keepStall(queryGroup, current)
-		return PeriodInput{}, stallDeferred(period, secondAt)
+		return PeriodInput{}, stallOutcome{}, stallDeferred(period, secondAt)
 	}
 	defer release()
+	judged, result := input, VMReadRealtimeKept
 	switch {
-	case holdsMore(points, input, plans):
-		merged := mergeStall(input, plans, points)
-		source.observeConcluded(period, current.trigger, VMReadJudged, "")
-		return source.concludeStall(queryGroup, current, merged, seriesOf(merged, plans), true), nil
+	case holdsMore(points, input, plans), channelUnread(current.trigger) && series > 0:
+		// A stream cut short of a series' later points holds the series and not what it crossed by: the aggregate path's
+		// points of it are judged too, whether or not it holds a series more.
+		judged, result = mergeStall(input, plans, points), VMReadJudged
 	case series == 0:
-		source.observeConcluded(period, current.trigger, VMReadAbsent, "")
-	default:
-		source.observeConcluded(period, current.trigger, VMReadRealtimeKept, "")
+		result = VMReadAbsent
 	}
-	return source.concludeStall(queryGroup, current, input, streamSeries, true), nil
+	judgedSeries, outcome := seriesOf(judged, plans), stallOutcome{}
+	if channelUnread(current.trigger) && !shortSpent {
+		// Fewer than the group had, or nothing to tell by, with the stream not there to say it is so: the link that writes
+		// the aggregate path may be as far behind as the channel is. A series there is only the stream's beginning of is
+		// one the aggregate path is short of.
+		if settled := withoutUnsettled(judged, plans, points); !seeded || seriesOf(settled, plans) < baseline {
+			result, outcome = VMReadShort, stallOutcome{short: true, askAgain: execution.AskAgainShort}
+			judged = settled
+		}
+	}
+	source.observeConcluded(period, current.trigger, result, "")
+	return source.concludeStall(queryGroup, current, judged, outcome, judgedSeries, true)
+}
+
+// itemsOf is the items of plans, in their order.
+func itemsOf(plans []stallPlan) []contract.RealtimeItemV2 {
+	items := make([]contract.RealtimeItemV2, 0, len(plans))
+	for _, plan := range plans {
+		items = append(items, plan.item)
+	}
+	return items
+}
+
+// vmReadFailureOf is why read did not answer whole, one the reader does not name as unavailable.
+func vmReadFailureOf(read VMRead) string {
+	if slices.Contains(VMReadFailures(), read.Failure) {
+		return read.Failure
+	}
+	return VMReadFailureUnavailable
+}
+
+// vmReadMayAnswerLater says a read that failed for failure may be answered asked again later: no permit was free, it ran
+// out of time, the query service did not answer whole, or there was no room to keep it - which other Slots took, it may
+// be. An answer refused, or past a limit, is the same again.
+func vmReadMayAnswerLater(failure string) bool {
+	switch failure {
+	case VMReadFailurePermit, VMReadFailureTimeout, VMReadFailureUnavailable, VMReadFailurePartial, VMReadFailureRetained:
+		return true
+	}
+	return false
 }
 
 // readVM reads the period from the aggregate path under a deadline of its own (vmReadBudget) and one of the process's
@@ -288,24 +428,83 @@ func stallDeferred(period closingPeriod, at time.Time) error {
 		Basis: observability.ReadinessBasisRealtimeVMRead, WaitingPartition: -1}}
 }
 
-// concludeStall keeps input as what the group's period was judged on, and series - when judged is true - as the
-// series it was judged on, the baseline taking it. A period read PARTIAL is judged on nothing and leaves the baseline
-// as it was.
+// concludeStall keeps input as what the group's period was judged on, and outcome as what it tells beside, and series -
+// when judged is true - as the series it was judged on, the baseline taking it. A period read PARTIAL is judged on
+// nothing and leaves the baseline as it was, and so does one short of it: the series missing are the group's still.
 func (source *Source) concludeStall(queryGroup execution.QueryGroupIdentity, current stallPeriod, input PeriodInput,
-	series int, judged bool) PeriodInput {
-	current.concluded, current.input = true, input
+	outcome stallOutcome, series int, judged bool) (PeriodInput, stallOutcome, error) {
+	current.concluded, current.input, current.outcome = true, input, outcome
 	source.mu.Lock()
 	defer source.mu.Unlock()
 	group := source.stalls[queryGroup]
 	if group == nil || group.period.start != current.start {
 		// Let go of while it was read.
-		return input
+		return input, outcome, nil
 	}
 	group.period = current
+	group.behind = current.trigger == VMReadTriggerClosedByClock || current.trigger == VMReadTriggerNotHeld
+	baseline, seeded := group.baseline()
+	switch {
+	case !channelUnread(current.trigger):
+		group.short = 0
+	case outcome.short:
+		group.short++
+		judged = judged && !seeded
+	case judged && series < baseline:
+		// Read short for as long as that is given: what there is now is what the group has.
+		group.judged = nil
+	}
 	if judged {
 		group.judge(series)
 	}
-	return input
+	return input, outcome, nil
+}
+
+// channelReadAt is when the period starting at start is judged on the aggregate path though its reader may still come:
+// as the clock closes it, or - the period before having been judged so - as soon as the aggregate path holds it, for a
+// reader that did not come in time for one period is not waited for as long the next. Each group at its own second
+// (ChannelReadStagger). A period concluded has nothing left to wait for: its Slot is only written again.
+func (source *Source) channelReadAt(queryGroup execution.QueryGroupIdentity, start int64) time.Time {
+	source.mu.Lock()
+	group := source.stalls[queryGroup]
+	behind := group != nil && group.behind && group.period.start < start
+	concluded := group != nil && group.period.start == start && group.period.concluded
+	source.mu.Unlock()
+	switch {
+	case concluded:
+		return time.Unix(start, 0)
+	case behind:
+		return time.Unix(start, 0).Add(vmFirstReadAfter + time.Duration(ChannelReadStagger(queryGroup))*time.Second)
+	}
+	return source.channelClosesAt(queryGroup, start)
+}
+
+// channelClosesAt is when the clock closes the period starting at start for a group whose reader did not come, at the
+// group's own second.
+func (source *Source) channelClosesAt(queryGroup execution.QueryGroupIdentity, start int64) time.Time {
+	return time.Unix(start, 0).Add(vmSecondReadAfter + time.Duration(ChannelReadStagger(queryGroup))*time.Second)
+}
+
+// concluded says the group's period starting at start is concluded.
+func (source *Source) concluded(queryGroup execution.QueryGroupIdentity, start int64) bool {
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	group := source.stalls[queryGroup]
+	return group != nil && group.period.start == start && group.period.concluded
+}
+
+// closesByWatermark says the partitions, read on at the pace of the clock, pass end before by: a reader steadily behind
+// by less than a period waits for is waited for.
+func closesByWatermark(partitions map[int32]realtimeinput.PartitionProgress, known bool, end, by, now time.Time) bool {
+	if !known || len(partitions) == 0 {
+		return false
+	}
+	for _, partition := range partitions {
+		if !partition.Ready || end.UnixMilli()-watermarkOf(partition, now) > by.Sub(now).Milliseconds() {
+			return false
+		}
+	}
+	return true
 }
 
 func (source *Source) keepStall(queryGroup execution.QueryGroupIdentity, current stallPeriod) {
@@ -324,8 +523,8 @@ func (source *Source) observeConcluded(period closingPeriod, trigger, result, fa
 		source.config.ObserveVMRead(trigger, result)
 	}
 	if source.config.ObserveStall != nil {
-		source.config.ObserveStall(StallFacts{QueryGroup: period.group.QueryGroup, Topic: period.group.Topic,
-			PeriodStart: period.start, Trigger: trigger, Result: result, Failure: failure})
+		source.config.ObserveStall(StallFacts{QueryGroup: period.group.QueryGroup, Cluster: period.input.Cluster,
+			Topic: period.group.Topic, PeriodStart: period.start, Trigger: trigger, Result: result, Failure: failure})
 	}
 }
 
@@ -352,12 +551,13 @@ func (source *Source) observeIdentity(period closingPeriod, trigger string, plan
 		Check: compareSeries(streamed, held)})
 }
 
-// StallFacts is a period of a realtime group as it was concluded (016 B13 section 8): its group, its topic and its
-// start, and - where it was read from the aggregate path - why (VMReadTriggers) and what it was judged on
+// StallFacts is a period of a realtime group as it was concluded (016 B13 section 8): its group, its topic, on which
+// Kafka cluster, and its start, and - where it was read from the aggregate path - why (VMReadTriggers) and what it was judged on
 // (VMReadResults); Trigger and Result are empty for a period not read. Failure is why the read did not answer whole
 // (VMReadFailures), for a period concluded VMReadFailed.
 type StallFacts struct {
 	QueryGroup  execution.QueryGroupIdentity
+	Cluster     string
 	Topic       string
 	PeriodStart int64
 	Trigger     string
@@ -365,10 +565,14 @@ type StallFacts struct {
 	Failure     string
 }
 
-// Stalled says the stream fell short of the period: the aggregate path held a series it did not carry, and the period
-// was judged on the two; or the period was read for the stream being short, or its channel not healthy, and the
-// aggregate path did not answer for it - the period read PARTIAL. A seed read failing says nothing of the stream.
+// Stalled says the stream fell short of the period: its channel was not read whole; the aggregate path held a series it
+// did not carry, and the period was judged on the two; or the period was read for the stream being short, or its channel
+// not healthy, and the aggregate path did not answer for it - the period read PARTIAL. A seed read failing says nothing
+// of the stream.
 func (facts StallFacts) Stalled() bool {
+	if channelUnread(facts.Trigger) {
+		return true
+	}
 	switch facts.Result {
 	case VMReadJudged:
 		return true
@@ -377,6 +581,11 @@ func (facts StallFacts) Stalled() bool {
 	}
 	return false
 }
+
+// ChannelUnread says the period was judged off its channel for the channel itself - not read whole, not healthy, or
+// silent - rather than for some of its series missing from it: what every group of a topic, or of a Kafka cluster,
+// meets at once.
+func (facts StallFacts) ChannelUnread() bool { return channelWide(facts.Trigger) }
 
 // withPlanPartial is the Plans' own reasons, and reason for every Plan of the period with none: the period's own map is
 // left as it is.
@@ -396,8 +605,24 @@ func (source *Source) withPlanPartial(period closingPeriod, own map[execution.Pl
 
 // stallPlans is the period's Plans whose points the aggregate path is read for, in item order: each Plan held at the
 // item it is frozen with, reading the period whole of its own. A Plan held at another revision, or read PARTIAL of its
-// own, is judged as the stream left it.
-func (source *Source) stallPlans(queryGroup execution.QueryGroupIdentity, period closingPeriod, input PeriodInput) []stallPlan {
+// own, is judged as the stream left it. A group not held here has every Plan of the Slot as it is frozen, as it would be
+// held (frozenHeldPlan).
+func (source *Source) stallPlans(queryGroup execution.QueryGroupIdentity, frozen access.FrozenPlan, period closingPeriod,
+	input PeriodInput) []stallPlan {
+	groupHeld := source.buckets.group(queryGroup) != nil
+	return source.plansOf(period, func(identity execution.PlanIdentity) (HeldPlan, bool) {
+		switch {
+		case input.PlanPartial[identity] != "":
+			return HeldPlan{}, false
+		case !groupHeld:
+			return source.frozenHeldPlan(frozen, period, identity)
+		}
+		return source.buckets.heldPlan(queryGroup, identity)
+	})
+}
+
+// plansOf is the period's Plans in item order as held holds each, less those it does not hold at their item.
+func (source *Source) plansOf(period closingPeriod, held func(execution.PlanIdentity) (HeldPlan, bool)) []stallPlan {
 	keys := make([]contract.RealtimeItemKey, 0, len(period.plans))
 	for key := range period.plans {
 		keys = append(keys, key)
@@ -406,14 +631,11 @@ func (source *Source) stallPlans(queryGroup execution.QueryGroupIdentity, period
 	plans := make([]stallPlan, 0, len(keys))
 	for _, key := range keys {
 		identity := period.plans[key]
-		if input.PlanPartial[identity] != "" {
+		plan, ok := held(identity)
+		if !ok || plan.Compiled == nil {
 			continue
 		}
-		held, ok := source.buckets.heldPlan(queryGroup, identity)
-		if !ok || held.Compiled == nil {
-			continue
-		}
-		item := held.Compiled.Realtime()
+		item := plan.Compiled.Realtime()
 		if item == nil || item.Item != key {
 			continue
 		}
@@ -421,10 +643,28 @@ func (source *Source) stallPlans(queryGroup execution.QueryGroupIdentity, period
 		if err != nil {
 			continue
 		}
-		plans = append(plans, stallPlan{identity: identity, facts: period.facts[identity], item: *item, held: held,
+		plans = append(plans, stallPlan{identity: identity, facts: period.facts[identity], item: *item, held: plan,
 			conditions: conditions})
 	}
 	return plans
+}
+
+// frozenHeldPlan is the Plan of identity as the Slot froze it, as much of a holding as judging its period's points
+// takes: what they are named by, and the levels a point is judged against. False for a Plan with no realtime item, or
+// whose detection cannot be prepared.
+func (source *Source) frozenHeldPlan(frozen access.FrozenPlan, period closingPeriod, identity execution.PlanIdentity) (HeldPlan, bool) {
+	for _, due := range frozen.DuePlans {
+		if due.Identity != identity || due.CompiledPlan == nil || due.CompiledPlan.Realtime() == nil || source.config.Detect == nil {
+			continue
+		}
+		prepared, err := source.config.Detect.PreparePlan(due.CompiledPlan)
+		if err != nil {
+			return HeldPlan{}, false
+		}
+		return HeldPlan{Identity: identity, Metric: due.CompiledPlan.Realtime().Metric, Levels: due.CompiledPlan.Levels().Len(),
+			Judge: DetectJudge{Evaluator: source.config.Detect, Prepared: prepared}, Compiled: due.CompiledPlan, Facts: period.facts[identity]}, true
+	}
+	return HeldPlan{}, false
 }
 
 // takes says the stream would route point to the Plan: of its metric, its series passing its conditions.
@@ -606,6 +846,32 @@ func mergeStall(input PeriodInput, plans []stallPlan, points []realtimeinput.Poi
 		merged.Records[plan.identity] = list
 	}
 	return merged
+}
+
+// withoutUnsettled is input, its stream cut off within the period, without the records of plans' series the stream alone
+// carried that crossed no level: the points after the cut may, and a series judged at a round is judged at it once. The
+// period is asked for again, and they are judged then, whole. A series that crossed is judged now, and one the
+// aggregate path's points hold is as whole as it is.
+func withoutUnsettled(input PeriodInput, plans []stallPlan, points []realtimeinput.Point) PeriodInput {
+	settled := input
+	settled.Records = make(map[execution.PlanIdentity][]PeriodRecord, len(input.Records))
+	for plan, records := range input.Records {
+		settled.Records[plan] = records
+	}
+	read := make(map[string]bool, len(points))
+	for _, point := range points {
+		read[pointKey(plans, point)] = true
+	}
+	for _, plan := range plans {
+		var kept []PeriodRecord
+		for _, record := range input.Records[plan.identity] {
+			if record.Early != nil || slices.Contains(record.Crossed, true) || read[seriesKey(plan.facts, record.Point)] {
+				kept = append(kept, record)
+			}
+		}
+		settled.Records[plan.identity] = kept
+	}
+	return settled
 }
 
 // recordOf is a series' record of the period over the stream's record, when it carried one, and the aggregate path's

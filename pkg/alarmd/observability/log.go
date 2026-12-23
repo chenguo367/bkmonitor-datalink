@@ -372,7 +372,10 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = append(attributes, slog.Any("output_rejection", r))
 	}
 	if kind := observation.OutputFailureKind; kind != "" {
-		attributes = append(attributes, slog.String("output_failure_kind", kind))
+		attributes = append(attributes, slog.String("output_failure_kind", kind), slog.Int64("events_not_written", observation.OutputUnwritten))
+		if retry := observation.OutputRetry; retry != "" {
+			attributes = append(attributes, slog.String("events_retried", retry))
+		}
 	}
 	if w := observation.OutputWrite; w != nil {
 		// Both numbers, zero included: a success that handed the broker
@@ -1701,10 +1704,12 @@ func writerPacedLogStage(stage Stage) bool {
 		// (realtimePeriodLines).
 		return true
 	case StageRealtimeHeld, StageRealtimeHoldRefused, StageRealtimeCoverageGap,
-		StageRealtimeStallEntered, StageRealtimeStallLeft,
+		StageRealtimeStallEntered, StageRealtimeStallLeft, StageRealtimeChannelUnread, StageRealtimeChannelReadAgain,
 		StageRealtimeIdentityMismatchConfirmed, StageRealtimeIdentityMismatchCleared:
 		// Once an event: a holding, a refusal, a gap carried in, a stall's
-		// start and its end, a mismatch confirmed and cleared.
+		// start and its end, a cluster's channels not read for long (hourly
+		// while so, under no Query Group) and read again, a mismatch confirmed
+		// and cleared.
 		return true
 	case StageRealtimePieceSplit:
 		// One line a group a publication split: a split is not joined back.
@@ -2053,6 +2058,11 @@ func realtimeHoldingAttributes(stage Stage, facts *RealtimeHoldingFacts) []slog.
 	case StageRealtimeStallLeft:
 		return []slog.Attr{slog.String("realtime_topic", facts.Topic), slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli),
 			slog.Int64("realtime_since_ms", facts.SinceUnixMilli), slog.Int("realtime_judged_on_vm", facts.JudgedOnVM),
+			slog.Int("realtime_unjudged", facts.Unjudged)}
+	case StageRealtimeChannelUnread, StageRealtimeChannelReadAgain:
+		return []slog.Attr{slog.String("realtime_cluster", facts.Cluster), slog.Any("realtime_channel_unread_reasons", facts.Reasons),
+			slog.Int("realtime_groups", facts.Groups), slog.Int64("realtime_since_ms", facts.SinceUnixMilli),
+			slog.Int64("realtime_period_start_ms", facts.PeriodStartUnixMilli), slog.Int("realtime_judged_on_vm", facts.JudgedOnVM),
 			slog.Int("realtime_unjudged", facts.Unjudged)}
 	case StageRealtimePieceSourceUnsettled:
 		return []slog.Attr{slog.String("realtime_source_query_group", facts.SourceQueryGroup),

@@ -69,7 +69,7 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		return rangeConflict(execution.ConflictSlotInFlight), nil
 	}
 	if current.UnfinishedRange == nil && current.NextSlot >= p.Next {
-		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, AlreadyCommitted: true}, nil
+		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, AlreadyCommitted: true, MissedFrom: current.Missed.Start()}, nil
 	}
 	switch {
 	case current.NextSlot != p.First.Contract.Slot.EvaluationTime:
@@ -157,7 +157,7 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		if !remembered && roundsBefore(ctx, store.options.Slots, current, p) && store.options.MissedRecordLost != nil {
 			store.options.MissedRecordLost()
 		}
-		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted}, nil
+		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, MissedFrom: current.Missed.Start()}, nil
 	case ownership.FencedCASConflict:
 		return rangeConflict(execution.SkipRefusalCASConflict), nil
 	case ownership.FencedCASStaleOwner:

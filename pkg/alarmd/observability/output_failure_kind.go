@@ -29,6 +29,11 @@ const (
 	// the client's own checks - or refused for good by the producer, in
 	// whole or in part. This deployment's; a retry meets the same refusal.
 	OutputFailureClientRejected = "client_rejected"
+	// OutputFailureBrokerTooOld: refused before sending because the brokers
+	// accept no protocol that carries the record header the standard raw
+	// event needs. Every standard raw event of the deployment meets it, until
+	// the brokers are upgraded; the compatible output is written meanwhile.
+	OutputFailureBrokerTooOld = "broker_too_old"
 	// OutputFailureSnapshotStore: the compatible protocol's snapshot store
 	// did not take the snapshot the message needs. Redis's.
 	OutputFailureSnapshotStore = "snapshot_store"
@@ -40,9 +45,21 @@ const (
 	OutputFailureUnknown = "unknown"
 )
 
+// What sends the events of a failed batch again (Observation.OutputRetry).
+const (
+	// OutputRetriedBySlot: the Slot's next attempt, which decides them again.
+	// They are lost once the Slot is over.
+	OutputRetriedBySlot = ""
+	// OutputRetriedLater: a later round, from a record that keeps them past
+	// their Slot, however it ends.
+	OutputRetriedLater = "later_round"
+	// OutputRetriedNever: nothing. They are lost with the write.
+	OutputRetriedNever = "never"
+)
+
 // OutputFailureKinds is every word OutputFailureKindOf can return.
 var OutputFailureKinds = []string{OutputFailureAckUnknown, OutputFailureBrokerRefused, OutputFailureClientRejected,
-	OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureUnknown}
+	OutputFailureBrokerTooOld, OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureUnknown}
 
 // outputFailurePrecedence is the order in which a kind found anywhere in an
 // error's chain decides: an error that wraps another names the outer
@@ -50,8 +67,8 @@ var OutputFailureKinds = []string{OutputFailureAckUnknown, OutputFailureBrokerRe
 // wrapping a snapshot store failure is the store's; a sink that was not
 // open asked nobody, whatever else the chain says; a client refusal is the
 // cause of the delivery failure that reports it.
-var outputFailurePrecedence = []string{OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureClientRejected,
-	OutputFailureBrokerRefused, OutputFailureAckUnknown}
+var outputFailurePrecedence = []string{OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureBrokerTooOld,
+	OutputFailureClientRejected, OutputFailureBrokerRefused, OutputFailureAckUnknown}
 
 // OutputFailureKindOf is the kind a failed write's error carries: the first
 // word of outputFailurePrecedence that any error in its chain - through

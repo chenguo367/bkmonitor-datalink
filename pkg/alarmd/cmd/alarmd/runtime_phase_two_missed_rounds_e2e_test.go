@@ -643,8 +643,14 @@ func TestTheRoundsLostAreJudgedForSeriesNotWrittenBeforeThem(t *testing.T) {
 	const quiet, ends = int64(10), int64(13)
 	for _, count := range []int{2, 3} {
 		strategy := lifecycleStrategy{revision: 7, continuous: 2, targets: []string{lifecycleHostA, lifecycleHostB},
-			dimensions: lifecycleHostPair, checkWindow: 3, triggerCount: count, recoveryWindow: 2}
+			dimensions: lifecycleHostPair, checkWindow: 3, triggerCount: count, recoveryWindow: 2,
+			base: time.Now().Unix()/60*60 + 3600}
 		kept := missedRun{strategy: strategy, world: world}.play(t)
+		if kept.recorded[quiet] != 0 {
+			// One round a day, at a time of day of its own, a Plan writes its State whole: an hour on is not it.
+			strategy.base += 3600
+			kept = missedRun{strategy: strategy, world: world}.play(t)
+		}
 		for name, replaced := range map[string]map[int64]string{"the same worker": nil, "another worker": {ends: "alarmd-worker-1"}} {
 			t.Run(fmt.Sprintf("%d of 3, %s", count, name), func(t *testing.T) {
 				result := missedRun{strategy: strategy, world: world, itself: true, replaced: replaced, lost: map[int64]bool{11: true, 12: true}}.play(t)

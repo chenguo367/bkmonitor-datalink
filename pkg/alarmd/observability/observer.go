@@ -3083,6 +3083,12 @@ type Observation struct {
 	// OutputFailureKinds; OutputFailureKindOf). Empty when the write did
 	// not fail.
 	OutputFailureKind string
+	// OutputUnwritten is how many of a failed event_acked batch's events did
+	// not go out: the ones the protocol has a message for, less those the
+	// broker acknowledged. An event with no message went nowhere either way.
+	OutputUnwritten int64
+	// OutputRetry is what sends those events again (OutputRetriedBySlot).
+	OutputRetry string
 	// OutputWrite is the sink's own count of the batch on an event_acked
 	// observation: messages handed to the client and events the protocol
 	// had no message for. Nil when the sink did not count -- and left
@@ -3125,6 +3131,10 @@ type Observation struct {
 	SlotStep               string
 	ProgressRefusal        string
 	ProgressCompletionKind string
+	// ProgressMissedFrom is, on what commits Progress - a Slot's completion, an
+	// expired range - the first of the rounds the record then says are to be
+	// asked for again, zero for none.
+	ProgressMissedFrom int64
 	// ProgressCompletionCause says which of the several conditions that all
 	// complete a Slot as UNAVAILABLE actually happened. The kind alone cannot
 	// tell "the data has not landed yet", which clears itself, from "a Plan
@@ -4510,6 +4520,8 @@ var phaseTwoComponentStages = []ComponentStage{
 	{ComponentAccess, StageRealtimeEarlyFailed},
 	// A group's stream fell short of its periods, and whole again (016 B13 section 8).
 	{ComponentAccess, StageRealtimeStallEntered}, {ComponentAccess, StageRealtimeStallLeft},
+	// A Kafka cluster's channels not read for long, and read again (016 B17 section 6).
+	{ComponentAccess, StageRealtimeChannelUnread}, {ComponentAccess, StageRealtimeChannelReadAgain},
 	// A table whose series the stream and the aggregation link name differently, confirmed and cleared (016 B14).
 	{ComponentAccess, StageRealtimeIdentityMismatchConfirmed}, {ComponentAccess, StageRealtimeIdentityMismatchCleared},
 	// A period read from the aggregation link that was not judged on it, and one the two sides could not be compared

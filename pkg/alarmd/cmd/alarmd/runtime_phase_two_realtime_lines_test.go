@@ -189,7 +189,7 @@ func TestAGroupLetGoOfIsForgottenByItsPeriodLines(t *testing.T) {
 	}
 	closed.observe(partial(60))
 	closed.observe(partial(120))
-	realtime := &phaseTwoRealtime{router: &phaseTwoRealtimeRouter{}, periodLines: closed}
+	realtime := &phaseTwoRealtime{router: &phaseTwoRealtimeRouter{}, periods: &realtimeperiod.Source{}, periodLines: closed}
 	realtime.forget("g1")
 	closed.mu.Lock()
 	_, kept := closed.inRow["g1"]

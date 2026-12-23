@@ -404,6 +404,19 @@ func TestTheOutputRoleReadsTheBrokersAnswerNotTheConfiguration(t *testing.T) {
 	if entry.HeadersSupported != nil || entry.NegotiatedVersion != "" || entry.ProduceVersion != nil {
 		t.Fatalf("static entry claims to know what the brokers speak: %+v", entry)
 	}
+	if entry.SASL != "none" || entry.TLS == nil || *entry.TLS {
+		t.Fatalf("a PLAINTEXT output reads as sasl %q, tls %v", entry.SASL, entry.TLS)
+	}
+	secured := cfg
+	secured.Kafka.SASL, secured.Kafka.Username, secured.Kafka.Password = "scram-sha-512", "demo-user", "demo-password"
+	secured.Kafka.TLS.Enabled = true
+	reached := outputKafkaEndpoint(secured)
+	if reached.SASL != "scram-sha-512" || reached.TLS == nil || !*reached.TLS {
+		t.Fatalf("an authenticated output over TLS reads as sasl %q, tls %v", reached.SASL, reached.TLS)
+	}
+	if text, err := json.Marshal(reached); err != nil || strings.Contains(string(text), "demo-user") || strings.Contains(string(text), "demo-password") {
+		t.Fatalf("the entry carries who the client says it is: %s, %v", text, err)
+	}
 	bad := cfg
 	bad.Kafka.BrokerVersion = "not-a-version"
 	if checks := outputKafkaEndpoint(bad).Checks; len(checks) != 1 || checks[0].OK || !strings.Contains(checks[0].Detail, "does not parse") {

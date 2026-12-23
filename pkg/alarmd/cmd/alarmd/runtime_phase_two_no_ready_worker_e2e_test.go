@@ -13,6 +13,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
@@ -20,15 +21,19 @@ import (
 // worker session and the Leader's place.
 func (full *realtimeSwitchFull) lapseProcess(workerID string) {
 	full.t.Helper()
-	prefix := productionPhaseTwoPrefix(full.cfg.Redis.StatePrefix, "ownership")
-	for _, key := range []string{prefix + ":{" + ownership.ControlHashTag(ownership.WorkerSessionIdentity(workerID)) + "}:session",
-		prefix + ":{" + ownership.ControlHashTag(ownership.ControlLeaderIdentity) + "}:ownership"} {
-		if held, err := full.redis.HExists(context.Background(), key, "deadline_ms").Result(); err != nil || !held {
-			full.t.Fatalf("fixture: %s held %t, %v", key, held, err)
-		}
-		if err := full.redis.HSet(context.Background(), key, "deadline_ms", 1).Err(); err != nil {
-			full.t.Fatal(err)
-		}
+	full.lapseIdentity(ownership.WorkerSessionIdentity(workerID), "session")
+	full.lapseIdentity(ownership.ControlLeaderIdentity, "ownership")
+}
+
+// lapseIdentity ends one identity's hold on the store's clock.
+func (full *realtimeSwitchFull) lapseIdentity(identity execution.QueryGroupIdentity, record string) {
+	full.t.Helper()
+	key := productionPhaseTwoPrefix(full.cfg.Redis.StatePrefix, "ownership") + ":{" + ownership.ControlHashTag(identity) + "}:" + record
+	if held, err := full.redis.HExists(context.Background(), key, "deadline_ms").Result(); err != nil || !held {
+		full.t.Fatalf("fixture: %s held %t, %v", key, held, err)
+	}
+	if err := full.redis.HSet(context.Background(), key, "deadline_ms", 1).Err(); err != nil {
+		full.t.Fatal(err)
 	}
 }
 

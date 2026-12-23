@@ -4869,6 +4869,10 @@ func validCompletionKind(kind CompletionKind) bool {
 type ProgressCommitResult struct {
 	Status     ProgressCommitStatus
 	ReasonCode ReasonCode
+	// MissedFrom is the first of the missed rounds the record holds once
+	// committed (MissedRounds.From), zero for none: that round and those after
+	// it are to be asked for again.
+	MissedFrom EvaluationTime
 	// Conflict is which fact refused a commit, set only when Status is
 	// ProgressConflict: an expired range in flight, the record's cursor not
 	// at the commit's Slot, no record for a Slot that began, or the record

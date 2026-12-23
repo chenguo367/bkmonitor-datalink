@@ -30,6 +30,9 @@ type realtimeFleetFacts struct {
 	clockLag time.Duration
 	// stalls is where the stream falls short of its groups' periods, by topic, and how many topics; nil reads none.
 	stalls func() ([]fleet.RealtimeTopicStall, int)
+	// offChannel is the groups judged on the query service for their channels not being read, and how many; nil reads
+	// none.
+	offChannel func() (map[string]fleet.RealtimeOffChannel, int)
 	// identities is the tables confirmed as named differently by the stream and the aggregation link, and how many;
 	// nil reads none.
 	identities func() ([]fleet.RealtimeIdentityMismatch, int)
@@ -40,9 +43,9 @@ type realtimeFleetFacts struct {
 }
 
 func newRealtimeFleetFacts(census func() realtimeruntime.Census, counts func() realtimeinput.CountsSnapshot,
-	clockLag time.Duration, stalls func() ([]fleet.RealtimeTopicStall, int),
+	clockLag time.Duration, stalls func() ([]fleet.RealtimeTopicStall, int), offChannel func() (map[string]fleet.RealtimeOffChannel, int),
 	identities func() ([]fleet.RealtimeIdentityMismatch, int)) *realtimeFleetFacts {
-	return &realtimeFleetFacts{census: census, counts: counts, clockLag: clockLag, stalls: stalls, identities: identities,
+	return &realtimeFleetFacts{census: census, counts: counts, clockLag: clockLag, stalls: stalls, offChannel: offChannel, identities: identities,
 		refused: map[execution.QueryGroupIdentity]int{}}
 }
 
@@ -66,6 +69,9 @@ func (facts *realtimeFleetFacts) read() *fleet.RealtimeWorkerFacts {
 	}
 	if facts.stalls != nil {
 		out.Stalls, out.StallsCount = facts.stalls()
+	}
+	if facts.offChannel != nil {
+		out.OffChannel, out.OffChannelCount = facts.offChannel()
 	}
 	if facts.identities != nil {
 		out.IdentityMismatches, out.IdentityMismatchesCount = facts.identities()

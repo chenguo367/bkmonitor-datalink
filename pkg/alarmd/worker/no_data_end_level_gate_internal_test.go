@@ -12,11 +12,13 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
 // levelCopy is an open-alert copy that knows each series' open Levels
@@ -34,6 +36,33 @@ func (c *levelCopy) Acknowledged(events []contract.TriggerEventV1) {
 	c.acknowledged = append(c.acknowledged, events...)
 }
 func (c *levelCopy) OpenLevels(string, string, string) ([]uint32, bool) { return c.open, c.known }
+
+// An end not written stays in its index, so its write says a later round sends
+// it, and the end is not among those sent.
+func TestAnEndNotWrittenIsALaterRoundsToSend(t *testing.T) {
+	plan := internalCompiledPlanAtSnapshot(t, "301", 1, 60, json.RawMessage(`{"enabled":true,"consecutive_windows":2,"missing_data":"evaluate_as_zero"}`), 7)
+	due := execution.DuePlan{Identity: execution.PlanIdentity{TenantID: "tenant", BusinessID: "2", StrategyID: "301"}, CompiledPlan: plan}
+	const now = int64(1_788_000_000)
+	entry := noDataEndEntryFor("a", strings.Repeat("fa", 16), now-240)
+	var acked []observability.Observation
+	coordinator := &SlotExecutionCoordinator{ports: Ports{Events: &reportingSink{refuseFirst: errors.New("no broker")},
+		OpenAlerts: &levelCopy{open: []uint32{5}, known: true},
+		Observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Stage == observability.StageEventACKed {
+				acked = append(acked, observation)
+			}
+		})}}
+	request := execution.SlotExecutionRequest{Operation: execution.OperationNormal}
+	request.Contract.Slot.EvaluationTime = execution.EvaluationTime(now)
+	sends := coordinator.sendNoDataEnds(context.Background(), request, "execution-1", now-60, due,
+		map[execution.SeriesIdentityDigest][]execution.NoDataEndEntry{entry.Series: {entry}}, nil)
+	if sends.failed != 1 || len(sends.sent) != 0 {
+		t.Fatalf("sends = %+v, want one failed and none sent", sends)
+	}
+	if len(acked) != 1 || acked[0].OutputUnwritten != 1 || acked[0].OutputRetry != observability.OutputRetriedLater {
+		t.Fatalf("writes = %+v, want one event a later round sends", acked)
+	}
+}
 
 // An absent series' no-data end carries only the Level the alert is at, as
 // the open-alert gate does for an evaluated series: it goes

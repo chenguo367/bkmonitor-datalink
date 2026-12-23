@@ -968,7 +968,9 @@ func (coordinator *SlotExecutionCoordinator) sendNoDataEnds(ctx context.Context,
 	sends := noDataEndSends{staleClosed: map[string]struct{}{}}
 	write := func(event *contract.TriggerEventV1, err error) bool {
 		if err == nil {
-			err = coordinator.writeEvents(ctx, request.Operation, due.Identity, []contract.TriggerEventV1{*event}, nil)
+			// Its entry stays in the index until it is taken.
+			err = coordinator.writeEvents(ctx, request.Operation, due.Identity, []contract.TriggerEventV1{*event}, nil,
+				observability.OutputRetriedLater)
 		}
 		if err != nil {
 			sends.failed++

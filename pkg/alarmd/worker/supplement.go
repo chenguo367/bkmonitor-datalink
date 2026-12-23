@@ -610,7 +610,13 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	held.settle(acceptedBytes)
 	events, withoutMessage := outputsOf(accepted, eventsByState, withoutMessageByState)
 	sortTriggerEvents(events)
-	if err := coordinator.writeEvents(ctx, request.Operation, due.Identity, events, withoutMessage); err != nil {
+	// A missed round's are waited for by the attempts of the round it is judged
+	// in (missedRounds.supplement); nothing supplements a late series twice.
+	retry := observability.OutputRetriedNever
+	if execution.CommitsBeside(ctx) {
+		retry = observability.OutputRetriedBySlot
+	}
+	if err := coordinator.writeEvents(ctx, request.Operation, due.Identity, events, withoutMessage, retry); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The series whose events the sink would not represent keep the
 			// State they had, as on the Slot path; the rest go on.

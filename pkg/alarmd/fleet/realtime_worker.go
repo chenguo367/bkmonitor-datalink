@@ -53,6 +53,10 @@ type RealtimeWorkerFacts struct {
 	// at most RealtimeStallsListed topics of StallsCount, the stalled ones first.
 	Stalls      []RealtimeTopicStall `json:"stalls,omitempty"`
 	StallsCount int                  `json:"stalls_count,omitempty"`
+	// OffChannel is the groups whose latest period was judged on the query service for their channel not being read (016
+	// B17), by Query Group: at most RealtimeOffChannelListed of OffChannelCount, the longest first.
+	OffChannel      map[string]RealtimeOffChannel `json:"off_channel,omitempty"`
+	OffChannelCount int                           `json:"off_channel_count,omitempty"`
 	// IdentityMismatches is the tables whose series the stream and the aggregation link name differently, confirmed
 	// (016 B14): at most RealtimeIdentityMismatchesListed of IdentityMismatchesCount.
 	IdentityMismatches      []RealtimeIdentityMismatch `json:"identity_mismatches,omitempty"`
@@ -95,16 +99,65 @@ const RealtimeStallWindow = 10 * time.Minute
 // RealtimeStallsListed is how many topics a worker's stall facts name; the count says how many there are.
 const RealtimeStallsListed = 10
 
-// RealtimeTopicStall is one topic of a worker's realtime input whose stream fell short of a period of a group in the
-// last RealtimeStallWindow: StalledGroups of its groups stalled now, since SinceUnix - the first stalled period of the
-// one stalled longest, in Unix seconds - and of its periods in the window, JudgedOnVM judged on the aggregation link
-// and Unjudged read PARTIAL for the link not answering.
+// RealtimeTopicStall is one topic of a worker's realtime input, on Cluster, whose stream fell short of a period of a
+// group in the last RealtimeStallWindow: Reason is why the latest period of most of its groups stalled now was judged
+// off it (realtimeperiod.VMReadTriggers), empty with none stalled now; StalledGroups of its groups stalled now, since
+// SinceUnix - the first stalled period of the one stalled longest, in Unix seconds - and of its periods in the window,
+// JudgedOnVM judged on the aggregation link and Unjudged read PARTIAL for the link not answering.
 type RealtimeTopicStall struct {
+	Cluster       string `json:"cluster,omitempty"`
 	Topic         string `json:"topic"`
+	Reason        string `json:"reason,omitempty"`
 	StalledGroups int    `json:"stalled_groups,omitempty"`
 	SinceUnix     int64  `json:"since,omitempty"`
 	JudgedOnVM    int    `json:"judged_on_vm"`
 	Unjudged      int    `json:"unjudged,omitempty"`
+}
+
+// RealtimeOffChannelListed is how many groups a worker's OffChannel names; the count says how many there are. A cluster
+// cut off has every group of the worker on it named, some 200 of the largest deployment planned for, at about 130 bytes
+// each.
+const RealtimeOffChannelListed = 500
+
+// RealtimeOffChannel is a realtime Query Group whose periods are judged on the query service for its channel not being
+// read: why the latest was (realtimeperiod.VMReadTriggers) and the start of the first of them on end, in Unix seconds.
+// Unknown is a group its worker's list was cut before.
+type RealtimeOffChannel struct {
+	Unknown   bool   `json:"unknown,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+	SinceUnix int64  `json:"since,omitempty"`
+}
+
+// realtimeOffChannelWords is what each reason a group is judged off its channel for says.
+var realtimeOffChannelWords = map[string]string{
+	"phase_not_ok":    "实时通道的记录写着它不可用",
+	"topic_silent":    "topic 里没有新消息",
+	"closed_by_clock": "读取落后，到时限还没读到",
+	"coverage_gap":    "topic 里有一段已经读不到（消息过期，或读取位置丢失）",
+	"decode_failed":   "有消息解析不出来",
+	"not_held":        "读取还没连上 topic",
+	"unconfigured":    "worker 的部署配置里没有这个 Kafka 集群",
+}
+
+// RealtimeOffChannelWord is why a group is judged off its channel, in words.
+func RealtimeOffChannelWord(reason string) string {
+	if word, known := realtimeOffChannelWords[reason]; known {
+		return word
+	}
+	return "实时通道读不到（" + reason + "）"
+}
+
+// realtimeOffChannelOf is queryGroup as its worker last judged it: nil for one judged in process, one two workers claim
+// while it changes hands, or one whose worker says nothing of it - one before this contract - and unknown where the list
+// was cut before it.
+func (view *View) realtimeOffChannelOf(queryGroup string) *RealtimeOffChannel {
+	if reading, listed := view.realtimeOffChannel[queryGroup]; listed {
+		return &reading
+	}
+	if replica, owned := view.ownerOf[queryGroup]; owned && view.realtimeOffChannelCut[replica] {
+		return &RealtimeOffChannel{Unknown: true}
+	}
+	return nil
 }
 
 // RealtimePartitionLag is how far one partition of a shared reader is behind.
@@ -134,14 +187,15 @@ func CopyRealtimeWorkerFacts(facts *RealtimeWorkerFacts) *RealtimeWorkerFacts {
 	copied.Lagging = append([]RealtimePartitionLag(nil), facts.Lagging...)
 	copied.RefusedStanding = append([]RealtimeRefusedGroup(nil), facts.RefusedStanding...)
 	copied.Stalls = append([]RealtimeTopicStall(nil), facts.Stalls...)
+	copied.OffChannel = maps.Clone(facts.OffChannel)
 	copied.IdentityMismatches = append([]RealtimeIdentityMismatch(nil), facts.IdentityMismatches...)
 	return &copied
 }
 
 // realtimeDegradations are the standings a replica's realtime input is: its
 // readers behind past the clock's limit RealtimeStandingReports reports in a
-// row, every period of theirs closing by the clock and read PARTIAL; a group
-// refused that long, its Slots read unavailable by their detail.
+// row, every period of theirs closing by the clock and judged on the query
+// service; a group refused that long.
 func realtimeDegradations(replica string, facts *RealtimeWorkerFacts) []Degradation {
 	if facts == nil {
 		return nil
@@ -175,8 +229,15 @@ func realtimeDegradations(replica string, facts *RealtimeWorkerFacts) []Degradat
 		if topic.StalledGroups == 0 {
 			continue
 		}
+		named := topic.Topic
+		if topic.Cluster != "" {
+			named += " on kafka cluster " + topic.Cluster
+		}
+		if topic.Reason != "" {
+			named += " (" + topic.Reason + ")"
+		}
 		stalled = append(stalled, fmt.Sprintf("%s: %d groups since %s, in the last %.0f min %d periods judged on the aggregation link and %d not judged",
-			topic.Topic, topic.StalledGroups, time.Unix(topic.SinceUnix, 0).UTC().Format(time.RFC3339), RealtimeStallWindow.Minutes(),
+			named, topic.StalledGroups, time.Unix(topic.SinceUnix, 0).UTC().Format(time.RFC3339), RealtimeStallWindow.Minutes(),
 			topic.JudgedOnVM, topic.Unjudged))
 	}
 	if len(stalled) > 0 {

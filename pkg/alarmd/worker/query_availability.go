@@ -59,6 +59,10 @@ type queryAvailabilityEvidence struct {
 	// dependencyMayAnswer says a query for another input than the primary
 	// failed for a reason a later read may not meet.
 	dependencyMayAnswer bool
+	// short says a primary query was answered short of what it should hold,
+	// and unanswered that it was not and holds what came another way; a later
+	// read may hold the rest (ProviderRouteFacts.AskAgain).
+	short, unanswered bool
 }
 
 // roundMissed is whether a round whose primary was not answered is one to
@@ -109,6 +113,8 @@ func (e *queryAvailabilityEvidence) observe(binding execution.NamedInputBinding,
 		return
 	}
 	e.noteEarlyEvents(binding, physical)
+	e.short = e.short || physical.RouteFacts.AskAgain == execution.AskAgainShort
+	e.unanswered = e.unanswered || physical.RouteFacts.AskAgain == execution.AskAgainUnanswered
 	e.primarySeen = true
 	if physical.Clock != nil && (e.clock == nil || physical.Clock.ElapsedMillis > e.clock.ElapsedMillis) {
 		clock := *physical.Clock

@@ -20,6 +20,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 )
 
@@ -143,8 +144,8 @@ func TestEachReadOfTheSeriesPlanReadingsSaysHowItWent(t *testing.T) {
 // has each of those admissions.
 func TestAReadySetOfThisBuildSplitsThresholdsAndAbsenceAcrossPieces(t *testing.T) {
 	reading := validGoAccessRuntimeConfig()
-	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	at := time.Unix(1_700_000_000, 0)
 	var workers []ownership.WorkerRegistration
 	for _, id := range []string{"worker-a", "worker-b", "worker-c"} {

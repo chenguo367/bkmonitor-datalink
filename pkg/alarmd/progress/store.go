@@ -572,7 +572,7 @@ func (store *Store) commitProgressOn(ctx context.Context, request execution.Prog
 		if queryFreeAppliedWhole(request.Completion) && store.options.AppliedWhole != nil {
 			store.options.AppliedWhole(string(request.Completion.Kind))
 		}
-		return execution.ProgressCommitResult{Status: execution.ProgressCommitted}, nil
+		return execution.ProgressCommitResult{Status: execution.ProgressCommitted, MissedFrom: next.Missed.Start()}, nil
 	case ownership.FencedCASConflict:
 		return commitConflict(execution.SkipRefusalCASConflict), nil
 	case ownership.FencedCASStaleOwner:

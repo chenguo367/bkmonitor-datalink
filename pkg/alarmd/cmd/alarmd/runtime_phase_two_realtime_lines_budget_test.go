@@ -104,7 +104,22 @@ func TestEveryWriterPacedRealtimeStageWritesItsSecondLineWithinTheHour(t *testin
 		}
 	}
 	// unscoped is the stages written under no Query Group.
-	unscoped := map[observability.Stage]bool{observability.StageRealtimeRouteBaseline: true}
+	unscoped := map[observability.Stage]bool{observability.StageRealtimeRouteBaseline: true,
+		observability.StageRealtimeChannelUnread: true, observability.StageRealtimeChannelReadAgain: true}
+	// unread is two Kafka clusters' channels not read for ten periods each, and read again.
+	unread := func(env *writerPacedEnv) {
+		stalls := newRealtimeStalls(env.lines, func() time.Time { return env.now })
+		for _, cluster := range []string{"kafka-1", "kafka-2"} {
+			for k := int64(0); k <= 10; k++ {
+				trigger, result := realtimeperiod.VMReadTriggerNotHeld, realtimeperiod.VMReadJudged
+				if k == 10 {
+					trigger, result = "", ""
+				}
+				stalls.observe(realtimeperiod.StallFacts{QueryGroup: group, Cluster: cluster, Topic: "topic-1", PeriodStart: period + 60*k,
+					Trigger: trigger, Result: result})
+			}
+		}
+	}
 	for _, tc := range []struct {
 		stage observability.Stage
 		twice func(env *writerPacedEnv)
@@ -163,6 +178,8 @@ func TestEveryWriterPacedRealtimeStageWritesItsSecondLineWithinTheHour(t *testin
 		}},
 		{observability.StageRealtimeStallEntered, stall},
 		{observability.StageRealtimeStallLeft, stall},
+		{observability.StageRealtimeChannelUnread, unread},
+		{observability.StageRealtimeChannelReadAgain, unread},
 		{observability.StageRealtimeIdentityMismatchConfirmed, mismatch},
 		{observability.StageRealtimeIdentityMismatchCleared, mismatch},
 		{observability.StageRealtimePieceSplit, func(env *writerPacedEnv) {

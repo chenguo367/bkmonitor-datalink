@@ -86,7 +86,7 @@ func TestTheWriteCarriesItsNoDataEventsOnItsObservation(t *testing.T) {
 		})}}
 	plan := execution.PlanIdentity{TenantID: "system", BusinessID: "2", StrategyID: "4101"}
 	if err := coordinator.writeEvents(context.Background(), execution.OperationNormal, plan,
-		[]contract.TriggerEventV1{emittedEvent("10", contract.TriggerEventAbnormal, 600, true)}, nil); err != nil {
+		[]contract.TriggerEventV1{emittedEvent("10", contract.TriggerEventAbnormal, 600, true)}, nil, observability.OutputRetriedBySlot); err != nil {
 		t.Fatal(err)
 	}
 	if acked == nil || acked.NoDataEmission == nil || acked.NoDataEmission.AbnormalSent != 1 {

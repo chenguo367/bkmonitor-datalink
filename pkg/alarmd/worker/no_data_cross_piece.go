@@ -589,6 +589,8 @@ func crossPieceIncompleteOf(outcome nodata.SlotOutcome) string {
 		return execution.CrossPieceIncompletePartial
 	case nodata.OutcomeSkippedAnswerTruncated:
 		return execution.CrossPieceIncompleteAnswerTruncated
+	case nodata.OutcomeSkippedRealtimeReadShort:
+		return execution.CrossPieceIncompletePartial
 	case nodata.OutcomeSkippedTargetSelectorUnavailable, nodata.OutcomeSkippedTargetMembersDropped:
 		return execution.CrossPieceIncompleteRosterUnresolved
 	}

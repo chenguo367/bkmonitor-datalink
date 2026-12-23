@@ -459,6 +459,8 @@ var overviewStageOf = map[string]string{
 var overviewDegradationStage = map[DegradationKind]string{
 	DegradationActiveCopyUnsupported: "output",
 	DegradationRecoveriesHeld:        "output",
+	DegradationOutputUnwritten:       "output",
+	DegradationOutputBrokerTooOld:    "output",
 	DegradationCMDBIndexUnusable:     "pull",
 }
 

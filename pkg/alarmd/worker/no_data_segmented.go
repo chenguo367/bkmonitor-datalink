@@ -239,8 +239,11 @@ func (stream *streamedExecution) decideNoDataRound(
 		return noDataRound{outcome: nodata.OutcomeNone}, nil
 	}
 	// Its realtime channel not in effect: nothing of its no-data is judged
-	// or written, its open absences left as they are (016 section 5.4).
-	if stream.noDataWithheld[due.Identity] != "" {
+	// or written, its open absences left as they are (016 section 5.4). A
+	// channel in effect whose period was read short is another thing: the
+	// groups that are there are judged present below, and none absent.
+	withheld := stream.noDataWithheld[due.Identity]
+	if withheld != "" && withheld != execution.NoDataWithheldRealtimeReadShort {
 		return noDataRound{outcome: nodata.OutcomeSkippedRealtimeChannelPending}, nil
 	}
 	// A piece of a split strategy judges none of the groups spanning its
@@ -274,22 +277,23 @@ func (stream *streamedExecution) decideNoDataRound(
 	}
 	hosts := stream.noDataHosts[identity]
 	round, err := nodata.NewSegmentedRound(nodata.PlanSlotInput{
-		NoData:           config,
-		Scope:            due.CompiledPlan.TargetScope(),
-		Plan:             due.CompiledPlan.TargetPlan(),
-		TargetResolution: stream.targetResolutions[identity.Plan].absenceView(),
-		AnswerTruncated:  stream.answerTruncated[due.Identity],
-		Identity:         identity,
-		Snapshot:         snapshot,
-		ApplyVersion:     version,
-		ScheduleRevision: due.ScheduleRevision,
-		EvaluationTime:   int64(stream.header.Contract.Slot.EvaluationTime),
-		PeriodSeconds:    period,
-		Completeness:     completeness,
-		Present:          present,
-		KnownHosts:       hosts.Known,
-		HostsResolved:    hosts.Resolved,
-		OutOfBusiness:    hosts.OutOfBusiness,
+		NoData:            config,
+		Scope:             due.CompiledPlan.TargetScope(),
+		Plan:              due.CompiledPlan.TargetPlan(),
+		TargetResolution:  stream.targetResolutions[identity.Plan].absenceView(),
+		AnswerTruncated:   stream.answerTruncated[due.Identity],
+		RealtimeReadShort: withheld == execution.NoDataWithheldRealtimeReadShort,
+		Identity:          identity,
+		Snapshot:          snapshot,
+		ApplyVersion:      version,
+		ScheduleRevision:  due.ScheduleRevision,
+		EvaluationTime:    int64(stream.header.Contract.Slot.EvaluationTime),
+		PeriodSeconds:     period,
+		Completeness:      completeness,
+		Present:           present,
+		KnownHosts:        hosts.Known,
+		HostsResolved:     hosts.Resolved,
+		OutOfBusiness:     hosts.OutOfBusiness,
 		// Forwarded from the Plan, as compilation froze it: see the whole
 		// round's comment in noDataRoundFor's history.
 		TrackingHorizonSeconds: config.TrackingHorizonSeconds,

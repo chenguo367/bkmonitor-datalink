@@ -297,7 +297,8 @@ func endpointFactsSource(
 // on every write.
 func outputKafkaEndpoint(cfg config.Config) fleet.Endpoint {
 	entry := fleet.Endpoint{Role: fleet.EndpointOutputKafka, Kind: "kafka", Address: strings.Join(cfg.Kafka.Brokers, ","),
-		Prefix: cfg.Kafka.TriggerEvent.Topic, Configured: len(cfg.Kafka.Brokers) > 0, ProtocolVersion: cfg.Kafka.BrokerVersion}
+		Prefix: cfg.Kafka.TriggerEvent.Topic, Configured: len(cfg.Kafka.Brokers) > 0, ProtocolVersion: cfg.Kafka.BrokerVersion,
+		SASL: cfg.Kafka.SASL, TLS: &cfg.Kafka.TLS.Enabled}
 	if _, err := sarama.ParseKafkaVersion(cfg.Kafka.BrokerVersion); err != nil {
 		entry.Checks = append(entry.Checks, fleet.EndpointCheck{Name: fleet.EndpointCheckBrokerVersion,
 			Detail: "broker_version " + cfg.Kafka.BrokerVersion + " does not parse: " + err.Error()})

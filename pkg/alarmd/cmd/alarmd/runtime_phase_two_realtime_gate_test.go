@@ -85,6 +85,12 @@ func TestARoundsRealtimeInputIsReadWithTheGate(t *testing.T) {
 	round.salt = func(context.Context, map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
 		return controlplane.RealtimeSaltInput{Known: true}
 	}
+	// Not while the channel records are not read, which say whose switchovers there are: each group stays as it was.
+	gate = controlplane.RealtimeInputAdmission{Admitted: true, Known: true}
+	if got := round.read(context.Background()); got.Salt.Known || !got.ChannelsUnread {
+		t.Errorf("the records not read: the switchovers read %t, the records said unread %t, want neither read", got.Salt.Known, got.ChannelsUnread)
+	}
+	round.reader = noChannelsReader{}
 	for name, want := range map[string]struct {
 		admission controlplane.RealtimeInputAdmission
 		read      bool
@@ -148,6 +154,13 @@ func TestTheSaltPiecesGateIsOnTheFleetPage(t *testing.T) {
 	}
 }
 
+// noChannelsReader is a strategy cache with no channel hash.
+type noChannelsReader struct{}
+
+func (noChannelsReader) HGetAll(ctx context.Context, _ string) *redis.StringStringMapCmd {
+	return redis.NewStringStringMapResult(map[string]string{}, nil)
+}
+
 // failingChannelsReader is a strategy cache whose channel hash cannot be read.
 type failingChannelsReader struct{}
 
@@ -167,8 +180,8 @@ func (failingChannelsReader) HGetAll(ctx context.Context, _ string) *redis.Strin
 func TestAWorkerDeclaresRealtimeInputOnlyWhereItReadsIt(t *testing.T) {
 	plain := validGoAccessRuntimeConfig()
 	reading := validGoAccessRuntimeConfig()
-	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+	reading.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 	at := time.Unix(1_700_000_000, 0)
 	without, err := phaseTwoWorkerRegistration(plain, ownership.WorkerReady, at, nil, nil, viewStreamIdentity{})
 	if err != nil {
@@ -217,8 +230,8 @@ func TestAWorkerConfiguredWithRealtimeInputItCannotReadDoesNotOpen(t *testing.T)
 	}))
 	defer uq.Close()
 	cfg.PhaseTwo.Access.UQEndpoint = uq.URL
-	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLSCRAMSHA512}}}
+	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLSCRAMSHA512}}}
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(ctx, cfg, metric.NewRecorder(metric.BuildInfo{}),
 		observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
 		func(client redis.Cmdable, prefix string) (controlplane.StrategySource, error) {

@@ -57,6 +57,11 @@ const (
 	// input (RealtimeInputAdmission), or, for a host basic table, its source;
 	// named in the note's detail.
 	ReasonRealtimeInputHeld = "REALTIME_INPUT_HELD"
+	// ReasonRealtimeClusterUnconfigured: the channel's topic is on a Kafka
+	// cluster a ready worker naming its clusters is not configured with
+	// (RealtimeInputAdmission.Clusters): it would hold no reader for the
+	// item. Named in the note's detail with the cluster and the workers.
+	ReasonRealtimeClusterUnconfigured = "REALTIME_CLUSTER_UNCONFIGURED"
 	// ReasonRealtimeDecodeFailing: a ready worker reading the channel's topic
 	// has failed to decode every message of it since one last decoded, past
 	// the bounds (realtimeinput.DecodeFailing), and the topic is held to
@@ -88,8 +93,8 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported, ReasonRealtimeRuleRefused,
-		ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing, ReasonRealtimeSpaceRouteUnread, ReasonRealtimeSpaceTableAbsent,
+		ReasonRealtimeInputHeld, ReasonRealtimeClusterUnconfigured, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported,
+		ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing, ReasonRealtimeSpaceRouteUnread, ReasonRealtimeSpaceTableAbsent,
 		ReasonRealtimeSpaceFilterUnsupported, ReasonRealtimeSpaceTablesUndecided}
 }
 
@@ -126,6 +131,16 @@ type RealtimeInputAdmission struct {
 	// reporting it read as a metric, by cluster and topic, a report a worker
 	// (ownership.WorkerRegistration.RealtimeMetricFields).
 	MetricFields map[RealtimeTopicKey][]RealtimeMetricFieldsReport
+	// Clusters are the Kafka clusters each ready worker that names them is
+	// configured with, by worker (ownership.WorkerRegistration.RealtimeClusters).
+	Clusters []RealtimeClustersReport
+}
+
+// RealtimeClustersReport is the Kafka clusters a worker reads realtime input
+// from, sorted.
+type RealtimeClustersReport struct {
+	Worker   string
+	Clusters []string
 }
 
 // RealtimeMetricFieldsReport is the fields of a host basic topic a worker
@@ -146,9 +161,28 @@ func (admission RealtimeInputAdmission) key() string {
 		failing = append(failing, key.Cluster+"/"+key.Topic+"="+realtimeDecodeFailingDetail(hold))
 	}
 	sort.Strings(failing)
-	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s", admission.Admitted, admission.Known,
+	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s:clusters:%s", admission.Admitted, admission.Known,
 		strings.Join(unaware, ","), admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"),
-		admission.metricFieldsKey())
+		admission.metricFieldsKey(), admission.clustersKey())
+}
+
+// clustersKey is what the round decides by the clusters reported: those any worker names, and each worker that does not
+// name them all with what it does. A worker that names all is in no decision and no note, and not in the key: one
+// replaced by its like builds no round anew.
+func (admission RealtimeInputAdmission) clustersKey() string {
+	var named []string
+	for _, report := range admission.Clusters {
+		named = append(named, report.Clusters...)
+	}
+	sort.Strings(named)
+	named = slices.Compact(named)
+	key := strings.Join(named, ",")
+	for _, report := range admission.Clusters {
+		if !slices.Equal(report.Clusters, named) {
+			key += ";" + report.Worker + "=" + strings.Join(report.Clusters, ",")
+		}
+	}
+	return key
 }
 
 // metricFieldsKey is the digest of the metric fields reported, every topic's in order: the fields of a topic may be
@@ -182,6 +216,10 @@ func (admission RealtimeInputAdmission) metricFieldsKey() string {
 type RealtimeInput struct {
 	Admission RealtimeInputAdmission
 	Channels  map[RealtimeChannelKey]RealtimeChannel
+	// ChannelsUnread is that no read of the channel records has been taken
+	// yet, which says nothing of what they hold: each item stays as it was
+	// last published, read in process from the topic it was (decided).
+	ChannelsUnread bool
 	// SeriesPlans are the realtime Query Groups' readings as each one's
 	// current owner reported them, by the identity the group has now - a
 	// piece's its own; a group with none is not in it (016 B9 section 11,
@@ -208,10 +246,11 @@ type RealtimeInput struct {
 }
 
 // readsInProcess is whether the input may read an item in process at all:
-// admitted, or no worker known to say otherwise, with a channel record.
+// admitted, or no worker known to say otherwise, with a channel record, or
+// with none read yet.
 // Otherwise every item is polled, and no group is split.
 func (input RealtimeInput) readsInProcess() bool {
-	return (input.Admission.Admitted || !input.Admission.Known) && len(input.Channels) > 0
+	return (input.Admission.Admitted || !input.Admission.Known) && (len(input.Channels) > 0 || input.ChannelsUnread)
 }
 
 // admits is whether the item of key may be read in process as far as the
@@ -237,7 +276,42 @@ func (input RealtimeInput) decided(lastGood *PublishedSnapshot) (RealtimeInput, 
 	}
 	input.pieces = pieces
 	input.publishedScopes = publishedRealtimeScopes(lastGood)
+	if input.ChannelsUnread {
+		input.Channels = publishedRealtimeChannels(lastGood)
+	}
 	return input, nil
+}
+
+// publishedRealtimeChannels is the channel records as far as lastGood, the last publication, tells them: each table it
+// has an item read in process of, with the topic the item was read from and the items read. An item of another table,
+// or one of these published polled, has none.
+func publishedRealtimeChannels(lastGood *PublishedSnapshot) map[RealtimeChannelKey]RealtimeChannel {
+	channels := map[RealtimeChannelKey]RealtimeChannel{}
+	if lastGood == nil {
+		return channels
+	}
+	for _, group := range lastGood.QueryGroups {
+		facts := group.QueryPlan.Realtime
+		if facts == nil {
+			continue
+		}
+		key := RealtimeChannelKey{Tenant: group.QueryPlan.TenantID, ResultTable: facts.ResultTableID}
+		channel, found := channels[key]
+		if !found {
+			channel = RealtimeChannel{Key: key, Topic: facts.Topic, KafkaCluster: facts.Cluster, SourceKind: facts.SourceKind,
+				Phase: RealtimeChannelPhaseOK}
+		}
+		for _, plan := range group.Plans {
+			if item := plan.Plan.Realtime; item != nil {
+				covered := RealtimeItemRef{StrategyID: item.Item.StrategyID, ItemID: item.Item.ItemID, QueryMD5: item.Item.QueryMD5}
+				if !slices.Contains(channel.AppliedItems, covered) {
+					channel.AppliedItems = append(channel.AppliedItems, covered)
+				}
+			}
+		}
+		channels[key] = channel
+	}
+	return channels
 }
 
 // realtimeCandidate is what a REAL_TIME item's document compiles to beside
@@ -299,6 +373,10 @@ func realtimeTable(config legacyQueryConfig) string {
 // realtimeTableUnnamed is the detail of a REAL_TIME item whose query names
 // neither a result table nor a data label: no channel is keyed by nothing.
 const realtimeTableUnnamed = "the query names no result table or data label"
+
+// realtimeChannelsUnreadDetail is the detail of a REAL_TIME item polled for
+// no read of the channel records taken yet, and never read in process.
+const realtimeChannelsUnreadDetail = "the channel records are not read yet"
 
 // compileRealtimeCandidate is the realtime candidate of item, nil when the
 // item is not a REAL_TIME one. polled is the item's Plan as polled;
@@ -451,6 +529,9 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeTableUnnamed}, nil
 	}
 	channel, recorded := input.Channels[RealtimeChannelKey{Tenant: identity.TenantID, ResultTable: candidate.resultTable}]
+	if _, inProcess := input.publishedScopes[candidate.key]; input.ChannelsUnread && !inProcess {
+		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: realtimeChannelsUnreadDetail}, nil
+	}
 	switch {
 	case !recorded:
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable}, nil
@@ -462,6 +543,14 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeHeldDetail(input.Admission)}, nil
 	case channel.SourceKind == contract.RealtimeSourceBasereport && input.Admission.Known && !input.Admission.BasereportAdmitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
+	}
+	if lacking := realtimeClusterLacking(input.Admission.Clusters, channel.KafkaCluster); len(lacking) > 0 {
+		on := "workers: " + strings.Join(lacking, ",")
+		if len(lacking) == len(input.Admission.Clusters) {
+			on = "any worker that names its clusters"
+		}
+		return realtimeRoute{reason: ReasonRealtimeClusterUnconfigured, detail: dispositionDetail(fmt.Sprintf(
+			"kafka cluster %s is not configured on %s", channel.KafkaCluster, on))}, nil
 	}
 	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
 		channel.Topic != "" {
@@ -522,6 +611,20 @@ func realtimeFieldLacking(reports []RealtimeMetricFieldsReport, field string) []
 	var lacking []string
 	for _, report := range reports {
 		if _, found := slices.BinarySearch(report.Fields, field); !found {
+			lacking = append(lacking, report.Worker)
+		}
+	}
+	return lacking
+}
+
+// realtimeClusterLacking is the workers of reports not configured with cluster, a channel naming none lacking nothing.
+func realtimeClusterLacking(reports []RealtimeClustersReport, cluster string) []string {
+	if cluster == "" {
+		return nil
+	}
+	var lacking []string
+	for _, report := range reports {
+		if _, found := slices.BinarySearch(report.Clusters, cluster); !found {
 			lacking = append(lacking, report.Worker)
 		}
 	}

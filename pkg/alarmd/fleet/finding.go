@@ -147,10 +147,11 @@ func checkOnCounts(anomaly Anomaly, schedule Schedule) (check Check, under bool,
 	}
 	// This deployment's own client refusing to write the round's events is
 	// the same kind of line: a refusal the client decided, repeated every
-	// round until the configuration or the converter changes. Read from the
-	// failure's kind, because the code it arrives under is the one the
-	// broker not answering also arrives under.
-	if _, kind, isOutput := outputFailureOf(anomaly); isOutput && kind == observability.OutputFailureClientRejected && failureThisRound(anomaly) {
+	// round until the configuration, the converter or the brokers' version
+	// changes. Read from the failure's kind, because the code it arrives
+	// under is the one the broker not answering also arrives under.
+	if _, kind, isOutput := outputFailureOf(anomaly); isOutput && failureThisRound(anomaly) &&
+		(kind == observability.OutputFailureClientRejected || kind == observability.OutputFailureBrokerTooOld) {
 		return CheckDefect, true, false
 	}
 	switch {

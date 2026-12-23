@@ -335,8 +335,11 @@ func (world historyWorld) play(t *testing.T, stored bool) historyResult {
 			fixture.clock.Store(at)
 			waitSourceProbes(fixture.bundle)
 			if _, _, err := fixture.runner.RunOne(ctx); err != nil && !strings.Contains(err.Error(), heldByMissedRound) {
+				mu.Lock()
+				defer mu.Unlock()
 				t.Fatalf("stored %t: round %d RunOne error = %v\n%s", stored, run.round, err, strings.Join(result.said[max(0, len(result.said)-40):], "\n"))
 			}
+			mu.Lock()
 			fixture.sink.mu.Lock()
 			for _, event := range fixture.sink.written[written:] {
 				var host string
@@ -345,6 +348,7 @@ func (world historyWorld) play(t *testing.T, stored bool) historyResult {
 			}
 			written = len(fixture.sink.written)
 			fixture.sink.mu.Unlock()
+			mu.Unlock()
 			if next, _ := fixture.progressSlots(); next > fixture.evaluationAt(run.round) || at > readAt(run.round)+20_000 {
 				break
 			}
@@ -388,6 +392,9 @@ func (world historyWorld) play(t *testing.T, stored bool) historyResult {
 			result.settled[outcome] += int(counterValue(t, recorder, "alarmd_history_store_settled_total", map[string]string{"outcome": outcome}))
 		}
 	}
+	// A query the last round sent beside its own may still be being answered.
+	mu.Lock()
+	defer mu.Unlock()
 	fixture.sink.mu.Lock()
 	defer fixture.sink.mu.Unlock()
 	seen := map[string]bool{}

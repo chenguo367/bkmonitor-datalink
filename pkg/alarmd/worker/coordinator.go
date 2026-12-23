@@ -2312,7 +2312,7 @@ func (coordinator *SlotExecutionCoordinator) commitProgress(
 	}
 	coordinator.observeCommittedProgress(ctx, request.Operation, started, observationResult, observationReason,
 		string(completion.Kind), string(completionCause.Cause), string(completionCause.Reason), completionCause.SlotCause().CarriedReason(),
-		completionScopeFacts(completionCause), completionCause.Coverage, completion.Evidence, completion.Primary)
+		completionScopeFacts(completionCause), completionCause.Coverage, completion.Evidence, completion.Primary, progress.MissedFrom)
 	committed := execution.SlotExecutionResult{Completed: true, CompletionKind: completion.Kind, Result: completion.Result, ReasonCode: completion.ReasonCode,
 		CompletionCause: completionCause.SlotCause()}
 	if completion.Kind == execution.CompletionGapSkipped || completion.Kind == execution.CompletionSnapshotUnavailable {
@@ -2569,12 +2569,16 @@ func (coordinator *SlotExecutionCoordinator) applyGap(
 // asked - with what is left, even nothing - so its admission against the lease
 // is where it was; and the line counts them as the sink used to: in the
 // batch's events, formats and kinds, and among the events without a message.
+//
+// retry is what sends the events again if they are not written
+// (observability.OutputRetriedBySlot).
 func (coordinator *SlotExecutionCoordinator) writeEvents(
 	ctx context.Context,
 	operation execution.Operation,
 	plan execution.PlanIdentity,
 	events []contract.TriggerEventV1,
 	withoutMessage []execution.EventWithoutMessage,
+	retry string,
 ) error {
 	if len(events) == 0 && len(withoutMessage) == 0 {
 		return nil
@@ -2649,7 +2653,9 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 	// The kind the sink's error says it is, by its type: which of the
 	// failures that share a reason this one was. Empty on a success.
 	failureKind := ""
-	if err != nil {
+	if err == nil {
+		retry = observability.OutputRetriedBySlot
+	} else {
 		failureKind = observability.OutputFailureKindOf(err)
 		// A refusal the sink named is the client's by what it is, whether or
 		// not its error states a kind: the fleet reads a refusal code under
@@ -2658,17 +2664,18 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 			failureKind = observability.OutputFailureClientRejected
 		}
 	}
+	notWritten, partial := outputNotWritten(err)
 	coordinator.emitObservation(ctx, observability.Observation{
 		Component: observability.ComponentOutput, Stage: observability.StageEventACKed,
 		Operation:  observability.Operation(operation),
 		ReasonCode: observability.ReasonCode(reason), Duration: time.Since(started), DurationKnown: true,
 		Counts: observability.Counts{Events: int64(len(events) + len(withoutMessage))}, Err: err, OutputRejection: rejection,
-		OutputFailureKind: failureKind,
-		OutputWrite:       written, OutputWireFormats: formats, OutputEventKinds: kinds,
+		OutputFailureKind: failureKind, OutputUnwritten: eventsUnwritten(events, notWritten, err), OutputRetry: retry,
+		OutputWrite: written, OutputWireFormats: formats, OutputEventKinds: kinds,
 		NoDataEmission: noDataEmissionOf(events, err),
 	})
 	acked := events
-	if notWritten, partial := outputNotWritten(err); partial {
+	if partial {
 		// The rest of the batch was written and acknowledged: the copy
 		// hears of those, and of none of the events that were not written.
 		acked = make([]contract.TriggerEventV1, 0, len(events))
@@ -2694,6 +2701,29 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 		return inSlotStep(execution.SlotNotCommittedOutputFailed, fmt.Errorf("alarmd worker: acknowledge events: %w", err))
 	}
 	return nil
+}
+
+// eventsUnwritten is how many of the batch's events a failed write left
+// unsent: those the sink named or counted, when it wrote the rest, or every
+// one the protocol has a message for.
+func eventsUnwritten(events []contract.TriggerEventV1, notWritten map[string]struct{}, err error) int64 {
+	if err == nil {
+		return 0
+	}
+	if notWritten != nil {
+		return int64(len(notWritten))
+	}
+	var counted interface{ OutputEventsUnwritten() int }
+	if errors.As(err, &counted) && counted != nil && counted.OutputEventsUnwritten() > 0 {
+		return int64(counted.OutputEventsUnwritten())
+	}
+	unwritten := int64(0)
+	for index := range events {
+		if !contract.DroppedAtSink(&events[index]) {
+			unwritten++
+		}
+	}
+	return unwritten
 }
 
 // outputNotWritten reports whether the sink wrote the batch except for some
@@ -3548,7 +3578,7 @@ func indexStatePreflight(result execution.StatePreflightResult) map[execution.St
 }
 
 // Called only after this invocation received and validated ProgressCommitted.
-func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx context.Context, operation execution.Operation, started time.Time, result observability.Result, reason observability.ReasonCode, kind, cause, causeReason string, carried *observability.CarriedReasonFacts, scope *observability.CompletionScopeFacts, coverage execution.HistoryCoverage, evidence *execution.ExecutionEvidence, primary *execution.PrimaryInputFact) {
+func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx context.Context, operation execution.Operation, started time.Time, result observability.Result, reason observability.ReasonCode, kind, cause, causeReason string, carried *observability.CarriedReasonFacts, scope *observability.CompletionScopeFacts, coverage execution.HistoryCoverage, evidence *execution.ExecutionEvidence, primary *execution.PrimaryInputFact, missedFrom execution.EvaluationTime) {
 	if reason == "" {
 		reason = observability.ReasonNone
 	}
@@ -3568,7 +3598,7 @@ func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx contex
 	coordinator.ports.Observer.Observe(ctx, observability.Observation{
 		Component: observability.ComponentProgress, Stage: observability.StageProgressCommitted,
 		Operation: observability.Operation(operation),
-		Result:    result, ReasonCode: reason, Duration: time.Since(started), DurationKnown: true, ProgressCompletionKind: kind,
+		Result:    result, ReasonCode: reason, Duration: time.Since(started), DurationKnown: true, ProgressCompletionKind: kind, ProgressMissedFrom: int64(missedFrom),
 		ProgressCompletionCause: cause, ProgressCompletionReason: causeReason, ProgressCompletionScope: scope,
 		CarriedReason:   carried,
 		HistoryCoverage: coverageFacts, ExecutionEvidence: executionEvidenceFacts(evidence),

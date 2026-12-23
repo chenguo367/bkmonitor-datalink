@@ -11,6 +11,7 @@ package fleet
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -526,6 +527,59 @@ type ActualDetection struct {
 	// QueryPauseObjects is each paused object, first paused first, with its
 	// own next retry and request targets.
 	QueryPauseObjects []QueryPauseObject `json:"query_pause_objects,omitempty"`
+	// RealtimeByQuery is why its realtime objects are judged on the query
+	// service at present, the longest first; absent with none.
+	RealtimeByQuery []RealtimeByQuery `json:"realtime_by_query,omitempty"`
+}
+
+// RealtimeByQuery is realtime objects of a strategy judged on the query
+// service for one reason their channel is not read: Reason in words in Word,
+// how many, and since when the first of them has been.
+type RealtimeByQuery struct {
+	Reason  string    `json:"reason"`
+	Word    string    `json:"word"`
+	Objects int       `json:"objects"`
+	Since   time.Time `json:"since"`
+}
+
+// realtimeByQueryOf groups the standing's Plans judged off their channels by
+// why, each Query Group once.
+func realtimeByQueryOf(standing *StrategyStanding) []RealtimeByQuery {
+	if standing == nil {
+		return nil
+	}
+	byReason, counted := map[string]*RealtimeByQuery{}, map[string]bool{}
+	for _, plan := range standing.Plans {
+		off := plan.RealtimeOffChannel
+		if off == nil || off.Unknown || counted[plan.QueryGroup] {
+			continue
+		}
+		counted[plan.QueryGroup] = true
+		since := time.Unix(off.SinceUnix, 0).UTC()
+		group := byReason[off.Reason]
+		if group == nil {
+			group = &RealtimeByQuery{Reason: off.Reason, Word: "实时项这会儿改用查询判：" + RealtimeOffChannelWord(off.Reason), Since: since}
+			byReason[off.Reason] = group
+		}
+		group.Objects++
+		if since.Before(group.Since) {
+			group.Since = since
+		}
+	}
+	groups := make([]RealtimeByQuery, 0, len(byReason))
+	for _, group := range byReason {
+		groups = append(groups, *group)
+	}
+	sort.Slice(groups, func(left, right int) bool {
+		if !groups[left].Since.Equal(groups[right].Since) {
+			return groups[left].Since.Before(groups[right].Since)
+		}
+		return groups[left].Reason < groups[right].Reason
+	})
+	if len(groups) == 0 {
+		return nil
+	}
+	return groups
 }
 
 // StrategyView is the drawer: conclusion, what it should detect, what it
@@ -552,6 +606,7 @@ func ComposeStrategyView(actual StrategyViewActual, standing *StrategyStanding) 
 	return StrategyView{GeneratedAt: actual.GeneratedAt, MaxAgeSeconds: actual.MaxAgeSeconds, Conclusion: actual.Row,
 		Expected: ExpectedOf(standing),
 		Actual: ActualDetection{Punctuality: actual.Row.Punctuality, PunctualityWord: PunctualityWords[actual.Row.Punctuality],
-			Objects: actual.Objects, LateWaits: actual.LateWaits, QueryPauseObjects: actual.QueryPauseObjects},
+			Objects: actual.Objects, LateWaits: actual.LateWaits, QueryPauseObjects: actual.QueryPauseObjects,
+			RealtimeByQuery: realtimeByQueryOf(standing)},
 		StoreOutages: actual.StoreOutages, Check: actual.Check, KBAnchor: actual.Row.KBAnchor, Coverage: actual.Coverage}
 }

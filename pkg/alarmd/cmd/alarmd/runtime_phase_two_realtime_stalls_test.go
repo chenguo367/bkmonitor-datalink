@@ -11,7 +11,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -58,7 +60,7 @@ func TestAStallIsALineAsItBeginsAndEndsAndItsTopicIsOnEachPublish(t *testing.T) 
 		t.Fatalf("entered line %+v %+v", entered, entered.Realtime)
 	}
 	topics, count := stalls.facts()
-	want := []fleet.RealtimeTopicStall{{Topic: "topic-1", StalledGroups: 1, SinceUnix: 1_799_999_400 + 120, JudgedOnVM: 2, Unjudged: 1}}
+	want := []fleet.RealtimeTopicStall{{Topic: "topic-1", Reason: "topic_silent", StalledGroups: 1, SinceUnix: 1_799_999_400 + 120, JudgedOnVM: 2, Unjudged: 1}}
 	if count != 1 || !reflect.DeepEqual(topics, want) {
 		t.Fatalf("topics %+v (%d), want %+v", topics, count, want)
 	}
@@ -127,6 +129,167 @@ func TestAReadNotJudgedOnTheLinkIsALineEach(t *testing.T) {
 	stalls.observe(period("d", 5, realtimeperiod.VMReadTriggerTopicSilent, realtimeperiod.VMReadJudged))
 	if len(written) != 4 || written[3].Stage != observability.StageRealtimeStallEntered {
 		t.Fatalf("lines after periods judged on the link: %d, the last %+v; want the stall's line alone", len(written), written[len(written)-1])
+	}
+}
+
+// Groups judged on the query service for their channels not read are one line for their Kafka cluster once some of
+// them have been for ten minutes on end - with the cluster, why, how many groups and since when - and one an hour after,
+// however many groups and topics it has; and one as none is any more. Ten minutes are ten periods: nine and whole again
+// writes none, and neither does a group whose stream only lacks series. The board has each topic with its cluster and
+// why most of its groups are.
+func TestAClustersChannelsNotReadForLongAreOneLine(t *testing.T) {
+	const base = int64(1_799_999_400)
+	var written []observability.Observation
+	now := time.Unix(base, 0)
+	stalls := newRealtimeStalls(realtimeLines{workerID: "worker-1",
+		observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Stage == observability.StageRealtimeChannelUnread || observation.Stage == observability.StageRealtimeChannelReadAgain {
+				written = append(written, observation)
+			}
+		})}, func() time.Time { return now })
+	type channel struct{ group, cluster, topic string }
+	hear := func(k int64, trigger, result string, channels ...channel) {
+		now = time.Unix(base+60*k+100, 0)
+		for _, one := range channels {
+			stalls.observe(realtimeperiod.StallFacts{QueryGroup: execution.QueryGroupIdentity(one.group), Cluster: one.cluster, Topic: one.topic,
+				PeriodStart: base + 60*k, Trigger: trigger, Result: result})
+		}
+	}
+	a, b := channel{"qg-a", "kafka-down", "topic-1"}, channel{"qg-b", "kafka-down", "topic-2"}
+	nine, series := channel{"qg-c", "kafka-nine", "topic-3"}, channel{"qg-d", "kafka-series", "topic-4"}
+	for k := int64(0); k < 9; k++ {
+		hear(k, "not_held", "vm_judged", a, nine)
+		hear(k, "series_drop", "vm_judged", series)
+	}
+	hear(9, "", "", nine)
+	hear(9, "series_drop", "vm_judged", series)
+	if len(written) != 0 {
+		t.Fatalf("%d lines through nine periods, want none", len(written))
+	}
+	// Written as the tenth ends for the first group heard of it: nine periods of qg-a and one of qg-b are judged by then.
+	hear(9, "closed_by_clock", "vm_short", b)
+	hear(9, "not_held", "vm_judged", a)
+	hear(10, "closed_by_clock", "vm_failed", b)
+	hear(10, "not_held", "vm_judged", a)
+	if len(written) != 1 {
+		t.Fatalf("%d lines after ten periods on end, want one for the cluster", len(written))
+	}
+	line := written[0]
+	if line.Stage != observability.StageRealtimeChannelUnread || line.Result != observability.ResultDegraded ||
+		line.ReasonCode != observability.ReasonRealtimeChannelUnread || line.Trace.QueryGroupKey != "" {
+		t.Fatalf("line %+v", line)
+	}
+	if want := (observability.RealtimeHoldingFacts{Cluster: "kafka-down", Groups: 2, SinceUnixMilli: base * 1000,
+		PeriodStartUnixMilli: (base + 540) * 1000, Reasons: map[string]int{"not_held": 1, "closed_by_clock": 1}, JudgedOnVM: 10}); !reflect.DeepEqual(*line.Realtime, want) {
+		t.Fatalf("the line says %+v, want %+v", *line.Realtime, want)
+	}
+	topics, _ := stalls.facts()
+	if len(topics) != 4 || topics[0].Cluster != "kafka-down" || topics[0].Topic != "topic-1" || topics[0].Reason != "not_held" ||
+		topics[0].StalledGroups != 1 {
+		t.Fatalf("the board has %+v, want the longest stalled topic first with its cluster and why", topics)
+	}
+	off, count := stalls.offChannel()
+	if want := (map[string]fleet.RealtimeOffChannel{"qg-a": {Reason: "not_held", SinceUnix: base},
+		"qg-b": {Reason: "closed_by_clock", SinceUnix: base + 540}}); count != 2 || !reflect.DeepEqual(off, want) {
+		t.Fatalf("the groups judged off their channels are %+v (%d), want %+v", off, count, want)
+	}
+	for k := int64(11); k < 75; k++ {
+		hear(k, "not_held", "vm_judged", a, b)
+	}
+	if len(written) != 2 || written[1].Stage != observability.StageRealtimeChannelUnread ||
+		written[1].Realtime.PeriodStartUnixMilli-written[0].Realtime.PeriodStartUnixMilli != 3600*1000 {
+		t.Fatalf("%d lines over the hour after, want one an hour after the first", len(written))
+	}
+	hear(75, "", "", b)
+	if len(written) != 2 {
+		t.Fatal("one group whole again, the other not: the cluster is written as read again")
+	}
+	hear(75, "series_drop", "vm_judged", a)
+	if len(written) != 3 || written[2].Stage != observability.StageRealtimeChannelReadAgain ||
+		written[2].Result != observability.ResultSuccess || written[2].Realtime.Cluster != "kafka-down" {
+		t.Fatalf("%d lines once no group is judged off its channel, want the cluster read again", len(written))
+	}
+	// Groups let go of to another worker: this one says nothing of the cluster any more, and begins anew.
+	for k := int64(80); k < 91; k++ {
+		hear(k, "not_held", "vm_judged", a)
+	}
+	stalls.forget("qg-a")
+	hear(91, "", "", b)
+	if len(written) != 4 {
+		t.Fatalf("%d lines, want the second outage's one and none for a group let go of", len(written))
+	}
+}
+
+// A Slot that ends after its worker let go of the group says one more period of it. The group is not judged here any
+// more: once none of its periods is within the window it is on no board, and its cluster is written as unread for it by
+// no line.
+func TestAGroupHeardOfOnceMoreAfterItIsLetGoOfIsNotStalledForGood(t *testing.T) {
+	const base = int64(1_799_999_400)
+	now := time.Unix(base, 0)
+	unread := 0
+	stalls := newRealtimeStalls(realtimeLines{workerID: "worker-1",
+		observer: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Stage == observability.StageRealtimeChannelUnread {
+				unread++
+			}
+		})}, func() time.Time { return now })
+	hear := func(k int64, group, trigger, result string) {
+		now = time.Unix(base+60*k+100, 0)
+		stalls.observe(realtimeperiod.StallFacts{QueryGroup: execution.QueryGroupIdentity(group), Cluster: "kafka-down", Topic: "topic-1",
+			PeriodStart: base + 60*k, Trigger: trigger, Result: result})
+	}
+	hear(0, "qg-gone", "not_held", "vm_judged")
+	stalls.forget("qg-gone")
+	hear(1, "qg-gone", "not_held", "vm_judged")
+	for k := int64(2); k < 80; k++ {
+		hear(k, "qg-here", "", "")
+	}
+	if _, count := stalls.offChannel(); count != 0 {
+		t.Fatalf("%d groups judged off their channels, want none: the one that was is not judged here", count)
+	}
+	if topics, _ := stalls.facts(); len(topics) != 0 {
+		t.Fatalf("the board has %+v, want no topic stalled", topics)
+	}
+	if unread != 0 {
+		t.Fatalf("%d lines of the cluster not read, want none for a group not judged here", unread)
+	}
+}
+
+// Every reason a period is judged off its channel for has words on the strategy's drawer, and a worker with more groups
+// than its list names keeps the longest judged so and counts them all.
+func TestTheGroupsJudgedOffTheirChannelsAreNamedAndCounted(t *testing.T) {
+	const base = int64(1_799_999_400)
+	now := base
+	stalls := newRealtimeStalls(realtimeLines{workerID: "worker-1", observer: observability.NopObserver{}}, func() time.Time { return time.Unix(now, 0) })
+	worded := 0
+	for _, trigger := range realtimeperiod.VMReadTriggers() {
+		if !(realtimeperiod.StallFacts{Trigger: trigger}).ChannelUnread() {
+			continue
+		}
+		if word := fleet.RealtimeOffChannelWord(trigger); strings.Contains(word, trigger) {
+			t.Errorf("%s reads %q on the page, want words", trigger, word)
+		}
+		worded++
+	}
+	if worded != 7 {
+		t.Fatalf("%d reasons a period is judged off its channel for, want the seven of 016 B17", worded)
+	}
+	const groups = fleet.RealtimeOffChannelListed + 3
+	for ago := groups - 1; ago >= 0; ago-- {
+		now = base - 60*int64(ago)
+		// The later a group is named, the longer it has been off its channel. Heard of every nine periods it is kept as
+		// one heard of in each is.
+		for group := ago; group < groups; group += 9 {
+			stalls.observe(realtimeperiod.StallFacts{QueryGroup: execution.QueryGroupIdentity(fmt.Sprintf("qg-%04d", group)), Cluster: "kafka-down",
+				Topic: "topic-1", PeriodStart: now, Trigger: realtimeperiod.VMReadTriggerNotHeld, Result: realtimeperiod.VMReadJudged})
+		}
+	}
+	off, count := stalls.offChannel()
+	_, longest := off[fmt.Sprintf("qg-%04d", fleet.RealtimeOffChannelListed+2)]
+	_, shortest := off["qg-0000"]
+	if len(off) != fleet.RealtimeOffChannelListed || count != fleet.RealtimeOffChannelListed+3 || !longest || shortest {
+		t.Fatalf("%d groups named of %d, the longest %t, the shortest %t; want the longest %d of %d", len(off), count, longest, shortest,
+			fleet.RealtimeOffChannelListed, fleet.RealtimeOffChannelListed+3)
 	}
 }
 

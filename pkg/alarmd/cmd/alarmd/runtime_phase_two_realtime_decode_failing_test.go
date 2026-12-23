@@ -10,6 +10,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,7 +18,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
@@ -89,6 +92,75 @@ func TestASourceRoundHoldsTheTopicsTheReadyWorkersReportFailingToDecode(t *testi
 	if len(facts) != 1 || facts[0].Topic != "inner_system_cpu" || facts[0].HoldSeconds != controlplane.RealtimeDecodeHoldFirst.Seconds() ||
 		!facts[0].Until.Equal(clock.Add(-time.Minute).Add(controlplane.RealtimeDecodeHoldFirst)) || facts[0].Retries != 0 || facts[0].LetBackAt != nil {
 		t.Fatalf("the page lists %+v, want the topic, its hold and when it ends", facts)
+	}
+}
+
+// A worker that names the clusters it reads judges a topic's periods on the query service while it does not decode, and
+// its report holds the topic only once it has failed for RealtimeDecodeHoldAfter: a few bad messages are not worth the
+// two rewrites of a hold. A worker of a release before that judges none meanwhile, and its report holds at once.
+func TestATopicWhosePeriodsAreJudgedMeanwhileIsHeldOnlyOnceItHasFailedForLong(t *testing.T) {
+	since := time.Unix(1_800_000_000, 0).UTC()
+	clock := since
+	report := func(worker string, clusters ...string) ownership.WorkerRegistration {
+		return ownership.WorkerRegistration{WorkerID: worker, Capabilities: []string{ownership.CapabilityRealtimeInput}, RealtimeClusters: clusters,
+			RealtimeDecodeFailing: []ownership.RealtimeDecodeFailing{{Cluster: "kafka-inner", Topic: "inner_system_cpu",
+				Reason: "schema_unsupported", Since: since}}}
+	}
+	held := func(after time.Duration, workers ...ownership.WorkerRegistration) bool {
+		gate := &readyWorkersGate{now: func() time.Time { return clock }}
+		clock = since.Add(after)
+		gate.record(workers)
+		return len(gate.realtimeInput(context.Background()).DecodeFailing) == 1
+	}
+	for _, test := range []struct {
+		name    string
+		after   time.Duration
+		workers []ownership.WorkerRegistration
+		want    bool
+	}{
+		{"two minutes", 2 * time.Minute, []ownership.WorkerRegistration{report("worker-a", "kafka-inner")}, false},
+		{"just short of ten minutes", 10*time.Minute - time.Second, []ownership.WorkerRegistration{report("worker-a", "kafka-inner")}, false},
+		{"ten minutes", 10 * time.Minute, []ownership.WorkerRegistration{report("worker-a", "kafka-inner")}, true},
+		{"two minutes, a worker of the release before", 2 * time.Minute, []ownership.WorkerRegistration{report("worker-a", "kafka-inner"), report("worker-b")}, true},
+	} {
+		if got := held(test.after, test.workers...); got != test.want {
+			t.Errorf("%s: held %t, want %t", test.name, got, test.want)
+		}
+	}
+}
+
+// A worker's registration names the Kafka clusters it is configured to read realtime input from, in order and by name
+// alone, and a source round's admission has them by worker; one configured with none names none.
+func TestAWorkersRegistrationNamesItsRealtimeClusters(t *testing.T) {
+	cfg := validGoAccessRuntimeConfig()
+	register := func() ownership.WorkerRegistration {
+		t.Helper()
+		registration, err := phaseTwoWorkerRegistration(cfg, ownership.WorkerReady, time.Now(), nil, nil, viewStreamIdentity{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registration
+	}
+	if got := register().RealtimeClusters; len(got) != 0 {
+		t.Fatalf("a worker reading no realtime input names %q", got)
+	}
+	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+		"kafka-outer": {Brokers: []string{"192.0.2.21:9092"}, SASL: enginekafka.SASLNone},
+		"kafka-inner": {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
+	named := register()
+	if want := []string{"kafka-inner", "kafka-outer"}; !reflect.DeepEqual(named.RealtimeClusters, want) {
+		t.Fatalf("the registration names %q, want %q", named.RealtimeClusters, want)
+	}
+	payload, err := json.Marshal(named)
+	if err != nil || bytes.Contains(payload, []byte("192.0.2.")) {
+		t.Fatalf("the registration carries more than the names: %s %v", payload, err)
+	}
+	gate := &readyWorkersGate{now: time.Now}
+	before := ownership.WorkerRegistration{WorkerID: "worker-before", Capabilities: []string{ownership.CapabilityRealtimeInput}}
+	gate.record([]ownership.WorkerRegistration{named, before})
+	want := []controlplane.RealtimeClustersReport{{Worker: named.WorkerID, Clusters: []string{"kafka-inner", "kafka-outer"}}}
+	if got := gate.realtimeInput(context.Background()).Clusters; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the admission has %+v, want %+v", got, want)
 	}
 }
 

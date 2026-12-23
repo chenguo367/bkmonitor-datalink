@@ -37,6 +37,13 @@ const (
 	// with its topic, since when it stalled, and how many periods of it were judged on the aggregation link and how
 	// many were not judged.
 	StageRealtimeStallLeft = "realtime_stall_left"
+	// StageRealtimeChannelUnread: the periods of a worker's groups on one Kafka cluster judged on the query service for
+	// their channels not read, for ten minutes on end, and once an hour after while they are (016 B17 section 6): one
+	// line for the cluster, however many its groups, with why, how many and since when. Each group is judged meanwhile;
+	// what it costs is the queries, and alerts a minute later.
+	StageRealtimeChannelUnread = "realtime_channel_unread"
+	// StageRealtimeChannelReadAgain: such a cluster with no group judged so any more.
+	StageRealtimeChannelReadAgain = "realtime_channel_read_again"
 	// StageRealtimeIdentityMismatchConfirmed: a table of a worker's realtime input whose series the stream and the
 	// aggregation link name differently - a label one side holds the other does not - confirmed (016 B14 section 4):
 	// its polled and realtime reads would open an alert of one series under two identities. Written once as it is
@@ -74,6 +81,8 @@ const (
 	ReasonRealtimeEarlyRefusedNoLease ReasonCode = "early_refused_no_lease"
 	// ReasonRealtimeStalled is a stall entered's line.
 	ReasonRealtimeStalled ReasonCode = "realtime_stalled"
+	// ReasonRealtimeChannelUnread is the line of a cluster's channels not read for long.
+	ReasonRealtimeChannelUnread ReasonCode = "realtime_channel_unread"
 	// ReasonRealtimeIdentityMismatch is an identity mismatch confirmed's line.
 	ReasonRealtimeIdentityMismatch ReasonCode = "realtime_identity_mismatch"
 )
@@ -81,7 +90,8 @@ const (
 // RealtimeHoldingReasons is the closed list of the reasons a realtime holding line names.
 var RealtimeHoldingReasons = []ReasonCode{ReasonRealtimeProgressUnread, ReasonRealtimePlansUnread, ReasonRealtimePrimeTimedOut,
 	ReasonRealtimeReaderUnopened, ReasonRealtimeClusterUnconfigured, ReasonRealtimeHoldRefused, ReasonRealtimeCoverageGap,
-	ReasonRealtimePeriodPartial, ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease, ReasonRealtimeStalled, ReasonRealtimeIdentityMismatch}
+	ReasonRealtimePeriodPartial, ReasonRealtimeEarlyJudgeFailed, ReasonRealtimeEarlyRefusedNoLease, ReasonRealtimeStalled, ReasonRealtimeChannelUnread,
+	ReasonRealtimeIdentityMismatch}
 
 // RealtimeHoldingFacts is a realtime holding line's facts, those of its stage set.
 type RealtimeHoldingFacts struct {
@@ -127,6 +137,11 @@ type RealtimeHoldingFacts struct {
 	// and those read PARTIAL for the link not answering.
 	JudgedOnVM int `json:"judged_on_vm,omitempty"`
 	Unjudged   int `json:"unjudged,omitempty"`
+	// Groups and Reasons are a cluster's channels not read for long (StageRealtimeChannelUnread): how many of the
+	// worker's groups are judged on the query service for it, and by why each one's latest period was
+	// (realtimeperiod.VMReadTriggers); Cluster, SinceUnixMilli, JudgedOnVM and Unjudged are its too.
+	Groups  int            `json:"groups,omitempty"`
+	Reasons map[string]int `json:"reasons,omitempty"`
 	// ResultTableID and Names are an identity mismatch's (StageRealtimeIdentityMismatchConfirmed and Cleared): its
 	// table and the labels one side holds more of; Detail says which side.
 	ResultTableID string   `json:"result_table_id,omitempty"`

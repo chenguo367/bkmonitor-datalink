@@ -44,6 +44,14 @@ func (round missedRound) request(slot execution.EvaluationTime) execution.Progre
 	return request
 }
 
+// missedFrom is where the missed rounds begin, zero for none.
+func missedFrom(missed *execution.MissedRounds) execution.EvaluationTime {
+	if missed == nil {
+		return 0
+	}
+	return missed.From
+}
+
 // Every way a round ends, and what it leaves the record's missed rounds as:
 // the table of 018 section 4 step 1, run round after round from 60 through
 // the store's own commit and read back.
@@ -55,6 +63,11 @@ func TestTheRecordKeepsWhichRoundsAreStillToBeAskedForAgain(t *testing.T) {
 	partial := missedRound{kind: execution.CompletionPartialGap}
 	part := missedRound{kind: execution.CompletionUnavailable, move: execution.MissedRoundsMove{Transient: true, PartJudged: true}}
 	partRefused := missedRound{kind: execution.CompletionUnavailable, move: execution.MissedRoundsMove{PartJudged: true}}
+	// A realtime round read from the query service (016 B17): answered for fewer series than its group has, or not
+	// answered, its stream's judged or none.
+	short := missedRound{kind: execution.CompletionPartialGap, move: execution.MissedRoundsMove{Short: true}}
+	streamed := missedRound{kind: execution.CompletionPartialGap, move: execution.MissedRoundsMove{Unanswered: true, Transient: true, PartJudged: true}}
+	nothing := missedRound{kind: execution.CompletionPartialGap, move: execution.MissedRoundsMove{Unanswered: true, Transient: true}}
 	for name, test := range map[string]struct {
 		rounds []missedRound
 		want   *execution.MissedRounds
@@ -70,6 +83,11 @@ func TestTheRecordKeepsWhichRoundsAreStillToBeAskedForAgain(t *testing.T) {
 		"a round that judged a part says so":                          {[]missedRound{failed, part, failed}, &execution.MissedRounds{From: 60, Rounds: 3, PartJudged: true}},
 		"judged a part, the rest nothing a later read answers: ended": {[]missedRound{failed, partRefused}, nil},
 		"and such a round starts none":                                {[]missedRound{partRefused}, nil},
+		"answered short, it is to be asked for again itself":          {[]missedRound{full, short}, &execution.MissedRounds{From: 120, Rounds: 1, PartJudged: true}},
+		"and ends the ones before it":                                 {[]missedRound{failed, failed, short}, &execution.MissedRounds{From: 180, Rounds: 1, PartJudged: true}},
+		"not answered, though it holds something: missed":             {[]missedRound{full, streamed}, &execution.MissedRounds{From: 120, Rounds: 1, PartJudged: true}},
+		"holding nothing: missed, and nothing judged":                 {[]missedRound{nothing, nothing, nothing}, &execution.MissedRounds{From: 60, Rounds: 3}},
+		"and it ends none of the ones before it, answered short":      {[]missedRound{short, streamed, nothing}, &execution.MissedRounds{From: 60, Rounds: 3, PartJudged: true}},
 		"given up from the oldest": {[]missedRound{failed, failed, failed, {kind: execution.CompletionUnavailable,
 			move: execution.MissedRoundsMove{Transient: true, GivenUpBefore: 180, GivenUpRounds: 2}}}, &execution.MissedRounds{From: 180, Rounds: 2}},
 		"given up whole, the failing round starts its own": {[]missedRound{failed, failed, {kind: execution.CompletionUnavailable,
@@ -80,11 +98,17 @@ func TestTheRecordKeepsWhichRoundsAreStillToBeAskedForAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fake := &controlFake{missing: true}
 			store := mustStore(t, fake)
+			var said execution.EvaluationTime
 			for index, round := range test.rounds {
 				request := round.request(execution.EvaluationTime(60 * (index + 1)))
-				if result, err := store.CommitProgress(context.Background(), request); err != nil || result.Status != execution.ProgressCommitted {
+				result, err := store.CommitProgress(context.Background(), request)
+				if err != nil || result.Status != execution.ProgressCommitted {
 					t.Fatalf("commit %d = (%+v, %v)", index, result, err)
 				}
+				said = result.MissedFrom
+			}
+			if want := missedFrom(test.want); said != want {
+				t.Fatalf("the commit says the rounds from %d on are asked for again, want %d", said, want)
 			}
 			// Read as another process would: nothing but the bytes.
 			loaded, err := mustStore(t, fake).LoadProgress(context.Background(), execution.ProgressIdentity{QueryGroup: "q"})
@@ -216,8 +240,8 @@ func TestAnExpiredRangeGivesTheMissedRoundsBackWhenItCommits(t *testing.T) {
 			if test.restart {
 				store = open()
 			}
-			if result, err := store.CommitRange(ctx, request); err != nil || result.Status != execution.ProgressCommitted {
-				t.Fatalf("commit = (%+v, %v)", result, err)
+			if result, err := store.CommitRange(ctx, request); err != nil || result.Status != execution.ProgressCommitted || result.MissedFrom != missedFrom(test.want) {
+				t.Fatalf("commit = (%+v, %v), want it to say the rounds from %d on are asked for again", result, err, missedFrom(test.want))
 			}
 			loaded, err := open().LoadProgress(ctx, identity)
 			if err != nil || !reflect.DeepEqual(loaded.Progress.Missed, test.want) || !reflect.DeepEqual(loaded.Progress.LastReask, test.wantLast) {

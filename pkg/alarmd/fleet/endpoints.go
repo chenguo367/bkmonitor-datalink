@@ -82,7 +82,11 @@ type Endpoint struct {
 	// refuses every event with a header before any byte leaves, and on a live
 	// deployment that read for an afternoon as the broker being unavailable;
 	// the version was in the configuration the whole time and on no screen.
-	ProtocolVersion  string `json:"protocol_version,omitempty"`
+	ProtocolVersion string `json:"protocol_version,omitempty"`
+	// SASL is the mechanism the output's brokers are reached with, none for a cluster that asks for no user, and TLS
+	// whether over TLS. Present on the output role only; who the client says it is is not here.
+	SASL             string `json:"sasl,omitempty"`
+	TLS              *bool  `json:"tls,omitempty"`
 	HeadersSupported *bool  `json:"headers_supported,omitempty"`
 	// NegotiatedVersion is the protocol version the client actually speaks
 	// after asking the brokers what they accept, ProduceVersion the Produce

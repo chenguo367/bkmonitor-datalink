@@ -951,6 +951,13 @@ type phaseTwoWorkerBundle struct {
 	// assembled without a lazy sink (the tests' fakes open theirs before the
 	// bundle exists) keeps the initial true.
 	outputSinkReady bool
+	// outputBrokerTooOld is what the output's brokers, as last asked, lack to
+	// take the standard raw event, empty when nothing; set beside
+	// outputSinkReady. brokerTooOldSaid is whether the log says so, and
+	// askOutputAgain asks them again (followBrokerVersion).
+	outputBrokerTooOld string
+	brokerTooOldSaid   bool
+	askOutputAgain     func()
 	// controlSource is the state of the control source refresh as this
 	// process reports it, read at scrape and at publish rather than on a
 	// transition. See runtime_phase_two_control_source.go.
@@ -3392,7 +3399,8 @@ func phaseTwoWorkerRegistration(
 		Applied:                 applied, Load: load,
 		// The control contracts this binary takes part in. The leader
 		// starts a contract only when every ready worker declares it.
-		Capabilities: phaseTwoWorkerCapabilities(cfg),
+		Capabilities:     phaseTwoWorkerCapabilities(cfg),
+		RealtimeClusters: cfg.PhaseTwo.RealtimeInput.Names(),
 		// Where this process serves the view stream and what a Worker must
 		// present to it (decision-016); empty for a process without one.
 		Endpoint: stream.Endpoint, StreamToken: stream.Token,
@@ -4282,6 +4290,7 @@ func (bundle *phaseTwoWorkerBundle) setOwnedQueryGroupsLocked() {
 }
 
 func (bundle *phaseTwoWorkerBundle) updateReadiness() {
+	bundle.followBrokerVersion()
 	bundle.mu.RLock()
 	// A replica that has not yet read its Assignment holds none, which is not
 	// the same as having been assigned none: startup that could not read it
@@ -4312,6 +4321,7 @@ func (bundle *phaseTwoWorkerBundle) updateReadiness() {
 	sinkReady := bundle.outputSinkReady
 	draining := bundle.draining || bundle.closed
 	bundle.mu.RUnlock()
+	unwritten := fleet.StandingUnwritten(bundle.fleetTracker.OutputUnwritten(), bundle.dependencies.Now())
 	if bundle.dependencies.Config.HasRole(roles.Control) {
 		controlState := observability.HealthReady
 		switch {
@@ -4345,7 +4355,7 @@ func (bundle *phaseTwoWorkerBundle) updateReadiness() {
 	} else if !assignmentReady {
 		state = observability.HealthNotReady
 		reasons = []observability.ReasonCode{observability.ReasonInternalUnknown}
-	} else if controlDegraded || dependencyDegraded {
+	} else if controlDegraded || dependencyDegraded || len(unwritten) > 0 {
 		state = observability.HealthDegraded
 		if controlDegraded {
 			reasons = append(reasons, controlReason)
@@ -4354,11 +4364,33 @@ func (bundle *phaseTwoWorkerBundle) updateReadiness() {
 	if dependencyDegraded {
 		reasons = append(reasons, phaseTwoControlDependencyReason)
 	}
+	// Alerts that cannot be written degrade the replica and leave it ready.
+	// Every replica writes to the same brokers: not ready, none would be given
+	// a Query Group, so none would write again and learn the output is back, a
+	// rollout would stop on it, and the page that says why would be out of
+	// reach.
+	for _, cause := range unwritten {
+		reasons = append(reasons, unwrittenReason(cause.Cause))
+	}
 	bundle.dependencies.Health.Update(phaseTwoReadiness{
 		State: state, Reasons: reasons, SnapshotReady: true, AssignmentReady: assignmentReady,
 		RuntimeStateReady: true, OutputSinkReady: sinkReady, LastRecoveryAt: lastRecoveryAt,
 	})
 	bundle.publishControlCandidacy()
+}
+
+// unwrittenReason is the readiness reason of a cause events are not written
+// for.
+func unwrittenReason(cause string) observability.ReasonCode {
+	switch cause {
+	case observability.OutputFailureBrokerTooOld:
+		return observability.ReasonCode(contract.ReasonOutputClientRejected)
+	case observability.OutputFailureSnapshotStore:
+		return observability.ReasonCode(contract.ReasonRedisUnavailable)
+	case observability.OutputFailureUnknown:
+		return observability.ReasonCode(contract.ReasonOutputACKUnknown)
+	}
+	return phaseTwoOutputSinkReason
 }
 
 // phaseTwoOutputSinkReason is the readiness reason while the output sink is
@@ -4374,7 +4406,13 @@ func (bundle *phaseTwoWorkerBundle) outputSinkChanged(state outputSinkState) {
 	bundle.mu.Lock()
 	changed := bundle.outputSinkReady != state.Ready
 	bundle.outputSinkReady = state.Ready
+	bundle.outputBrokerTooOld = ""
+	if state.Ready && state.Protocol != nil && !state.Protocol.HeadersSupported &&
+		bundle.dependencies.Config.OutputProtocol() != config.OutputProtocolLegacy {
+		bundle.outputBrokerTooOld = recordHeadersRefusedDetail(state.Protocol)
+	}
 	bundle.mu.Unlock()
+	bundle.followBrokerVersion()
 	if !changed {
 		return
 	}
@@ -4382,6 +4420,33 @@ func (bundle *phaseTwoWorkerBundle) outputSinkChanged(state outputSinkState) {
 	if !state.Ready && state.LastFailure != "" {
 		bundle.observe(context.Background(), observability.ComponentRuntime, observability.StageStartup,
 			observability.ResultDegraded, errors.New("output sink is not open: "+state.LastFailure))
+	}
+}
+
+// followBrokerVersion says that the output's brokers cannot take the standard
+// raw event, or can again: once a change, and only where a strategy evaluated
+// here is published so - what all are published the compatible way needs nothing
+// more of its brokers. Meanwhile they are asked again, so that an upgrade is
+// found before an alert is lost finding it.
+func (bundle *phaseTwoWorkerBundle) followBrokerVersion() {
+	needed := bundle.fleetTracker.PublishesStandard()
+	bundle.mu.Lock()
+	lacks, ask := bundle.outputBrokerTooOld, bundle.askOutputAgain
+	tooOld := needed && lacks != ""
+	changed := bundle.brokerTooOldSaid != tooOld
+	bundle.brokerTooOldSaid = tooOld
+	bundle.mu.Unlock()
+	if changed {
+		said := observability.Observation{Component: observability.ComponentRuntime, Stage: observability.StageStartup,
+			Result: observability.ResultSuccess, ReasonCode: observability.ReasonNone}
+		if tooOld {
+			said.Result, said.ReasonCode = observability.ResultDegraded, observability.ReasonCode(contract.ReasonOutputClientRejected)
+			said.Err = errors.New("the output's Kafka is too old for the standard raw event, whose alerts are not written; upgrade it to 0.11 or later: " + lacks)
+		}
+		observeRuntime(context.Background(), bundle.dependencies.Observer, said)
+	}
+	if tooOld && ask != nil {
+		ask()
 	}
 }
 

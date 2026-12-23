@@ -406,6 +406,40 @@ func TestASupplementWhoseOutputIsNotAcknowledgedWithholdsTheState(t *testing.T) 
 	}
 }
 
+// What sends a supplement's events again, when they are not written: nothing
+// for a late series', the round it is judged in for a missed round's, refused
+// for good or not: each attempt of that round decides them again.
+func TestASupplementSaysWhatSendsItsEventsAgain(t *testing.T) {
+	for name, test := range map[string]struct {
+		ctx     context.Context
+		refused *eventRejectionShape
+		want    string
+	}{
+		"a late series":                 {ctx: context.Background(), want: observability.OutputRetriedNever},
+		"a missed round":                {ctx: execution.WithCommitBeside(context.Background()), want: observability.OutputRetriedBySlot},
+		"a missed round, refused whole": {ctx: execution.WithCommitBeside(context.Background()), refused: &eventRejectionShape{reason: "OUTPUT_CLIENT_REJECTED", detail: "refused"}, want: observability.OutputRetriedBySlot},
+	} {
+		t.Run(name, func(t *testing.T) {
+			header := supplementHeader(t)
+			var acked []observability.Observation
+			ports, _, coordinator := workerG4CoordinatorWithObserver(t, observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+				if observation.Stage == observability.StageEventACKed {
+					acked = append(acked, observation)
+				}
+			}))
+			ports.gapMissing, ports.failStage, ports.eventRejection = true, "event_ack", test.refused
+			batches, completion := supplementRead(t, header, map[execution.SeriesIdentityDigest]string{hotSeries: "80"})
+			ports.executeOverride = streamExecution(header, batches, completion)
+			if _, err := coordinator.Execute(test.ctx, supplementRequest(header.Contract, hotSeries)); err != nil {
+				t.Fatal(err)
+			}
+			if len(acked) != 1 || acked[0].Err == nil || acked[0].OutputUnwritten != 1 || acked[0].OutputRetry != test.want {
+				t.Fatalf("writes = %+v, want one failed, its one event sent again by %q", acked, test.want)
+			}
+		})
+	}
+}
+
 // A supplement request out of shape is refused before anything runs: the
 // operation and the scope go together, and the scope names its series
 // sorted, once each.

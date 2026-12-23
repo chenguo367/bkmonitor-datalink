@@ -191,6 +191,8 @@ type ExpiredRangeResult struct {
 	Status           ProgressCommitStatus
 	ReasonCode       ReasonCode
 	AlreadyCommitted bool
+	// MissedFrom is as ProgressCommitResult's.
+	MissedFrom EvaluationTime
 	// Conflict is what refused the range, set only when Status is
 	// ProgressConflict (ProgressConflicts).
 	Conflict ProgressSkipRefusal

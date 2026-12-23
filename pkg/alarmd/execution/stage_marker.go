@@ -318,8 +318,15 @@ func WithCommitBeside(ctx context.Context) context.Context {
 	return context.WithValue(ctx, commitBesideKey{}, true)
 }
 
+// CommitsBeside is whether ctx is WithCommitBeside's: of an execution inside
+// another round's attempt.
+func CommitsBeside(ctx context.Context) bool {
+	beside, _ := ctx.Value(commitBesideKey{}).(bool)
+	return beside
+}
+
 func commitsAs(ctx context.Context) uint64 {
-	if beside, _ := ctx.Value(commitBesideKey{}).(bool); beside {
+	if CommitsBeside(ctx) {
 		return commitBeside
 	}
 	return commitEntered

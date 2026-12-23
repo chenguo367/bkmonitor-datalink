@@ -15,6 +15,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
+	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/roles"
 )
 
@@ -52,8 +53,8 @@ func TestTheLeaderReadsTheSeriesPlanReadingsWhateverItsProcessRuns(t *testing.T)
 			fixture.controlLeaderTTL = time.Hour
 			fixture.configure = func(cfg *config.Config) {
 				if cfg.Roles.Has(roles.Worker) {
-					cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
-						switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
+					cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.KafkaClusterConfig{
+						switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: enginekafka.SASLNone}}}
 				}
 			}
 			leader := fixture.open("leader", tc.leader, true)

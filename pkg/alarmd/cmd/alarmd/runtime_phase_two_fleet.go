@@ -917,6 +917,8 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 	}
 	if publisher.tracker != nil {
 		snapshot.TargetsUnresolved = publisher.tracker.TargetsUnresolved()
+		snapshot.OutputUnwritten = publisher.tracker.OutputUnwritten()
+		snapshot.PublishesStandard = publisher.tracker.PublishesStandard()
 	}
 	snapshot.OverdueEpisodes = append([]fleet.OverdueEpisode(nil), publisher.overdueEpisodes...)
 	// Which strategies evaluate on the objects this replica holds, for its

@@ -2204,6 +2204,12 @@ type Snapshot struct {
 	// by, as its record revision. Zero means the replica did not report it,
 	// which the aggregate keeps apart from any lag.
 	AppliedActivationRecordRevision uint64 `json:"applied_activation_record_revision,omitempty"`
+	// OutputUnwritten is the events this replica decided and cannot write, by
+	// cause (output_unwritten.go); absent when everything goes out.
+	OutputUnwritten []OutputUnwrittenFacts `json:"output_unwritten,omitempty"`
+	// PublishesStandard is whether this replica evaluated a strategy whose
+	// alerts are published as the standard raw event (Tracker.PublishesStandard).
+	PublishesStandard bool `json:"publishes_standard,omitempty"`
 	// ActiveCopy is the state of this replica's own copy of the link's
 	// active alerts, which gates RECOVERY envelopes and judges no-data ends.
 	ActiveCopy *ActiveCopyFacts `json:"active_copy,omitempty"`
@@ -2988,6 +2994,17 @@ const (
 	// output_kafka endpoint entry every snapshot; this is the line that reads
 	// it, since a replica holding nothing has no object row to be seen on.
 	DegradationOutputNotReady DegradationKind = "OUTPUT_NOT_READY"
+	// DegradationOutputUnwritten: the output is open and events this replica
+	// decided have not been written for OutputUnwrittenStanding, whatever the
+	// cause - a broker down, an account or a topic refused, a disk full. Each
+	// object's row says its own round failed; this says how many alerts are
+	// not going out, since when, and how many are lost.
+	DegradationOutputUnwritten DegradationKind = "OUTPUT_UNWRITTEN"
+	// DegradationOutputBrokerTooOld: strategies are to be published as the
+	// standard raw event and the brokers cannot carry it: every alert of
+	// theirs is lost, while the compatible ones go out and the replica reads
+	// ready. Said before the first is.
+	DegradationOutputBrokerTooOld DegradationKind = "OUTPUT_BROKER_TOO_OLD"
 	// DegradationViewPublishFailing: the Leader has been failing to publish
 	// its desired set past the bound. Workers that hold a view keep
 	// executing from it; a Worker that restarts meanwhile has none and
@@ -3087,7 +3104,7 @@ const (
 var DegradationKinds = []DegradationKind{
 	DegradationActivationBehind, DegradationControlSourceStale, DegradationControlLeaderAbsent,
 	DegradationActiveCopyUnsupported, DegradationPlatformSettingsStale, DegradationSourceBlocked,
-	DegradationOutputNotReady, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
+	DegradationOutputNotReady, DegradationOutputUnwritten, DegradationOutputBrokerTooOld, DegradationViewPublishFailing, DegradationViewStreamNoSessions, DegradationActivationBlocked,
 	DegradationMetricsUnexported, DegradationCLIAuthUnavailable, DegradationActivationHeaderMissing,
 	DegradationActivationFailing, DegradationActivationTimelineUnrepaired, DegradationRealtimeLagging,
 	DegradationRealtimeHoldRefused, DegradationRealtimeStalled, DegradationRealtimeIdentityMismatch,
@@ -3582,6 +3599,11 @@ type View struct {
 	// readHoldOf tells "holds nothing" from "not known" by.
 	readHoldsWhole    map[string]bool
 	readHoldAmbiguous map[string]bool
+	// realtimeOffChannel is the realtime Query Groups their workers judge off
+	// their channels, and realtimeOffChannelCut the replicas whose list was
+	// cut (realtimeOffChannelOf).
+	realtimeOffChannel    map[string]RealtimeOffChannel
+	realtimeOffChannelCut map[string]bool
 	// PublishedVersion is the Activation record revision the control plane
 	// published, the version the replicas' acked_version columns are read
 	// against; absent when it could not be read.
@@ -3716,6 +3738,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 	setsComplete := true
 	readHoldAmbiguous := map[string]bool{}
 	view.readHoldAmbiguous = readHoldAmbiguous
+	publishStandard := map[string]bool{}
 	var dependenciesTakenAt time.Time
 
 	byReplica := make(map[string]Snapshot, len(snapshots))
@@ -3764,6 +3787,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 				}
 				view.ownerOf[object] = replica
 				delete(view.readHolds, object)
+				delete(view.realtimeOffChannel, object)
 			}
 		}
 		view.Determined += snapshot.Determined
@@ -3779,6 +3803,17 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 					view.readHolds = make(map[string]ReadHoldFacts)
 				}
 				view.readHolds[qg] = reading
+			}
+		}
+		if worker := snapshot.RealtimeWorker; worker != nil && worker.OffChannelCount > 0 {
+			if view.realtimeOffChannel == nil {
+				view.realtimeOffChannel, view.realtimeOffChannelCut = map[string]RealtimeOffChannel{}, map[string]bool{}
+			}
+			view.realtimeOffChannelCut[replica] = worker.OffChannelCount > len(worker.OffChannel)
+			for qg, reading := range worker.OffChannel {
+				if view.ownerOf[qg] == replica && !readHoldAmbiguous[qg] {
+					view.realtimeOffChannel[qg] = reading
+				}
 			}
 		}
 		view.AwaitingFirstRound = view.AwaitingFirstRound.add(snapshot)
@@ -3857,6 +3892,10 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		}
 		if snapshot.CLIUnavailable {
 			view.Degradations = append(view.Degradations, Degradation{Kind: DegradationCLIAuthUnavailable, Replica: replica})
+		}
+		view.Degradations = append(view.Degradations, outputUnwrittenDegradations(replica, snapshot.OutputUnwritten, now)...)
+		if snapshot.PublishesStandard {
+			publishStandard[replica] = true
 		}
 		view.Degradations = append(view.Degradations, realtimeDegradations(replica, snapshot.RealtimeWorker)...)
 		view.Degradations = append(view.Degradations, cmdbDegradations(replica, snapshot)...)
@@ -4160,6 +4199,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		view.Degradations = append(view.Degradations, Degradation{Kind: DegradationSourceBlocked,
 			Replica: view.SourceReplica, Stage: "catalog", Text: sourceBlockedText(view.Source)})
 	}
+	view.Degradations = append(view.Degradations, brokerTooOldDegradations(&view, publishStandard)...)
 	Settle(&view)
 	sortBuildGroups(view.Builds)
 	sortOutputProtocolGroups(view.OutputProtocols)

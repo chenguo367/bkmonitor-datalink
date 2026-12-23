@@ -249,7 +249,7 @@ type ownAnswers struct {
 func ownAnswersOf(completion execution.QueryExecutionCompletion) ownAnswers {
 	own := ownAnswers{}
 	for _, query := range completion.PhysicalQueries {
-		if none := query.Completeness == execution.CompletenessUnavailable; none || query.RouteFacts.HistoryStore != nil {
+		if none := query.Completeness == execution.CompletenessUnavailable || query.RouteFacts.AskAgain == execution.AskAgainUnanswered; none || query.RouteFacts.HistoryStore != nil {
 			own.unanswered, own.without = append(own.unanswered, query), own.without || none
 			continue
 		}

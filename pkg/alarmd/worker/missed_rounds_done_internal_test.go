@@ -291,4 +291,13 @@ func TestTheRoundsOwnAnswersAreToldApart(t *testing.T) {
 		query("now", true, execution.CompletenessUnavailable, 30_000, 0), query("yesterday", false, execution.CompletenessFull, 10, 1)}}); got.primary {
 		t.Error("a round whose primary was not answered is taken for answered by its history")
 	}
+	// A realtime period the query service did not answer for holds what its stream carried (016 B17): no missed round is
+	// asked for of a service that is not answering. One it answered short is of one that is.
+	for again, want := range map[execution.AskAgain]bool{execution.AskAgainUnanswered: false, execution.AskAgainShort: true} {
+		held := query("now", true, execution.CompletenessPartial, 0, 3)
+		held.RouteFacts.AskAgain = again
+		if got := ownAnswersOf(execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{held}}); got.primary != want {
+			t.Errorf("a period to be asked for again, %s, is answered: %t, want %t", again, got.primary, want)
+		}
+	}
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/detect"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeinput"
@@ -90,6 +91,11 @@ type SourceConfig struct {
 	// however many series it holds (016 B13 section 4). Nil reads every
 	// channel healthy.
 	Health ChannelHealth
+	// Detect judges the points the aggregate path holds of a group not held
+	// here, whose Plans no holding prepared (016 B17); nil leaves such a
+	// group's periods unavailable. The runtime's own evaluator, which judges
+	// the points of the groups it holds.
+	Detect *detect.Evaluator
 	// Permits are the process's query permits: a read of the aggregate path
 	// takes one, as a polled query does, and is not sent without it - a first
 	// read short of one is read at start + 150 instead (016 B13). Required
@@ -171,6 +177,10 @@ func LatencyPaths() []string { return []string{LatencyEarly, LatencyClose} }
 // worker files it under no backend failure and the query cooldown does not
 // count it (016 B3).
 const RealtimeNotHeldDetail = "realtime=not_held"
+
+// RealtimeVMReadFailedDetail begins the part of a route detail that says why the aggregate path did not answer for a
+// period of a group not held here (VMReadFailures).
+const RealtimeVMReadFailedDetail = "vm_read="
 
 // The route details of a realtime Slot whose group's holding was refused, beside RealtimeNotHeldDetail: the worker is
 // configured to read no realtime input, the cluster the group's channel names is not one it is configured with, or
@@ -259,7 +269,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		return execution.QueryExecutionCompletion{}, err
 	}
 	if request.Operation == execution.OperationSupplement {
-		return execution.QueryExecutionCompletion{}, errors.New("alarmd realtimeperiod: a realtime Query Group is read from its periods and never supplemented")
+		return source.executeSupplement(ctx, request, consumer)
 	}
 	frozen, err := source.config.Plans.ResolveFrozenPlan(ctx, request.Contract)
 	if err != nil {
@@ -282,6 +292,20 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	if source.buckets.group(queryGroup) == nil {
 		return source.notHeld(ctx, request, consumer, frozen, period, closing, now)
 	}
+	if source.config.VMReader != nil && (!closing.Closed || closing.Partial == PeriodPartialClosedByClock) {
+		// Judged on the aggregate path in place of a reader that did not come (016 B17), as the group's turn to ask it
+		// comes, and until then the reader is still waited for.
+		end := time.Unix(period.start+int64(execution.RealtimePeriodSeconds), 0)
+		readAt := source.channelReadAt(queryGroup, period.start)
+		if last := source.channelClosesAt(queryGroup, period.start); now.Before(readAt) {
+			closing.Closed, closing.ByClock = false, readAt
+		} else {
+			// A reader keeping pace is waited for past its group's turn, no later than the clock closes the period, at
+			// the group's own second too. A period concluded is what it was concluded to, whatever its reader does.
+			closing.Closed = source.concluded(queryGroup, period.start) || !closesByWatermark(partitions, known, end, last, now)
+			closing.ByClock, closing.Partial = last, PeriodPartialClosedByClock
+		}
+	}
 	if !closing.Closed {
 		return execution.QueryExecutionCompletion{}, notClosed(period, closing, partitions, known, now)
 	}
@@ -300,15 +324,18 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 	if partial == "" {
 		partial = closing.Partial
 	}
+	outcome := stallOutcome{}
+	channel := triggerOfPartial(partial)
 	switch {
-	case partial != "":
+	case partial != "" && (channel == "" || source.config.VMReader == nil):
 	case source.config.VMReader != nil:
-		// Judged on the aggregate path's points where the stream fell short (016 B13).
-		judged, err := source.judgeStall(ctx, request, consumer, period, input, partitions, known, now)
-		if err != nil {
+		// Judged on the aggregate path's points where the stream fell short (016 B13), or was not read whole (B17).
+		if input, outcome, err = source.judgeStall(ctx, request, consumer, frozen, period, input, channel, partitions, known, now); err != nil {
 			return execution.QueryExecutionCompletion{}, err
 		}
-		input = judged
+		if !outcome.unread {
+			partial = ""
+		}
 	case source.config.Crosscheck != nil:
 		reasons, err := source.crosscheck(ctx, queryGroup, period, partitions, known, now)
 		if err != nil {
@@ -316,11 +343,43 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		}
 		input.PlanPartial = source.withCrosscheck(queryGroup, period, input.PlanPartial, reasons)
 	}
+	return source.handOver(ctx, request, consumer, frozen, period, closing, input, partial, outcome, now)
+}
+
+// handOver delivers a period as it is judged: heard, and its Plans' records delivered with why absence is not judged on
+// them.
+func (source *Source) handOver(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer,
+	frozen access.FrozenPlan, period closingPeriod, closing Closing, input PeriodInput, partial string, outcome stallOutcome,
+	now time.Time) (execution.QueryExecutionCompletion, error) {
+	queryGroup := request.Contract.Slot.QueryGroup
 	withheld := source.noDataWithheld(ctx, frozen, period, now)
+	if outcome.short {
+		withheld = withheldShort(frozen, withheld)
+	}
 	source.observePeriod(queryGroup, period, closing, input, partial, withheld, now)
 	provider := &periodProvider{queryGroup: queryGroup, input: input, partial: partial, plans: period.plans, withheld: withheld,
-		receivedAt: now.Unix()}
+		askAgain: outcome.askAgain, receivedAt: now.Unix()}
 	return source.deliver(ctx, request, consumer, frozen, provider)
+}
+
+// judgesAbsence says the due Plan judges its series' absence: detects no-data, or ends an alert on it
+// (strategy.CompiledPlan.TracksAbsence, 016 B16 section 8).
+func judgesAbsence(due execution.DuePlan) bool {
+	return due.CompiledPlan.NoData() != nil || due.CompiledPlan.TracksAbsence()
+}
+
+// withheldShort is withheld with every Plan judging absence withholding it for its period read short, but one that does
+// for its channel's sake: that one judges no group present either.
+func withheldShort(frozen access.FrozenPlan, withheld map[execution.PlanIdentity]string) map[execution.PlanIdentity]string {
+	short := make(map[execution.PlanIdentity]string, len(frozen.DuePlans))
+	for _, due := range frozen.DuePlans {
+		if reason := withheld[due.Identity]; reason != "" {
+			short[due.Identity] = reason
+		} else if judgesAbsence(due) {
+			short[due.Identity] = execution.NoDataWithheldRealtimeReadShort
+		}
+	}
+	return short
 }
 
 // slotPlansOf is the Plans the Slot froze as TakeFor compares them with the
@@ -499,7 +558,7 @@ func (source *Source) noDataWithheld(ctx context.Context, frozen access.FrozenPl
 	var items []contract.RealtimeItemKey
 	detecting := make(map[contract.RealtimeItemKey]execution.PlanIdentity)
 	for _, due := range frozen.DuePlans {
-		if (due.CompiledPlan.NoData() == nil && !due.CompiledPlan.TracksAbsence()) || due.RealtimeItem == nil {
+		if !judgesAbsence(due) || due.RealtimeItem == nil {
 			continue
 		}
 		items = append(items, *due.RealtimeItem)
@@ -541,47 +600,85 @@ func (source *Source) deliver(ctx context.Context, request execution.QueryExecut
 
 // notHeld reads a Slot whose group's buckets are not held here: a Slot of a
 // group taken over or restarted arrives before its reader does, so it is
-// asked again a step on until its period would close by the clock; read
-// then, its period is unavailable (RealtimeNotHeldDetail), heard. A Slot of a
-// group whose holding was refused is read at once, unavailable by the
-// refusal's detail.
+// asked again a step on until its period would close by the clock, and is
+// judged on the aggregate path then (016 B17). A Slot of a group whose
+// cluster the worker is not configured with waits for no reader. Where the
+// aggregate path is not read or did not answer, and for a group whose Plan
+// cannot be held, the period is unavailable by why, heard.
 func (source *Source) notHeld(ctx context.Context, request execution.QueryExecutionRequest, consumer execution.QueryExecutionConsumer,
 	frozen access.FrozenPlan, period closingPeriod, closing Closing, now time.Time) (execution.QueryExecutionCompletion, error) {
-	// A group whose holding was refused is read at once by why: no wait holds it.
-	if source.config.Holdings != nil {
-		if detail, refused := source.config.Holdings.Refusal(request.Contract.Slot.QueryGroup); refused {
-			if source.config.ObserveRefused != nil {
-				source.config.ObserveRefused(request.Contract.Slot.QueryGroup, detail)
-			}
-			return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: detail})
+	queryGroup := request.Contract.Slot.QueryGroup
+	reads := source.config.VMReader != nil
+	heard := func(detail string) {
+		if detail == RealtimeNotHeldDetail && source.config.ObserveNotHeld != nil {
+			source.config.ObserveNotHeld(queryGroup)
+		} else if detail != RealtimeNotHeldDetail && source.config.ObserveRefused != nil {
+			source.config.ObserveRefused(queryGroup, detail)
 		}
 	}
-	if now.Before(closing.ByClock) {
+	detail, trigger := RealtimeNotHeldDetail, VMReadTriggerNotHeld
+	if source.config.Holdings != nil {
+		if refusal, refused := source.config.Holdings.Refusal(queryGroup); refused {
+			detail, trigger = refusal, VMReadTriggerUnconfigured
+			if !reads || refusal == RealtimeHoldRefusedDetail {
+				// Read at once by why: no wait holds it, and a Plan that cannot be held cannot be judged either.
+				heard(detail)
+				return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: detail, reason: contract.ReasonQueryUnavailable})
+			}
+		}
+	}
+	until := closing.ByClock
+	switch {
+	case trigger == VMReadTriggerUnconfigured:
+		until = now
+	case reads:
+		until = source.channelReadAt(queryGroup, period.start)
+	}
+	if now.Before(until) {
 		readyAt := now.Add(DeferralStep)
-		if closing.ByClock.Before(readyAt) {
-			readyAt = closing.ByClock
+		if until.Before(readyAt) {
+			readyAt = until
 		}
 		return execution.QueryExecutionCompletion{}, &notClosedError{readyAt: readyAt, facts: observability.ReadinessDeferralFacts{
 			Requirement: string(period.requirement), ReadyAtUnixMilli: readyAt.UnixMilli(), Basis: observability.ReadinessBasisRealtimeNotHeld,
 			WaitingPartition: -1}}
 	}
-	if source.config.ObserveNotHeld != nil {
-		source.config.ObserveNotHeld(request.Contract.Slot.QueryGroup)
+	if !reads {
+		heard(detail)
+		return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: detail, reason: contract.ReasonQueryUnavailable})
 	}
-	return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: RealtimeNotHeldDetail})
+	input, outcome, err := source.judgeStall(ctx, request, consumer, frozen, period, PeriodInput{Start: period.start}, trigger, nil, false, now)
+	if err != nil {
+		return execution.QueryExecutionCompletion{}, err
+	}
+	heard(detail)
+	if outcome.unread {
+		// Nothing of the period at all: unavailable by why the group is not held and why the read did not answer, for a
+		// reason a later read may not meet or one it would (execution.TransientAttempt).
+		reason := contract.ReasonQueryUnavailable
+		if outcome.failure != "" {
+			detail += "," + RealtimeVMReadFailedDetail + outcome.failure
+			if outcome.askAgain == "" {
+				reason = contract.ReasonQueryRejected
+			}
+		}
+		return source.deliver(ctx, request, consumer, frozen, unheldProvider{detail: detail, reason: reason})
+	}
+	closing.Partial = PeriodPartialClosedByClock
+	return source.handOver(ctx, request, consumer, frozen, period, closing, input, "", outcome, now)
 }
 
 // unheldProvider answers every physical query of a period whose group's
-// buckets are not held: unavailable, under detail - RealtimeNotHeldDetail,
-// or why its holding was refused.
-type unheldProvider struct{ detail string }
+// buckets are not held: unavailable for reason, under detail -
+// RealtimeNotHeldDetail, or why its holding was refused.
+type unheldProvider struct{ detail, reason string }
 
 func (provider unheldProvider) Execute(_ context.Context, attempt execution.QueryAttempt, _ execution.ProviderSeriesSink) (execution.ProviderCompletion, error) {
 	return execution.ProviderCompletion{
 		Ref:           execution.ProviderResultRef(string(attempt.Spec.Digest) + ":" + strconv.FormatUint(uint64(attempt.AttemptNo), 10)),
 		PhysicalQuery: attempt.Spec.Digest, Completeness: execution.CompletenessUnavailable, DataState: execution.DataStateUnknown,
 		RouteFacts: execution.ProviderRouteFacts{Attempts: []execution.RouteAttemptFact{{AttemptNo: attempt.AttemptNo,
-			Result: execution.RouteAttemptFailed, ReasonCode: execution.ReasonCode(contract.ReasonQueryUnavailable),
+			Result: execution.RouteAttemptFailed, ReasonCode: execution.ReasonCode(provider.reason),
 			Detail: provider.detail}}},
 	}, nil
 }
@@ -774,7 +871,9 @@ type periodProvider struct {
 	partial string
 	plans   map[contract.RealtimeItemKey]execution.PlanIdentity
 	// withheld is why a Plan withholds its no-data this period, by Plan.
-	withheld   map[execution.PlanIdentity]string
+	withheld map[execution.PlanIdentity]string
+	// askAgain is why the period is to be asked for again (execution.ProviderRouteFacts.AskAgain).
+	askAgain   execution.AskAgain
 	receivedAt int64
 }
 
@@ -834,7 +933,7 @@ func (provider *periodProvider) Execute(ctx context.Context, attempt execution.Q
 	}
 	completion := execution.ProviderCompletion{Ref: ref, PhysicalQuery: spec.Digest, Completeness: execution.CompletenessFull,
 		DataState: execution.DataStateEmpty, Delivery: delivered,
-		RouteFacts: execution.ProviderRouteFacts{NoDataWithheld: provider.withheld[plan], EarlyEvents: early}}
+		RouteFacts: execution.ProviderRouteFacts{NoDataWithheld: provider.withheld[plan], AskAgain: provider.askAgain, EarlyEvents: early}}
 	if delivered.Series > 0 {
 		completion.DataState = execution.DataStateData
 	}

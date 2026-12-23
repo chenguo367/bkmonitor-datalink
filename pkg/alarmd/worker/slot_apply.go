@@ -602,7 +602,7 @@ func (apply *slotApply) applyPlanState(
 	eventsByState = coordinator.withoutManuallyClosed(planCtx, request.Operation, plan, landing, eventsByState)
 	events, withoutMessage := outputsOf(landing, eventsByState, withoutMessageByState)
 	sortTriggerEvents(events)
-	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage); err != nil {
+	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage, observability.OutputRetriedBySlot); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The sink wrote the batch but for some events it would
 			// not represent, and withheld the other events of their

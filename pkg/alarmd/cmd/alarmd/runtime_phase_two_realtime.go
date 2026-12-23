@@ -38,18 +38,9 @@ import (
 // broker's connections say whose they are.
 func realtimeClientID(workerID string) string { return "alarmd-realtime-" + workerID }
 
-// realtimeCluster is a configured realtime input cluster as realtimeinput reaches it: the configuration's mechanism
-// names (config.RealtimeSASLNone and the SCRAM ones) in the client's.
-func realtimeCluster(name string, cluster *config.RealtimeClusterConfig) realtimeinput.Cluster {
-	sasl := realtimeinput.SASLNone
-	switch cluster.SASL {
-	case config.RealtimeSASLSCRAMSHA256:
-		sasl = realtimeinput.SASLSCRAMSHA256
-	case config.RealtimeSASLSCRAMSHA512:
-		sasl = realtimeinput.SASLSCRAMSHA512
-	}
-	return realtimeinput.Cluster{Name: name, Brokers: append([]string(nil), cluster.Brokers...), SASL: sasl,
-		Username: cluster.Username, Password: cluster.Password}
+// realtimeCluster is a configured realtime input cluster as realtimeinput reaches it.
+func realtimeCluster(name string, cluster *config.KafkaClusterConfig) realtimeinput.Cluster {
+	return realtimeinput.Cluster{Name: name, Brokers: append([]string(nil), cluster.Brokers...), Security: cluster.Security()}
 }
 
 // realtimeClusters is the Worker's realtime input clusters by name, each refused at start as its client would be
@@ -212,6 +203,8 @@ func (realtime *phaseTwoRealtime) showEarlyContract(ctx context.Context, contrac
 // early judge keeps of it.
 func (realtime *phaseTwoRealtime) forget(queryGroup execution.QueryGroupIdentity) {
 	realtime.router.Forget(queryGroup)
+	// A group the runtime never held is let go of here alone.
+	realtime.periods.Release(queryGroup)
 	realtime.periodLines.forget(queryGroup)
 	realtime.stalls.forget(queryGroup)
 	realtime.identities.forget(queryGroup)
@@ -316,7 +309,8 @@ func newPhaseTwoRealtime(in phaseTwoRealtimeInputs) (*phaseTwoRealtime, error) {
 		Access: in.Access, Now: in.Now, Channels: channels, Crosscheck: crosscheck, Holdings: holdings,
 		// A period the stream fell short of is read from the aggregation link and judged on the two together (016 B13);
 		// the crosscheck is the channel's health alone.
-		VMReader: realtimecrosscheck.NewVMReader(in.Periods, in.Switchovers), Permits: in.Permits, Health: crosscheck,
+		// So is one whose channel this worker cannot read, on the link alone (016 B17).
+		VMReader: realtimecrosscheck.NewVMReader(in.Periods, in.Switchovers), Permits: in.Permits, Health: crosscheck, Detect: in.Detect,
 		ObserveVMRead: in.Recorder.ObserveRealtimeVMRead, ObserveVMReadFailure: in.Recorder.ObserveRealtimeVMReadFailure,
 		ObserveStall: realtime.stalls.observe, ObserveIdentity: realtime.identities.observeCheck,
 		ObserveRefused: func(_ execution.QueryGroupIdentity, detail string) { in.Recorder.ObserveRealtimeSlotRefused(detail) },
@@ -355,7 +349,7 @@ func (realtime *phaseTwoRealtime) fleetFacts() func() *fleet.RealtimeWorkerFacts
 		return nil
 	}
 	return newRealtimeFleetFacts(realtime.runtime.Census, realtime.counts.Snapshot, realtimeperiod.ClockLag, realtime.stalls.facts,
-		realtime.identities.facts).read
+		realtime.stalls.offChannel, realtime.identities.facts).read
 }
 
 // decodeFailing reads the topics the runtime reads failing to decode, as the worker's registration names them (016

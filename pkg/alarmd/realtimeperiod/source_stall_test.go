@@ -887,9 +887,9 @@ func TestEveryPeriodConcludedIsHeardWithItsTopic(t *testing.T) {
 		judged(t, r, k)
 	}
 	want := []realtimeperiod.StallFacts{
-		{QueryGroup: group, Topic: realtimeInput.Topic, PeriodStart: startOf(0), Trigger: "take_over", Result: "realtime_kept"},
-		{QueryGroup: group, Topic: realtimeInput.Topic, PeriodStart: startOf(1)},
-		{QueryGroup: group, Topic: realtimeInput.Topic, PeriodStart: startOf(2), Trigger: "series_drop", Result: "vm_judged"},
+		{QueryGroup: group, Cluster: realtimeInput.Cluster, Topic: realtimeInput.Topic, PeriodStart: startOf(0), Trigger: "take_over", Result: "realtime_kept"},
+		{QueryGroup: group, Cluster: realtimeInput.Cluster, Topic: realtimeInput.Topic, PeriodStart: startOf(1)},
+		{QueryGroup: group, Cluster: realtimeInput.Cluster, Topic: realtimeInput.Topic, PeriodStart: startOf(2), Trigger: "series_drop", Result: "vm_judged"},
 	}
 	if !reflect.DeepEqual(heard, want) {
 		t.Fatalf("heard %+v, want %+v", heard, want)

@@ -25,6 +25,10 @@ type roundFailure struct {
 	// answers, and dependency that one for another input failed for one that
 	// may be.
 	refused, dependency bool
+	// short says the round was answered short of what it should hold, and
+	// unanswered that it was not, though it holds something
+	// (execution.MissedRoundsMove).
+	short, unanswered bool
 	// asked is what became of the missed rounds this attempt asked for, nil
 	// for a round with none.
 	asked *missedRounds
@@ -60,6 +64,11 @@ func roundFailureFrom(ctx context.Context) *roundFailure {
 func noteRoundFailure(ctx context.Context, query queryAvailabilityEvidence) {
 	if failure := roundFailureFrom(ctx); failure != nil {
 		failure.missed, failure.partJudged = query.roundMissed(), query.primaryDelivered || query.primaryNotUnavailable
+		failure.short, failure.unanswered = query.short, query.unanswered
+		if query.unanswered {
+			// Judged on what it was delivered, and on nothing where that was none.
+			failure.missed, failure.partJudged = true, query.primaryDelivered
+		}
 		failure.refused, failure.dependency = query.refused, query.dependencyMayAnswer
 	}
 }
@@ -77,6 +86,7 @@ func missedRoundsMove(ctx context.Context, request execution.SlotExecutionReques
 		move.Transient, move.PartJudged = request.QueryFailed, evidence != nil && evidence.Kind != execution.EvidenceNoneFound
 	case failure != nil:
 		move.Transient, move.PartJudged = failure.missed, failure.partJudged
+		move.Short, move.Unanswered = failure.short && !failure.unanswered, failure.unanswered
 	}
 	if request.Reask != nil {
 		accountMissedRounds(&move, request, completion, failure)

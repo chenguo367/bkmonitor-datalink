@@ -55,6 +55,31 @@ func TestACommitSaysWhetherItsRoundIsToBeAskedForAgain(t *testing.T) {
 	}
 }
 
+// A realtime round whose period was read from the query service in place of its stream (016 B17) is to be asked for
+// again when that was answered short, or not answered: the one ends the rounds missed before it, the other none. Of the
+// one not answered nothing was judged here, nothing of its stream having been delivered.
+func TestACommitTellsARoundNotAnsweredFromOneAnsweredShort(t *testing.T) {
+	for _, test := range []struct {
+		again execution.AskAgain
+		want  execution.MissedRoundsMove
+	}{
+		{"", execution.MissedRoundsMove{PartJudged: true}},
+		{execution.AskAgainShort, execution.MissedRoundsMove{PartJudged: true, Short: true}},
+		{execution.AskAgainUnanswered, execution.MissedRoundsMove{Transient: true, Unanswered: true}},
+	} {
+		plans, requirements := baseDuePlanAndRequirements()
+		fixture, request := newCompletionOnlyFixture(t, plans, requirements, func(completion *execution.QueryExecutionCompletion) {
+			completion.PhysicalQueries[0].RouteFacts.AskAgain = test.again
+		})
+		if result, err := fixture.coordinator.Execute(context.Background(), request); err != nil || !result.Completed {
+			t.Fatalf("%q: Execute() = (%+v, %v)", test.again, result, err)
+		}
+		if got := fixture.ports.lastProgress.Missed; got != test.want {
+			t.Errorf("asked again %q: the commit says %+v, want %+v", test.again, got, test.want)
+		}
+	}
+}
+
 // A round given up without a query is to be asked for again when an attempt
 // at it before failed one.
 func TestARoundGivenUpIsMissedByTheAttemptBefore(t *testing.T) {

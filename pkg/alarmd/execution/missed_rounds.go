@@ -166,6 +166,15 @@ type MissedRoundsMove struct {
 	Transient bool
 	// PartJudged says the round judged a part of its series all the same.
 	PartJudged bool
+	// Short says the round's own primary was answered short of what it should
+	// hold (AskAgainShort): it ends the rounds missed before it as any
+	// answered round does, and is one to ask for again itself, a part of it
+	// judged.
+	Short bool
+	// Unanswered says the round's own primary was not answered though it
+	// holds what came another way (AskAgainUnanswered): the round is missed,
+	// Transient beside it, and ends none of the rounds missed before it.
+	Unanswered bool
 	// GivenUpBefore is the first round not given up, and GivenUpRounds how
 	// many before it this round accounted for. Zero when none was.
 	GivenUpBefore EvaluationTime
@@ -181,7 +190,7 @@ type MissedRoundsMove struct {
 // round, a slice refused. Series judged at the round can no longer be judged
 // at one before it.
 func (move MissedRoundsMove) answers(primary *PrimaryInputFact) bool {
-	return primary != nil && (primary.Completeness != CompletenessUnavailable || move.PartJudged && !move.Transient)
+	return primary != nil && !move.Unanswered && (primary.Completeness != CompletenessUnavailable || move.PartJudged && !move.Transient)
 }
 
 // MovedMissedRounds is the record's missed rounds once the round at slot has
@@ -189,9 +198,13 @@ func (move MissedRoundsMove) answers(primary *PrimaryInputFact) bool {
 // was judged, or given up by name. One whose primary failed for a transient
 // reason starts them at itself when there are none; every other end - a
 // failure a retry does not answer, a round given up without a query - starts
-// none and joins the ones there are.
+// none and joins the ones there are. One answered short ends the ones before
+// it and starts them at itself.
 func MovedMissedRounds(current *MissedRounds, slot EvaluationTime, primary *PrimaryInputFact, move MissedRoundsMove) *MissedRounds {
 	if move.answers(primary) {
+		if move.Short {
+			return &MissedRounds{From: slot, Rounds: 1, PartJudged: true}
+		}
 		return nil
 	}
 	moved := current.givenUp(move.GivenUpBefore, move.GivenUpRounds)
@@ -210,6 +223,14 @@ func MovedMissedRounds(current *MissedRounds, slot EvaluationTime, primary *Prim
 // rounds (MovedMissedRounds).
 func EndsMissedRounds(primary *PrimaryInputFact, move MissedRoundsMove) bool {
 	return move.answers(primary)
+}
+
+// Start is the first of the missed rounds, zero for none.
+func (missed *MissedRounds) Start() EvaluationTime {
+	if missed == nil {
+		return 0
+	}
+	return missed.From
 }
 
 // givenUp is the missed rounds less the rounds before before, nil when none

@@ -600,6 +600,12 @@ type ProviderRouteFacts struct {
 	// channel record could not be read (016 section 5.4).
 	// Omitted when empty, so every other route encodes as it did.
 	NoDataWithheld string `json:",omitempty"`
+	// AskAgain is why the query holds less than it should for a reason a later
+	// read may not meet: what it holds is judged at the round, and the round
+	// is asked for again for the rest (018). A realtime period whose read from
+	// the query service was short or unanswered (016 B17). Omitted when it
+	// holds all it should, so every other route encodes as it did.
+	AskAgain AskAgain `json:",omitempty"`
 	// EarlyEvents is the events written early for this query's records, by
 	// record id: what the Plan's events are held against as its realtime
 	// period closes (016 B5 section 3). Omitted when none was, so every
@@ -632,6 +638,19 @@ type HistoryStoreFact struct {
 	Points int `json:"points"`
 }
 
+// AskAgain is ProviderRouteFacts.AskAgain.
+type AskAgain string
+
+const (
+	// AskAgainShort: the provider answered, for less than the query should
+	// hold. It is answering, so the rounds missed before are asked for now.
+	AskAgainShort AskAgain = "short"
+	// AskAgainUnanswered: the provider did not answer, and what the query
+	// holds - nothing, it may be - came another way. No round missed before
+	// is asked for at it, and none is given up for it.
+	AskAgainUnanswered AskAgain = "unanswered"
+)
+
 // Why a Plan judges no absence this round (ProviderRouteFacts.NoDataWithheld).
 const (
 	// NoDataWithheldRealtimeChannelPending: the item's channel has not taken
@@ -641,11 +660,16 @@ const (
 	// NoDataWithheldRealtimeChannelUnread: the item's channel record could
 	// not be read.
 	NoDataWithheldRealtimeChannelUnread = "realtime_channel_unread"
+	// NoDataWithheldRealtimeReadShort: the item's channel could not be read,
+	// and the query service held fewer series of its period than the group
+	// has: the groups that are there are judged present, and none absent (016
+	// B17).
+	NoDataWithheldRealtimeReadShort = "realtime_read_short"
 )
 
 // NoDataWithheldReasons is the closed set of ProviderRouteFacts.NoDataWithheld.
 func NoDataWithheldReasons() []string {
-	return []string{NoDataWithheldRealtimeChannelPending, NoDataWithheldRealtimeChannelUnread}
+	return []string{NoDataWithheldRealtimeChannelPending, NoDataWithheldRealtimeChannelUnread, NoDataWithheldRealtimeReadShort}
 }
 
 // ProviderTruncationFact names a suspected cut: its kind (TruncationTermsCut),

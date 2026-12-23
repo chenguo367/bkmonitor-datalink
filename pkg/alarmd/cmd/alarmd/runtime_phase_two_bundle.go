@@ -325,6 +325,7 @@ func openProductionPhaseTwoBundleAssembly(
 	fleetTracker := fleet.NewTracker(baseObserver, cfg.PhaseTwo.Worker.ID, external.Now)
 	recorder.SetFleetTrackerSource(fleetTracker.Dropped)
 	recorder.SetSlotDivertingSource(fleetTracker.SlotsDiverting)
+	recorder.SetOutputUnwrittenSource(fleetTracker.OutputUnwritten, fleetTracker.OutputLost, external.Now)
 	// How long a Query Group may wait for this Worker's view to carry it
 	// before the wait is listed: the old Leader's lease running out, a
 	// candidate taking the lead (and publishing) on a refresh tick, the
@@ -955,9 +956,9 @@ func openProductionPhaseTwoBundleAssembly(
 		SlotCounts: recorder,
 		// Every wait of a read ahead for room, as it ends.
 		ReadAheadWaits: recorder,
-		// A round's missed rounds, read by the polled source - a realtime
-		// round reads none of the query service's - and what became of them.
-		MissedRounds: querySource, MissedRoundCounts: recorder, PostQueryTail: liveReserve.PostQueryTail,
+		// A round's missed rounds, read by the round's own source, and what
+		// became of them.
+		MissedRounds: realtime.router, MissedRoundCounts: recorder, PostQueryTail: liveReserve.PostQueryTail,
 		// Linked only with the link's control plane: without it the copy is
 		// never refreshed and can never judge, and the worker keeps no
 		// no-data end index.
@@ -1720,6 +1721,7 @@ func openProductionPhaseTwoBundleAssembly(
 	// worker registers, as it always was; one that does not leaves the sink
 	// retrying and the bundle told, which is what keeps this replica out of
 	// the ready set until it can publish.
+	bundle.askOutputAgain = events.AskAgain
 	events.SetOnChange(bundle.outputSinkChanged)
 	events.Start()
 	if channelBinding != nil {

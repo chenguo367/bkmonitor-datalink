@@ -212,6 +212,12 @@ type outageRun struct {
 	// refuse is what the sink says of each batch, a Slot's, from the round
 	// after the outage on.
 	refuse func(slot int64, events []contract.TriggerEventV1) error
+	// away is what the sink answers every batch with, from the round after
+	// the outage on, until the minute of the Slot back; and asked is told of
+	// each batch and whether it was written.
+	away  error
+	back  int64
+	asked func(slot int64, events []contract.TriggerEventV1, written bool)
 	// takes is how long writing the events of one of the outage's rounds
 	// takes, by the workers' clock.
 	takes time.Duration
@@ -321,11 +327,13 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 	if ended := fixture.runMinute(holder, group, slotAt(1)); ended != fullEnding {
 		t.Fatalf("Slot 1 ended %q, want FULL_COMPLETED", ended)
 	}
+	minute := int64(0)
 	for slot := outageFirst; slot <= run.end; slot++ {
+		minute = slot
 		uq.down.Store(slot <= run.last)
 		if slot == run.last+1 {
 			holder.events.mu.Lock()
-			if run.refuse != nil || run.takes > 0 {
+			if run.refuse != nil || run.takes > 0 || run.asked != nil {
 				holder.events.refuse = func(events []contract.TriggerEventV1) error {
 					if len(events) == 0 {
 						return nil
@@ -333,6 +341,14 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 					slot := (events[0].EvaluationTime - fixture.base) / 60
 					if slot <= run.last {
 						fixture.clock.Add(run.takes.Milliseconds())
+					}
+					if run.asked != nil {
+						away := minute < run.back
+						run.asked(slot, events, !away)
+						if away {
+							return run.away
+						}
+						return nil
 					}
 					if run.refuse == nil {
 						return nil
@@ -362,7 +378,7 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 			t.Fatalf("Slot %d ended %q without an outage, want FULL_COMPLETED", slot, ended)
 		}
 	}
-	if ended := holder.slotEndings(group)[slotAt(run.end)]; ended == "" {
+	if ended := holder.slotEndings(group)[slotAt(run.end)]; ended == "" && run.back <= run.end {
 		t.Fatalf("Slot %d, the last after the outage, did not end; endings %v", run.end, holder.slotEndings(group))
 	}
 	if run.ended != nil {
