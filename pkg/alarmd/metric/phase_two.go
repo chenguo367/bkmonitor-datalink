@@ -3046,7 +3046,7 @@ func (m phaseTwoMetrics) collectors() []prometheus.Collector {
 	return append(append(m.workflow.collectors(), []prometheus.Collector{
 		m.shortPeriod.completed, m.shortPeriod.duration, m.shortPeriod.lag,
 		m.queryStatus.responses,
-		m.flow.queryDuration, m.flow.answerBytes, m.flow.answerSeries, m.flow.answerRecords, m.flow.answerSeconds, m.flow.answerPhaseSeconds, m.flow.sharedFrameWait, m.flow.queryFailures, m.flow.decisionLag, m.flow.outputRejectedAll, m.flow.queryRefusals, m.flow.pointsDropped, m.flow.requestEnd,
+		m.flow.queryDuration, m.flow.answerBytes, m.flow.answerSeries, m.flow.answerRecords, m.flow.answerSeconds, m.flow.answerPhaseSeconds, m.flow.sharedFrameWait, m.flow.queryFailures, m.flow.decisionLag, m.flow.outputRejectedAll, m.flow.queryRefusals, m.flow.pointsDropped, m.flow.requestEnd, m.flow.queriesInParts, m.flow.queryParts,
 		m.queryCodec.responses,
 		m.queryTruncation.truncated,
 		m.queryUnavailable.attributions,
@@ -3554,7 +3554,7 @@ func (m phaseTwoMetrics) observe(observation observability.Observation) {
 	if site := ownershipRefusalSite(observation); site != "" {
 		m.ownershipRefusals.WithLabelValues(site, string(observation.ReasonCode)).Inc()
 	}
-	if observation.Stage == observability.StageOutputUnapplied && isOwnershipRefusalReason(observation.ReasonCode) {
+	if observation.Stage == observability.StageOutputUnapplied && slices.Contains(outputUnappliedReasons(), string(observation.ReasonCode)) {
 		m.handover.outputUnapplied.WithLabelValues(string(observation.ReasonCode)).Inc()
 	}
 	m.segmentShadow.observe(observation.SegmentShadow)

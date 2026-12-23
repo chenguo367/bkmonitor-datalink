@@ -24,6 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/go-redis/redis/v8"
 
@@ -211,6 +212,9 @@ type outageRun struct {
 	// refuse is what the sink says of each batch, a Slot's, from the round
 	// after the outage on.
 	refuse func(slot int64, events []contract.TriggerEventV1) error
+	// takes is how long writing the events of one of the outage's rounds
+	// takes, by the workers' clock.
+	takes time.Duration
 	// movedOn moves the Query Group once an attempt of that round returned
 	// what it is true for: begun on one worker, it is resumed on the other.
 	movedOn func(execution.SlotExecutionResult, error) bool
@@ -321,12 +325,19 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 		uq.down.Store(slot <= run.last)
 		if slot == run.last+1 {
 			holder.events.mu.Lock()
-			if run.refuse != nil {
+			if run.refuse != nil || run.takes > 0 {
 				holder.events.refuse = func(events []contract.TriggerEventV1) error {
 					if len(events) == 0 {
 						return nil
 					}
-					return run.refuse((events[0].EvaluationTime-fixture.base)/60, events)
+					slot := (events[0].EvaluationTime - fixture.base) / 60
+					if slot <= run.last {
+						fixture.clock.Add(run.takes.Milliseconds())
+					}
+					if run.refuse == nil {
+						return nil
+					}
+					return run.refuse(slot, events)
 				}
 			}
 			holder.events.mu.Unlock()
@@ -443,6 +454,43 @@ func TestTheRoundsOfAnOutageAreJudgedOnceByTheRoundThatEndsIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The answer for the lost rounds is in at once, and judging the first takes
+// 2.2 seconds of the five to six there are. As long over each, the two left
+// would take until 6.6: the older gives its place up, counted for want of
+// time, the newer is judged by 4.4, and the round alerts for itself. At four
+// seconds each there is time for neither.
+func TestTheLostRoundsJudgedSlowlyLeaveTheRoundItsTime(t *testing.T) {
+	const last, end = int64(4), int64(6)
+	for _, tc := range []struct {
+		takes   time.Duration
+		alerted []string
+	}{
+		{2200 * time.Millisecond, []string{"slot 2", "slot 4", "slot 5"}},
+		{4 * time.Second, []string{"slot 2", "slot 5"}},
+	} {
+		t.Run(tc.takes.String(), func(t *testing.T) {
+			// The round's own alert is not a lost round's.
+			judged := float64(len(tc.alerted) - 1)
+			got, _ := outageRun{last: last, end: end, takes: tc.takes, ended: func(holder *workerOfTwo) {
+				for outcome, want := range map[execution.ReaskOutcome]float64{execution.ReaskReasked: judged, execution.ReaskNoTime: 3 - judged} {
+					if got := counterValue(t, holder.recorder, "alarmd_missed_rounds_total", map[string]string{"outcome": string(outcome)}); got != want {
+						t.Errorf("%v rounds are counted %s, want %v", got, outcome, want)
+					}
+				}
+			}}.run(t, abnormalAt(2, 3, last, last+1))
+			var alerted []string
+			for _, event := range got {
+				if slot, of, _ := strings.Cut(event, " strategy 1001 "); strings.HasPrefix(of, contract.TriggerEventAbnormal) {
+					alerted = append(alerted, slot)
+				}
+			}
+			if !slices.Equal(alerted, tc.alerted) {
+				t.Errorf("the strategy alerted at %q, want %q; the events:\n%s", alerted, tc.alerted, strings.Join(got, "\n"))
+			}
+		})
 	}
 }
 

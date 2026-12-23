@@ -105,12 +105,14 @@ const realtimeStaticThreshold = "Threshold"
 
 // RealtimeInputAdmission is whether a round's realtime items may be read in
 // process: every ready worker declares the realtime input (016 section 7).
-// The zero value admits none.
+// The zero value is no worker known: each item is read the way it was last
+// published, polled where it was not.
 type RealtimeInputAdmission struct {
 	// Admitted is RealtimeInputAdmitted: the capability gate open.
 	Admitted bool
-	// Known is whether the workers were read; Unaware are the ready workers
-	// that do not declare the input, named on the held note.
+	// Known is whether a ready worker was there to ask, false when none is
+	// ready or the registry was not read; Unaware are the ready workers that
+	// do not declare the input, named on the held note.
 	Known   bool
 	Unaware []string
 	// BasereportAdmitted is the host basic gate open: every ready worker declares the host basic source too
@@ -206,10 +208,23 @@ type RealtimeInput struct {
 }
 
 // readsInProcess is whether the input may read an item in process at all:
-// admitted, with a channel record. Otherwise every item is polled, and no
-// group is split.
+// admitted, or no worker known to say otherwise, with a channel record.
+// Otherwise every item is polled, and no group is split.
 func (input RealtimeInput) readsInProcess() bool {
-	return input.Admission.Admitted && len(input.Channels) > 0
+	return (input.Admission.Admitted || !input.Admission.Known) && len(input.Channels) > 0
+}
+
+// admits is whether the item of key may be read in process as far as the
+// workers go. With none to ask it stays as it was last published: the workers
+// it was read in process for could, and one that cannot has it polled once it
+// is ready; one published polled - held, its topic failing to decode, its
+// field no metric - waits for a worker to say otherwise.
+func (input RealtimeInput) admits(key contract.RealtimeItemKey) bool {
+	if input.Admission.Admitted || input.Admission.Known {
+		return input.Admission.Admitted
+	}
+	_, inProcess := input.publishedScopes[key]
+	return inProcess
 }
 
 // decided is the input with the pieces the round splits the groups of
@@ -443,9 +458,9 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 		return realtimeRoute{reason: ReasonRealtimeChannelAbsent, detail: candidate.resultTable + " detaching"}, nil
 	case candidate.reason != "":
 		return realtimeRoute{reason: candidate.reason, detail: candidate.detail}, nil
-	case !input.Admission.Admitted:
+	case !input.admits(candidate.key):
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeHeldDetail(input.Admission)}, nil
-	case channel.SourceKind == contract.RealtimeSourceBasereport && !input.Admission.BasereportAdmitted:
+	case channel.SourceKind == contract.RealtimeSourceBasereport && input.Admission.Known && !input.Admission.BasereportAdmitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
 	}
 	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
@@ -530,7 +545,7 @@ func realtimeFacts(polled execution.QueryPlanFacts, channel RealtimeChannel, res
 
 func realtimeHeldDetail(admission RealtimeInputAdmission) string {
 	if !admission.Known {
-		return "the workers' capabilities are not known"
+		return "no ready worker is known yet"
 	}
 	unaware := append([]string(nil), admission.Unaware...)
 	sort.Strings(unaware)

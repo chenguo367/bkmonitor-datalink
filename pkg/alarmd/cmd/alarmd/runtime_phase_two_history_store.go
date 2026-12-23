@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/historystore"
@@ -42,13 +43,14 @@ const (
 // whose storage refuses to read their history back (017). It reads as the
 // lookback does, by a permit nobody is waiting for, and settles nothing until
 // a history is refused.
-func newHistoryKeeper(client redis.Cmdable, statePrefix string, read lookback.Recheck, flights *scheduler.FlightCoordinator,
+func newHistoryKeeper(client redis.Cmdable, statePrefix string, read lookback.Recheck,
+	leastForLater func(execution.QueryPlanFacts) time.Duration, flights *scheduler.FlightCoordinator,
 	engine *lookback.Engine, now func() time.Time, recorder *metric.Recorder) (*historystore.Keeper, error) {
 	store, err := historystore.NewStore(client, statePrefix)
 	if err != nil {
 		return nil, err
 	}
-	keeper, err := historystore.NewKeeper(historystore.Options{Store: store, Now: now, Read: read, Permit: lookbackPermit(flights),
+	keeper, err := historystore.NewKeeper(historystore.Options{Store: store, Now: now, Read: read, LeastForLater: leastForLater, Permit: lookbackPermit(flights),
 		ArrivedBy: arrivalOf(engine), Room: runtimeRedisRoom(client)})
 	if err != nil {
 		return nil, err
@@ -88,6 +90,23 @@ func historyStoreFacts(keeper *historystore.Keeper) func() map[string]fleet.Hist
 				of.LastSettled = &settled
 			}
 			facts[string(query.QueryGroup)] = of
+		}
+		return facts
+	}
+}
+
+// queryPartsFacts is how each query group's query read in parts is, as the
+// fleet's rows carry it.
+func queryPartsFacts(readings func() map[execution.QueryGroupIdentity]accessuq.PartsReading) func() map[string]fleet.QueryPartsFacts {
+	return func() map[string]fleet.QueryPartsFacts {
+		facts := map[string]fleet.QueryPartsFacts{}
+		for queryGroup, reading := range readings() {
+			of := fleet.QueryPartsFacts{Of: reading.Of, TookSeconds: reading.Took.Seconds(), NotRead: reading.NotRead, AtMost: reading.AtMost}
+			if !reading.ReadAt.IsZero() {
+				at := reading.ReadAt.UTC()
+				of.ReadAt = &at
+			}
+			facts[string(queryGroup)] = of
 		}
 		return facts
 	}

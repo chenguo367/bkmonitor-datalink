@@ -39,6 +39,10 @@ import (
 // reads the registry itself once, rather than take no ready set for a fleet
 // that cannot run them and withdraw every such item for a round on each
 // failover, or take a ready set from before it last lost the Leader's place.
+//
+// With no worker ready there is nobody to ask, and the source round is told
+// so, as it is when the registry cannot be read: the Catalog keeps each item
+// the way it was last published (ownership.CapabilityGate.Asked).
 type readyWorkersGate struct {
 	current atomic.Pointer[readyWorkersRecord]
 	// owners is the Query Groups' owners the last ownership round settled,
@@ -115,8 +119,8 @@ func (gate *readyWorkersGate) clock() time.Time {
 }
 
 // ready is the ready set for a source round: the last ownership round's,
-// else the registry's now; false when neither is to be had - a registry it
-// cannot read admits nothing, and the next round reads again.
+// else the registry's now; false when neither is to be had, and the next
+// round reads again.
 func (gate *readyWorkersGate) ready(ctx context.Context) ([]ownership.WorkerRegistration, bool) {
 	if gate == nil {
 		return nil, false
@@ -137,13 +141,18 @@ func (gate *readyWorkersGate) ready(ctx context.Context) ([]ownership.WorkerRegi
 }
 
 // realtimeInput is the realtime input gate for a source round: admitted while
-// every ready worker declares ownership.CapabilityRealtimeInput (016 B7).
+// every ready worker declares ownership.CapabilityRealtimeInput (016 B7), not
+// known while none is ready. The topics' holds are decided on workers'
+// reports, and stand as they are while there is no worker to report.
 func (gate *readyWorkersGate) realtimeInput(ctx context.Context) controlplane.RealtimeInputAdmission {
 	workers, known := gate.ready(ctx)
 	if !known {
 		return controlplane.RealtimeInputAdmission{}
 	}
 	decided, basereport := ownership.RealtimeInputAdmission(workers), ownership.RealtimeBasereportAdmission(workers)
+	if !decided.Asked() {
+		return controlplane.RealtimeInputAdmission{}
+	}
 	admission := controlplane.RealtimeInputAdmission{Admitted: decided.Admitted, Known: true,
 		Unaware:            append([]string(nil), decided.Unaware...),
 		BasereportAdmitted: basereport.Admitted, BasereportUnaware: append([]string(nil), basereport.Unaware...)}
@@ -219,13 +228,16 @@ func (gate *readyWorkersGate) pieces(ctx context.Context) controlplane.PieceSpli
 }
 
 // multiDetect is the release of items detected over several inputs for a
-// source round.
+// source round, not known while no worker is ready.
 func (gate *readyWorkersGate) multiDetect(ctx context.Context) controlplane.MultiDetectAdmission {
 	workers, known := gate.ready(ctx)
 	if !known {
 		return controlplane.MultiDetectAdmission{}
 	}
 	decided := ownership.MultiDetectAdmission(workers)
+	if !decided.Asked() {
+		return controlplane.MultiDetectAdmission{}
+	}
 	return controlplane.MultiDetectAdmission{Admitted: decided.Admitted, Known: true,
 		Unaware: append([]string(nil), decided.Unaware...)}
 }

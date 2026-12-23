@@ -40,7 +40,7 @@ type earlierShare struct {
 }
 
 func (client *Client) newEarlierSplit(attempt queryIdentity) *earlierSplit {
-	if attempt.Earlier == nil {
+	if attempt.Earlier == nil || attempt.Part != nil {
 		return nil
 	}
 	split := &earlierSplit{shape: attempt.Earlier.Shape, start: attempt.Spec.ProviderRange.Start}

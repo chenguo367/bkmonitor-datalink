@@ -376,14 +376,7 @@ func openPhaseTwoCoreResources(ctx context.Context, cfg config.Config, recorder 
 			}
 			return err
 		}
-		realtimeInput.salt = func(ctx context.Context,
-			channels map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
-			workers, known := readyWorkers.ready(ctx)
-			if !known {
-				return controlplane.RealtimeSaltInput{}
-			}
-			return salt.input(ctx, workers, channels, now())
-		}
+		realtimeInput.salt = salt.ofReady(readyWorkers.ready, now)
 		realtimeInput.now = now
 		realtimeInput.spaceRoutes = func(ctx context.Context) controlplane.RealtimeSpaceRoutes {
 			return spaceRoute.read(ctx, reconciler.RealtimeSpaces(), reconciler.RealtimeTables())

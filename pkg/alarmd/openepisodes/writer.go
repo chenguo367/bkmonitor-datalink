@@ -85,6 +85,9 @@ const QueueBatches = 4096
 // writeTimeout bounds one pipeline.
 const writeTimeout = 5 * time.Second
 
+// flushWait bounds what letting go of a Query Group waits for the record.
+const flushWait = time.Second
+
 type batch struct {
 	changes []Change
 	refresh []Key
@@ -98,8 +101,14 @@ type Writer struct {
 	store *Store
 	now   func() time.Time
 	queue chan batch
+	// queued tells Run of a batch; writing is held by the one that writes
+	// the queue, Run or a Flush, so batches land in order.
+	queued  chan struct{}
+	writing sync.Mutex
 	// pending is the batches queued or being written.
 	pending atomic.Int64
+	// unanswered is that a Flush ran out of time and nothing landed since.
+	unanswered atomic.Bool
 
 	mu sync.Mutex
 	// refreshed is when each strategy's hash life was last set by this
@@ -119,8 +128,8 @@ func NewWriter(store *Store, now func() time.Time) (*Writer, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &Writer{store: store, now: now, queue: make(chan batch, QueueBatches), refreshed: map[Key]time.Time{},
-		ensured: map[series]time.Time{}, counts: map[string]uint64{}}, nil
+	return &Writer{store: store, now: now, queue: make(chan batch, QueueBatches), queued: make(chan struct{}, 1),
+		refreshed: map[Key]time.Time{}, ensured: map[series]time.Time{}, counts: map[string]uint64{}}, nil
 }
 
 // Acknowledged queues what one acknowledged batch changes: changed is the
@@ -203,6 +212,10 @@ func (writer *Writer) Acknowledged(acked, changed []contract.TriggerEventV1) {
 		writer.count(OutcomeQueueFull, len(next.changes))
 		writer.forgetRefresh(next)
 	}
+	select {
+	case writer.queued <- struct{}{}:
+	default:
+	}
 }
 
 // Run writes the queue until ctx ends.
@@ -211,21 +224,58 @@ func (writer *Writer) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case next := <-writer.queue:
-			writer.write(ctx, next)
-			writer.pending.Add(-1)
+		case <-writer.queued:
+			writer.drain()
 		}
 	}
 }
 
-func (writer *Writer) write(ctx context.Context, next batch) {
-	write, cancel := context.WithTimeout(ctx, writeTimeout)
+// Flush waits for what is queued to be written, before a Query Group this
+// process lets go of is released: its next owner takes the alerts the record
+// holds as open, and one not there yet recovers a round late. A Redis that
+// does not answer is waited for once: until a write lands, the next Flush
+// waits for nothing.
+func (writer *Writer) Flush(ctx context.Context) {
+	if writer == nil || writer.pending.Load() == 0 || writer.unanswered.Load() {
+		return
+	}
+	written := make(chan struct{})
+	go func() { defer close(written); writer.drain() }()
+	wait := time.NewTimer(flushWait)
+	defer wait.Stop()
+	select {
+	case <-written:
+	case <-ctx.Done():
+	case <-wait.C:
+		writer.unanswered.Store(true)
+	}
+}
+
+// drain writes the queue until it is empty, each batch with its own time and
+// whatever the caller's context: a process that stops still writes it.
+func (writer *Writer) drain() {
+	writer.writing.Lock()
+	defer writer.writing.Unlock()
+	for {
+		select {
+		case next := <-writer.queue:
+			writer.write(next)
+			writer.pending.Add(-1)
+		default:
+			return
+		}
+	}
+}
+
+func (writer *Writer) write(next batch) {
+	write, cancel := context.WithTimeout(context.Background(), writeTimeout)
 	defer cancel()
 	if err := writer.store.Apply(write, next.changes, next.refresh); err != nil {
 		writer.count(OutcomeWriteFailed, len(next.changes))
 		writer.forgetRefresh(next)
 		return
 	}
+	writer.unanswered.Store(false)
 	opened, reensured := 0, 0
 	for _, change := range next.changes {
 		switch {

@@ -37,8 +37,8 @@ import (
 type realtimeInputRound struct {
 	reader controlplane.RealtimeChannelsHashReader
 	prefix string
-	// admission is the realtime input gate the round is read with (readyWorkersGate.realtimeInput); nil admits
-	// nothing.
+	// admission is the realtime input gate the round is read with (readyWorkersGate.realtimeInput); nil is no
+	// worker known, and each item stays as it was published.
 	admission func(context.Context) controlplane.RealtimeInputAdmission
 	// observe hears each read's outcome and each record's it refused (controlplane.RealtimeChannelReadResults); nil
 	// hears nothing.
@@ -173,7 +173,8 @@ func (round *realtimeInputRound) read(ctx context.Context) controlplane.Realtime
 		_ = round.acks(ctx)
 	}
 	input := controlplane.RealtimeInput{Admission: admission, Channels: channels, SeriesPlans: readings, Pieces: pieces}
-	if admission.Admitted && round.salt != nil {
+	// A group split by salt is kept so while no worker is known, and its table's switchovers still send it back.
+	if (admission.Admitted || !admission.Known) && round.salt != nil {
 		input.Salt = round.salt(ctx, channels)
 	}
 	if round.now != nil {

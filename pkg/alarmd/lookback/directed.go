@@ -618,8 +618,12 @@ func (sink *keptSink) kept(spec execution.PhysicalQuerySpec, completion executio
 func (engine *Engine) slotRereadTimeout(slot *directedSlot) time.Duration {
 	engine.mu.Lock()
 	slices := max(len(slot.queries), 1)
+	var facts execution.QueryPlanFacts
+	if len(slot.queries) > 0 {
+		facts = slot.queries[0].spec.PlanFacts
+	}
 	engine.mu.Unlock()
-	return engine.rereadTimeout(slot.queryGroup) * time.Duration(slices)
+	return engine.rereadTimeout(slot.queryGroup, facts) * time.Duration(slices)
 }
 
 // rereadSlices reads every captured first read of a Slot's one physical

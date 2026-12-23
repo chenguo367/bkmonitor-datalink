@@ -685,6 +685,9 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 		attributes = append(attributes, slog.String("answer_truncation", "terms_cut_suspected"),
 			slog.String("truncation_source", cut.Source), slog.String("truncation_dimension", cut.Dimension))
 	}
+	if parts := observation.QueryParts; len(parts) > 0 {
+		attributes = append(attributes, slog.Any("query_parts", parts))
+	}
 	// The points the answers' normalization let go, by reason.
 	if dropped := observation.QueryPointsDropped; dropped != nil {
 		attributes = append(attributes, slog.Any("points_dropped", dropped))

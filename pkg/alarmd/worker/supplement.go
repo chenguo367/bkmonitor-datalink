@@ -623,6 +623,9 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 			accepted, acceptedBytes = kept, keptBytes
 			held.settle(acceptedBytes)
 		} else {
+			if outputCutShort(err) {
+				coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
+			}
 			_, deferred := outputDeferralReason(err)
 			_, refused := outputRejectionReason(err)
 			if !deferred && !refused && !isRetryableOutputDependency(err) {
@@ -646,6 +649,7 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	rejectedApply, err := coordinator.applyState(ctx, request.Operation, request.Contract, request.OwnerFence,
 		request.ContentScope, retention, horizon, accepted, acceptedBytes)
 	if err != nil {
+		coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
 		return err
 	}
 	for _, mutation := range accepted {

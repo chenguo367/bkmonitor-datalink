@@ -27,9 +27,11 @@ import (
 
 	"github.com/go-redis/redis/v8"
 
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/controlplane"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/internal/racedetector"
 	enginekafka "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/kafka"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -46,21 +48,48 @@ type slicedOutage struct {
 	slices int
 }
 
+// slicedOutageSeries are read in five slices in a pool of slicedOutagePool, and
+// so few that a slice's read, which may wait for the slice before it to be
+// judged, takes a fraction of execution.MissedReadMost on any host. A smaller
+// pool has no room for the lost rounds beside the round, and in a larger one
+// the Query Group is read whole.
+const (
+	slicedOutageSeries = 1_500
+	slicedOutagePool   = 8 << 20
+)
+
 // runSlicedOutage runs the Slots 0 to end of a Query Group read in slices,
 // one series of ten over its threshold throughout, the service down for the
 // Slots first to last.
+//
+// It is evaluated every minute, and every ten under the race detector: whether
+// the lost rounds fit in what is left of a round is told by what its slices
+// took, which there is more than a minute leaves.
 func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	t.Helper()
+	period := int64(60)
+	if racedetector.Enabled {
+		period = 600
+	}
+	var strategy map[string]any
+	if err := json.Unmarshal(largeGroupStrategy(t), &strategy); err != nil {
+		t.Fatal(err)
+	}
+	strategy["items"].([]any)[0].(map[string]any)["query_configs"].([]any)[0].(map[string]any)["agg_interval"] = period
+	strategyJSON, err := json.Marshal(strategy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	address, redisClient := startPhaseTwoRedis(t)
 	ctx := context.Background()
 	if err := redisClient.Set(ctx, "alarm-config.strategy_ids", `[1001]`, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := redisClient.Set(ctx, "alarm-config.strategy_1001", largeGroupStrategy(t), 0).Err(); err != nil {
+	if err := redisClient.Set(ctx, "alarm-config.strategy_1001", strategyJSON, 0).Err(); err != nil {
 		t.Fatal(err)
 	}
 	base := time.Now().Unix() + 3600
-	base -= base % 60
+	base -= base % period
 	var clock atomic.Int64
 	clock.Store(base * 1000)
 
@@ -68,8 +97,9 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	var run slicedOutage
 	var ended = map[int64]string{}
 	var down atomic.Bool
-	// Past a slice's series (worker sliceSeries, 87,000).
-	answers := windowMeasureAnswers{series: 90_000}
+	// The slices are cut by the last character of a series' name: the ones
+	// over the threshold end in each.
+	answers := windowMeasureAnswers{series: slicedOutageSeries, step: period, value: func(index int, at int64) string { return windowMeasureValue(index/10, at) }}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, err := io.ReadAll(request.Body)
 		var payload struct {
@@ -82,8 +112,9 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 		}
 		start, _ := strconv.ParseInt(payload.StartTime, 10, 64)
 		until, _ := strconv.ParseInt(payload.EndTime, 10, 64)
-		slotOf := func(minute int64) int64 { return (minute + 60 - base) / 60 }
-		asked := outageQuery{first: slotOf((start + 59) / 60 * 60), last: slotOf((askedWindowEnd(until, false) - 1) / 60 * 60), down: down.Load()}
+		slotOf := func(point int64) int64 { return (point + period - base) / period }
+		asked := outageQuery{first: slotOf((start + period - 1) / period * period),
+			last: slotOf((askedWindowEnd(until, false) - 1) / period * period), down: down.Load()}
 		if asked.first != asked.last {
 			mu.Lock()
 			run.late = append(run.late, asked)
@@ -100,6 +131,9 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 
 	cfg := largeGroupConfig(t, address, server.URL)
 	cfg.Redis.StatePrefix = "alarmd-sliced-outage"
+	cfg.PhaseTwo.Coordinator.MaxRetainedBytes = slicedOutagePool
+	week := config.Duration(7 * 24 * time.Hour)
+	cfg.PhaseTwo.Worker.RegistrationTTL, cfg.PhaseTwo.Ownership.ControlLeaderTTL, cfg.PhaseTwo.Ownership.LeaseTTL = week, week, week
 	sink := &recordingPhaseTwoEventSink{}
 	bundle, err := openProductionPhaseTwoBundleWithDependencies(
 		ctx, cfg, metric.NewRecorder(metric.BuildInfo{}), observability.Discard(observability.ComponentRuntime), newPhaseTwoApplicationHealth(),
@@ -117,7 +151,7 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 				if observation.Stage != observability.StageSlotCompleted || observation.Result == "retrying" {
 					return
 				}
-				ended[(observation.Trace.EvaluationTime-base)/60] = observation.SlotCompletionKind + "/" + string(observation.ReasonCode)
+				ended[(observation.Trace.EvaluationTime-base)/period] = observation.SlotCompletionKind + "/" + string(observation.ReasonCode)
 				if usage := observation.SlotBudgetUsage; usage != nil {
 					run.slices = max(run.slices, int(usage.InputSlices))
 				}
@@ -151,7 +185,7 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	for slot := int64(0); slot <= end; slot++ {
 		down.Store(slot >= first && slot <= last)
 		runner := settledRunner(t, bundle, groups[0])
-		at, next := firstRoundAtMillis(cfg, groups[0], base+slot*60, 60), firstRoundAtMillis(cfg, groups[0], base+slot*60+60, 60)
+		at, next := firstRoundAtMillis(cfg, groups[0], base+slot*period, period), firstRoundAtMillis(cfg, groups[0], base+(slot+1)*period, period)
 		for at = max(at, clock.Load()); at < next; at = max(clock.Load()+1000, runner.NextReadyAt().UnixMilli()+1) {
 			clock.Store(at)
 			if _, _, err := runner.RunOne(ctx); err != nil {
@@ -174,7 +208,7 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	defer sink.mu.Unlock()
 	run.alerts = map[[2]string]int{}
 	for _, event := range sink.events {
-		run.alerts[[2]string{strconv.FormatInt((event.EvaluationTime-base)/60, 10) + " " + event.EventKind, event.RecordRef.DimensionIdentityDigest}]++
+		run.alerts[[2]string{strconv.FormatInt((event.EvaluationTime-base)/period, 10) + " " + event.EventKind, event.RecordRef.DimensionIdentityDigest}]++
 	}
 	return run
 }
@@ -188,7 +222,7 @@ func TestTheRoundsOfAnOutageAreJudgedOnceInSlices(t *testing.T) {
 	const first, last, end = int64(5), int64(6), int64(8)
 	// Five points of five over the threshold alert: the series over it from
 	// Slot 0 on do at every Slot from the fifth.
-	const alerting, eachSlot = int64(4), 90_000 / 10
+	const alerting, eachSlot = int64(4), slicedOutageSeries / 10
 	run := runSlicedOutage(t, first, last, end)
 	if run.slices < 2 {
 		t.Fatalf("the Query Group was read in %d slices: the case tests nothing", run.slices)

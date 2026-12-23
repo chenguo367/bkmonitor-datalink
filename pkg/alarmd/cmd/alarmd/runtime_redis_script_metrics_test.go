@@ -42,6 +42,7 @@ func TestEveryScriptOfTheBinaryHasItsName(t *testing.T) {
 		"feed_lock_release",
 		"fleet_publish_summarized",
 		"list_push_trim_expire",
+		"open_alert_record_remove",
 		"ownership_acquire", "ownership_check_fence", "ownership_fence_clock_probe", "ownership_fenced_cas",
 		"ownership_fenced_hash", "ownership_publish_assignment", "ownership_publish_assignment_index",
 		"ownership_read_query_group_owner", "ownership_reclaim_assignment", "ownership_register_preferred_instance",

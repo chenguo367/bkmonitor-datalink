@@ -653,6 +653,9 @@ func (apply *slotApply) applyPlanState(
 			held.release()
 			return planOutputWithheld, nil
 		} else {
+			if outputCutShort(err) {
+				coordinator.observeOutputUnapplied(planCtx, request.Operation, accepted, eventsByState, withoutMessageByState, err)
+			}
 			if !isRetryableOutputDependency(err) {
 				return 0, err
 			}

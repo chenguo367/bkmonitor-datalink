@@ -6,9 +6,11 @@
 package metric
 
 import (
+	"slices"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
@@ -55,6 +57,19 @@ var ControlTierFunctions = []string{ControlTierLookbackPlanning}
 // grace -- its TTL plus the switch margin -- at the long end.
 var handoverDrainBuckets = []float64{0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 35, 60}
 
+// outputUnappliedReasons is output_unapplied_total's label values: every
+// refusal of the ownership store, and a Slot cancelled.
+func outputUnappliedReasons() []string {
+	return append(slices.Clone(ownership.RefusalReasons), string(observability.ReasonSlotCancelled))
+}
+
+// OutputUnapplied is output_unapplied_total now, over every reason.
+func (r *Recorder) OutputUnapplied() uint64 {
+	total := uint64(0)
+	eachSample(r.phaseTwo.handover.outputUnapplied, func(sample *dto.Metric) { total += uint64(sample.GetCounter().GetValue()) })
+	return total
+}
+
 func newHandoverMetrics() handoverMetrics {
 	metrics := handoverMetrics{
 		drains: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -78,14 +93,21 @@ func newHandoverMetrics() handoverMetrics {
 		}),
 		outputUnapplied: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "output_unapplied_total",
-			Help: "Slots whose events the broker acknowledged and whose State write the ownership store then refused, " +
-				"by the refusal: the Slot stops there, Progress does not move, and the next owner redoes it from " +
-				"Progress and sends the same events again (same event identities). Counted where the Slot holds both " +
-				"facts, once per Slot. A planned handover or stop that waits for the Slot keeps this at zero; what is " +
-				"left is a Slot that outlived its lease - a crash, a hung Slot, a drain deadline - and a lease lost to " +
-				"the store. ownership_refusals_total{site=\"state_apply\"} counts every refused State write, with or " +
-				"without events before it; this is the subset that sent something. Every refusal has a series at startup." +
-				" Reader: the release acceptance, from /metrics after each deploy.",
+			Help: "Slots that sent their events and stopped with their State not written: Progress does not move, and " +
+				"the next owner redoes the Slot from Progress and sends the same events again (same event identities). " +
+				"By why: the ownership store's refusal of the State write, the broker having acknowledged the events; or " +
+				"SLOT_CANCELLED, a Slot cancelled from above - a stop's drain deadline, its Query Group leaving - after " +
+				"the acknowledgement or while the events were on their way, when whether they landed is not known. " +
+				"Counted where the Slot holds both facts, once per Slot; the ends of series that stopped arriving are sent " +
+				"apart, one not acknowledged stays due, and none is counted here. A planned handover or stop that waits for the " +
+				"Slot keeps this at zero; what is left is a Slot that outlived its lease - a crash, a hung Slot, a drain " +
+				"deadline - and a lease lost to the store. ownership_refusals_total{site=\"state_apply\"} counts every " +
+				"refused State write, with or without events before it; the refusals here are the subset that sent " +
+				"something. Every value has a series at startup." +
+				" What a process counts while it stops comes after its last scrape: its stop record has the total" +
+				" (alarmd-cli lifecycle.get, output_unapplied), but for the Slots that had not returned when it was" +
+				" written (drain.unreturned)." +
+				" Reader: the release acceptance, from /metrics and the stop records after each deploy.",
 		}, []string{"refusal"}),
 		executionsHung: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "executions_hung_total",
@@ -115,9 +137,9 @@ func newHandoverMetrics() handoverMetrics {
 			"declined, stopping, or opened and never started) writes under the Query Group's fence before it " +
 			"releases the lease, and its next owner reads once it holds it. It carries what the lookback had of the " +
 			"Query Group - its Slots on the reread ladder and its series_late state - written wherever the process " +
-			"runs a lookback, and the recovery gate's record of the open alerts where that gate answers from its own " +
-			"record (recovery_gate_source{source=\"own\"}: without it the next owner holds every RECOVERY of an alert " +
-			"the previous one opened); where the gate answers from the link's copy, that part is empty. On the writer: " +
+			"runs a lookback, and, where the recovery gate answers from its own record " +
+			"(recovery_gate_source{source=\"own\"}), the open alerts, for a version that does not keep them in the " +
+			"runtime Redis (open_alert_record_total); where the gate answers from the link's copy, that part is empty. On the writer: " +
 			"written; empty (nothing to hand " +
 			"over, nothing written); write_failed (refused by the fence - the handover's grace ran out first - or " +
 			"Redis failed: the next owner does as before the ledger). On the reader, for each Query Group taken " +
@@ -129,8 +151,9 @@ func newHandoverMetrics() handoverMetrics {
 	metrics.ledgerOwn = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Subsystem: metricSubsystem, Name: "handover_ledger_open_alerts_total",
 		Help: "Open alerts the handover ledgers carried, by direction: exported (written for the next owner) and " +
-			"imported (taken from the previous one into the recovery gate's record; one the record already held " +
-			"from a later ABNORMAL is not counted). Both series exist from startup." +
+			"imported (taken from the previous one into the recovery gate's record, where the runtime Redis does not " +
+			"have them all: the previous owner ran a version before that record, or its last write failed; one the " +
+			"record already held from a later ABNORMAL is not counted). Both series exist from startup." +
 			" Reader: the release acceptance, from /metrics after each deploy.",
 	}, []string{"direction"})
 	metrics.leaseShort = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -164,7 +187,7 @@ func newHandoverMetrics() handoverMetrics {
 	for _, outcome := range handoverDrainOutcomes() {
 		metrics.drains.WithLabelValues(outcome)
 	}
-	for _, refusal := range ownership.RefusalReasons {
+	for _, refusal := range outputUnappliedReasons() {
 		metrics.outputUnapplied.WithLabelValues(refusal)
 	}
 	return metrics

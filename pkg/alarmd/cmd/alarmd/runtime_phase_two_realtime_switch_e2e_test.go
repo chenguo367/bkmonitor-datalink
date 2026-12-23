@@ -217,6 +217,8 @@ type realtimeSwitchSeries struct {
 	disks               bool
 	bkdb                bool
 	zone                bool
+	// everyRole has one process take every role, as a deployment of one Pod runs it: the Worker is the Control process.
+	everyRole bool
 	// configure changes the configuration both processes open with, nil for none.
 	configure func(full *realtimeSwitchFull, cfg *config.Config)
 	// opened is given the Worker before it starts, external its external dependencies before it opens.
@@ -311,8 +313,10 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 	if answers.configure != nil {
 		answers.configure(full, &cfg)
 	}
-	full.control = openSplitControlForFullPipeline(t, cfg, now, observability.NopObserver{}, uq.Client())
-	cfg.Roles = roles.Set{roles.Worker}
+	if !answers.everyRole {
+		full.control = openSplitControlForFullPipeline(t, cfg, now, observability.NopObserver{}, uq.Client())
+		cfg.Roles = roles.Set{roles.Worker}
+	}
 	cfg.PhaseTwo.RealtimeInput = config.RealtimeInputConfig{Clusters: map[string]*config.RealtimeClusterConfig{
 		switchCluster: {Brokers: []string{"192.0.2.20:9092"}, SASL: config.RealtimeSASLNone}}}
 	full.cfg = cfg
@@ -362,6 +366,9 @@ func openRealtimeSwitchFullOver(t *testing.T, applying bool, document []byte, an
 			t.Fatal(err)
 		}
 		full.worker = worker
+		if answers.everyRole {
+			full.control = worker
+		}
 		if answers.opened != nil {
 			answers.opened(worker)
 		}

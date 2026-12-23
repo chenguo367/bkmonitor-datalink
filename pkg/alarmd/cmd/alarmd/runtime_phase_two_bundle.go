@@ -41,6 +41,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/metric"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/newopens"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/openepisodes"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/ownership"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/realtimeruntime"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/redisfailure"
@@ -603,6 +604,12 @@ func openProductionPhaseTwoBundleAssembly(
 	if err != nil {
 		return nil, err
 	}
+	// A query for the highest series that the storage refuses for its samples
+	// is read in parts, beside the first on permits nobody is waiting for.
+	queryClient.WithParts(func() (accessuq.PartPermit, bool) {
+		permit, _ := flights.TryAcquireLookbackPermit()
+		return permit, permit != nil
+	}, recorder.RecordQueryInParts)
 	// A series is evaluated for a strategy only inside that strategy's
 	// monitoring target. The facts it is decided on come from the platform's
 	// CMDB host cache, on the database this client already uses.
@@ -667,7 +674,7 @@ func openProductionPhaseTwoBundleAssembly(
 	lookbackEngine, lookbackState, err := buildLookback(queryClient.Recheck, flights, lookbackOwner, logger,
 		external.Now, observationAdmit(observationMemory, memoryline.ConsumerLookback), func(options *lookback.Options) {
 			external.lookbackRounds(options)
-			options.Respec = respec
+			options.Respec, options.LeastForLater = respec, queryClient.LeastForLater
 			options.ShapeKnown = lookbackShapeKnown(lookbackOwner)
 		}, readHolds)
 	if err != nil {
@@ -675,7 +682,7 @@ func openProductionPhaseTwoBundleAssembly(
 	}
 	decisions.engine.Store(lookbackEngine)
 	historyKeeper, err := newHistoryKeeper(redisForCaller(runtimeClient, redisfailure.CallerHistoryStore), cfg.Redis.StatePrefix,
-		queryClient.Recheck, flights, lookbackEngine, external.Now, recorder)
+		queryClient.Recheck, queryClient.LeastForLater, flights, lookbackEngine, external.Now, recorder)
 	if err != nil {
 		return nil, err
 	}
@@ -861,30 +868,39 @@ func openProductionPhaseTwoBundleAssembly(
 		return nil, err
 	}
 	recorder.SetActiveCopySource(openAlertCopy.Stats)
-	// Without the link the gate answers from the alerts this process opened,
-	// as before the link copy existed (activecopy.Own).
+	// Without the link the gate answers from the record of the alerts alarmd
+	// opened, kept in the runtime Redis (activecopy.Own).
 	var ownOpens *activecopy.Own
 	gate := activecopy.GateCopy
 	if openAlertCopy == nil {
-		ownOpens, gate = activecopy.NewOwn(external.Now), activecopy.GateOwn
+		ownStore, err := activecopy.NewOwnStore(redisForCaller(runtimeClient, redisfailure.CallerOpenAlertRecord), cfg.Redis.StatePrefix)
+		if err != nil {
+			return nil, err
+		}
+		ownOpens, gate = activecopy.NewOwn(ownStore, external.Now), activecopy.GateOwn
+		recorder.SetOwnOpenAlertsSource(ownOpens.Stats)
 	}
-	// Said at startup, by name: on Own an alert another process opened is not
-	// seen here, and its RECOVERY is held - what a handover leaves, which
-	// a deployment reading this knows to look for.
+	// Said at startup, by name: on Own an alert is seen only as long as its
+	// record is.
 	recorder.SetRecoveryGate(gate)
 	logger.InfoEvent(observability.StageStartup, observability.ResultSuccess, 0, slog.String("recovery_gate", gate))
 	// What own holds and what the lookback had go with each Query Group this
-	// process lets go of, to its next owner (014 B4 H5, H1); the link's copy
-	// is the link's.
+	// process lets go of, to its next owner (014 B4 H5, H1), own's record by
+	// Redis (019) and for this version in the ledger too; the link's copy is
+	// the link's.
 	handoverLedger := newProductionHandoverLedger(ownershipStore, ownOpens, lookbackEngine, external.Now, recorder.RecordHandoverLedger)
-	var writeHandoverLedger func(context.Context, execution.QueryGroupIdentity)
 	var holdLookbackHandover func(execution.QueryGroupIdentity, *lookback.Handover)
 	if handoverLedger != nil {
-		writeHandoverLedger, holdLookbackHandover = handoverLedger.handOver, handoverLedger.holdLookback
+		holdLookbackHandover = handoverLedger.holdLookback
 	}
 	episodeWriter, err := newEpisodeWriter(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)
 	if err != nil {
 		return nil, err
+	}
+	// The next owner reads the record of open alerts as well as the ledger.
+	writeHandoverLedger := func(ctx context.Context, qg execution.QueryGroupIdentity) {
+		episodeWriter.Flush(ctx)
+		handoverLedger.handOver(ctx, qg)
 	}
 	episodeGate, err := newEpisodeGate(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)
 	if err != nil {
@@ -1417,7 +1433,7 @@ func openProductionPhaseTwoBundleAssembly(
 		FleetAPI: fleetAPI, PublicSurfaceRestricted: publicRestricted,
 		NoDataCloseAPI:        noDataCloseAPIOf(core.NoDataCloses, external.Now),
 		DropStateCache:        executionStore.DropStateCacheQueryGroup,
-		ForgetOpenAlertMisses: forgetOpenAlertMissesOf(openAlertCopy, fleetTracker.StrategiesFor),
+		ForgetOpenAlertMisses: forgetOpenAlertMissesOf(openAlertCopy, episodeGate, fleetTracker.StrategiesFor),
 		// The State cache's budget follows what the held Query Groups read
 		// a round (014 next9 1), and the cache gives back what the soft
 		// limit is passed by (014 next7 3.4).
@@ -1632,6 +1648,7 @@ func openProductionPhaseTwoBundleAssembly(
 		readEarly: lookbackReadEarly(lookbackEngine, readHolds), lateSeries: lookbackLateSeries(lookbackEngine, readHolds),
 		lookbackLate: lookbackLateRungs(lookbackEngine), lookbackUncovered: lookbackUncovered(lookbackEngine),
 		historyStore: historyStoreFacts(historyKeeper),
+		queryParts:   queryPartsFacts(queryClient.PartsReadings),
 		seriesPlans:  realtime.seriesPlans,
 		readHolds:    readHolds.fleetFacts,
 		holdOf:       readHolds.holdOf, onOverdue: overdueEpisodeObserver(logger, recorder),
@@ -1979,8 +1996,9 @@ func maxDuration(values ...time.Duration) time.Duration {
 // activeCopyFactsSource is what this replica publishes about its copy.
 // forgetOpenAlertMissesOf lets go of copy's misses for the strategies a
 // Query Group's rounds named here (strategiesFor), when this process lets
-// it go; nil without a copy.
-func forgetOpenAlertMissesOf(copy *activecopy.Copy, strategiesFor func(string) []fleet.StrategyRef) func(execution.QueryGroupIdentity) {
+// it go, and has the record of what is open of them (episodes) read again
+// should it come back; nil without a copy.
+func forgetOpenAlertMissesOf(copy *activecopy.Copy, episodes *openepisodes.Gate, strategiesFor func(string) []fleet.StrategyRef) func(execution.QueryGroupIdentity) {
 	if copy == nil || strategiesFor == nil {
 		return nil
 	}
@@ -1991,6 +2009,7 @@ func forgetOpenAlertMissesOf(copy *activecopy.Copy, strategiesFor func(string) [
 			ids = append(ids, strategy.StrategyID)
 		}
 		copy.ForgetMisses(ids)
+		episodes.LetGo(string(queryGroup))
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -566,6 +567,91 @@ func TestEachPlanOfAGroupTakesItsOwnPointsFromTheAggregatePath(t *testing.T) {
 	}
 	if got := records(5); got != 3 {
 		t.Fatalf("records %d through the stall, want three: a and b of Plan 7, c of Plan 8", got)
+	}
+}
+
+// twoMetrics is a group of two Plans, 7 of cpu_usage and 8 of mem_usage of the same table, its topic read as progress
+// says and the query service holding held of each period: a host's points of the two are of one second, as one row
+// writes them. judge reads the k-th period and returns each metric's records by host - Plan 8's values are the odd ones -
+// and its first query's completion.
+type twoMetrics struct {
+	t        *testing.T
+	r        *rig
+	buckets  *realtimeperiod.PeriodBuckets
+	progress *topicProgress
+	held     map[string]map[string]float64
+}
+
+func newTwoMetrics(t *testing.T) *twoMetrics {
+	t.Helper()
+	group := &twoMetrics{t: t, progress: &topicProgress{known: true}}
+	plan := func(strategyID, metric string) realtimeperiod.HeldPlan {
+		held := heldPlan(t, strategyID, metric)
+		held.Compiled = realtimePlanOf(t, strategyID, metric, nil)
+		return held
+	}
+	group.buckets = heldBuckets(t, 0, 1<<20, plan("7", "cpu_usage"), plan("8", "mem_usage"))
+	group.r = newRig(t, group.buckets, group.progress, realtimeperiod.SourceConfig{VMReader: &vmReader{
+		answer: func(_ int, start int64) (realtimeperiod.VMRead, error) {
+			return realtimeperiod.VMRead{Points: append(valuesAt("cpu_usage", group.held["cpu_usage"], start, 30),
+				valuesAt("mem_usage", group.held["mem_usage"], start, 30)...), Complete: true}, nil
+		}}}, "7", "8")
+	return group
+}
+
+func valuesAt(metric string, values map[string]float64, start, offset int64) []realtimeinput.Point {
+	points := hostsAt(values, start, offset)
+	for index := range points {
+		points[index].Metric = metric
+	}
+	return points
+}
+
+func (group *twoMetrics) judge(k int64) (cpu, mem map[string]string, query execution.PhysicalQueryCompletion) {
+	group.t.Helper()
+	now := startOf(k) + 91
+	for attempt := 0; attempt < 40; attempt++ {
+		completion, consumer, err := group.r.read(slotOf(k), now)
+		var deferred interface{ ReadinessReadyAt() time.Time }
+		if errors.As(err, &deferred) && deferred.ReadinessReadyAt().Unix() > now {
+			now = deferred.ReadinessReadyAt().Unix()
+			continue
+		}
+		if err != nil {
+			group.t.Fatalf("period %d at %d: %v", k, now, err)
+		}
+		cpu, mem = map[string]string{}, map[string]string{}
+		for _, batch := range consumer.batches {
+			for _, record := range batch.Dataset.Records() {
+				value, into := string(record.Values["value"]), cpu
+				if strings.HasSuffix(value, "1") {
+					into = mem
+				}
+				into[string(record.Dimensions["host"])] = value
+			}
+		}
+		return cpu, mem, completion.PhysicalQueries[0]
+	}
+	group.t.Fatalf("period %d is still deferred", k)
+	return nil, nil, execution.PhysicalQueryCompletion{}
+}
+
+// Two Plans of one group, of two metrics of its table, their hosts the same: through a stall each is judged on all the
+// aggregate path holds of its metric - a host's point of one is no repeat of its point of the other, of the same second
+// though they are.
+func TestEachMetricOfAGroupIsJudgedOnTheAggregatePath(t *testing.T) {
+	group := newTwoMetrics(t)
+	group.held = map[string]map[string]float64{"cpu_usage": {"a": 40, "b": 95}, "mem_usage": {"a": 91, "b": 41}}
+	group.progress.partitions = map[int32]realtimeinput.PartitionProgress{0: idle(time.Unix(periodStart, 0))}
+	for k := int64(0); k < 6; k++ {
+		if k < 5 {
+			add(t, group.buckets, planOf("7"), valuesAt("cpu_usage", group.held["cpu_usage"], startOf(k), 10)...)
+			add(t, group.buckets, planOf("8"), valuesAt("mem_usage", group.held["mem_usage"], startOf(k), 10)...)
+		}
+		cpu, mem, _ := group.judge(k)
+		if wantCPU, wantMem := (map[string]string{`"a"`: "40", `"b"`: "95"}), (map[string]string{`"a"`: "91", `"b"`: "41"}); !reflect.DeepEqual(cpu, wantCPU) || !reflect.DeepEqual(mem, wantMem) {
+			t.Fatalf("period %d: cpu %v, mem %v, want %v and %v", k, cpu, mem, wantCPU, wantMem)
+		}
 	}
 }
 

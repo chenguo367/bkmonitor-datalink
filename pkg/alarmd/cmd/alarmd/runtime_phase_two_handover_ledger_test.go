@@ -40,16 +40,16 @@ func (worker *workerOfTwo) eventsOfKind(slot execution.EvaluationTime, strategy,
 	return count
 }
 
-// On a deployment whose recovery gate answers from the alerts the process
-// opened (no link), an alert the last owner of a Query Group opened is ended
-// by the next one: the Query Group moved to worker-b while its alert was
-// open, its next Slot under the threshold writes the RECOVERY, which the gate
-// would hold for good had worker-a not handed its record over. Moved back to
-// worker-a with an alert worker-b opened, the same: a process that let the
-// Query Group go and holds it again reads the ledger as any next owner does.
-func TestAnAlertTheLastOwnerOpenedIsEndedByTheNextOwnerAfterAHandover(t *testing.T) {
-	// No link, the consumer's own protocol: the recovery gate answers from
-	// the alerts this process opened.
+// noLinkFixture is the two workers of a deployment without the link, on the
+// consumer's own protocol: the recovery gate answers from the alerts alarmd
+// opened. value is what strategy 1001's series carries from its next Slot on.
+type noLinkFixture struct {
+	*twoWorkerFixture
+	t *testing.T
+}
+
+func startNoLinkFixture(t *testing.T) *noLinkFixture {
+	t.Helper()
 	fixture := startTwoWorkerFixtureWith(t, func(cfg *config.Config) {
 		cfg.PhaseTwo.Linkd = config.LinkdConfig{}
 		cfg.PhaseTwo.Output.Protocol = config.OutputProtocolNative
@@ -72,83 +72,99 @@ func TestAnAlertTheLastOwnerOpenedIsEndedByTheNextOwnerAfterAHandover(t *testing
 			strategy["strategy_revision"] = 7
 		})})
 	}, 1)
-	queryGroup := fixture.queryGroup
-	a, b := fixture.a, fixture.b
-	for _, worker := range []*workerOfTwo{a, b} {
+	for _, worker := range []*workerOfTwo{fixture.a, fixture.b} {
 		if got := worker.cacheReading(t, "alarmd_recovery_gate_source", "source", activecopy.GateOwn); got != 1 {
 			t.Fatalf("%s's recovery gate answers from own = %v, want 1: the case is about a deployment without the link", worker.id, got)
 		}
 	}
+	return &noLinkFixture{twoWorkerFixture: fixture, t: t}
+}
+
+// openOn runs the Query Group's Slots on the worker over the threshold from
+// slot on until one writes its ABNORMAL, and returns that Slot.
+func (fixture *noLinkFixture) openOn(worker *workerOfTwo, slot execution.EvaluationTime) execution.EvaluationTime {
+	fixture.t.Helper()
+	fixture.value.Store(aboveThreshold)
+	for last := slot + 300; slot <= last; slot += 60 {
+		fixture.runUntilEnded(worker, fixture.queryGroup, slot)
+		if worker.eventsOfKind(slot, "1001", contract.TriggerEventAbnormal) > 0 {
+			return slot
+		}
+	}
+	fixture.t.Fatalf("%s wrote no ABNORMAL of strategy 1001 by Slot %d; endings %v", worker.id, slot, worker.slotEndings(fixture.queryGroup))
+	return 0
+}
+
+// endOn runs them under the threshold until one writes its RECOVERY, and
+// fails once the gate holds one.
+func (fixture *noLinkFixture) endOn(worker *workerOfTwo, slot execution.EvaluationTime) execution.EvaluationTime {
+	fixture.t.Helper()
+	held := func() float64 {
+		return worker.cacheReading(fixture.t, "alarmd_trigger_open_alert_gate_total", "outcome", "held_no_open_alert")
+	}
+	fixture.value.Store(belowThreshold)
+	before := held()
+	for last := slot + 300; slot <= last; slot += 60 {
+		fixture.runUntilEnded(worker, fixture.queryGroup, slot)
+		if worker.eventsOfKind(slot, "1001", contract.TriggerEventRecovery) > 0 {
+			return slot
+		}
+		if got := held(); got != before {
+			fixture.t.Fatalf("%s's recovery gate held %v RECOVERYs by Slot %d: it does not know the alert the last owner opened",
+				worker.id, got-before, slot)
+		}
+	}
+	fixture.t.Fatalf("%s wrote no RECOVERY of strategy 1001 by Slot %d; endings %v", worker.id, slot, worker.slotEndings(fixture.queryGroup))
+	return 0
+}
+
+func (fixture *noLinkFixture) move(to, from *workerOfTwo) {
+	fixture.t.Helper()
+	fixture.placement.pin(to.id, fixture.queryGroup)
+	fixture.reconcile("the move to "+to.id, func() bool {
+		return !from.holds()[fixture.queryGroup] && to.holds()[fixture.queryGroup] && settledRunner(fixture.t, to.bundle, fixture.queryGroup) != nil
+	})
+}
+
+// On a deployment whose recovery gate answers from the alerts alarmd opened
+// (no link), an alert the last owner of a Query Group opened is ended by the
+// next one: the Query Group moved to worker-b while its alert was open, its
+// next Slot under the threshold writes the RECOVERY, which the gate would
+// hold for good had worker-a's record not reached worker-b. Moved back to
+// worker-a with an alert worker-b opened, the same: a process that let the
+// Query Group go and holds it again reads the record as any next owner does.
+// The alerts go by Redis; the ledger carries them for a version before, and
+// this one takes none from it.
+func TestAnAlertTheLastOwnerOpenedIsEndedByTheNextOwnerAfterAHandover(t *testing.T) {
+	fixture := startNoLinkFixture(t)
+	a, b := fixture.a, fixture.b
 	ledger := func(worker *workerOfTwo, result string) float64 {
 		return worker.cacheReading(t, "alarmd_handover_ledger_total", "result", result)
 	}
 	carried := func(worker *workerOfTwo, direction string) float64 {
 		return worker.cacheReading(t, "alarmd_handover_ledger_open_alerts_total", "direction", direction)
 	}
-	held := func(worker *workerOfTwo) float64 {
-		return worker.cacheReading(t, "alarmd_trigger_open_alert_gate_total", "outcome", "held_no_open_alert")
-	}
 
-	// openOn runs the Query Group's Slots on the worker over the threshold
-	// until one writes its ABNORMAL, from slot on; endOn runs them under it
-	// until one writes its RECOVERY, and says whether one did before the
-	// gate held one.
-	openOn := func(worker *workerOfTwo, slot execution.EvaluationTime) execution.EvaluationTime {
-		t.Helper()
-		fixture.value.Store(aboveThreshold)
-		for last := slot + 300; slot <= last; slot += 60 {
-			fixture.runUntilEnded(worker, queryGroup, slot)
-			if worker.eventsOfKind(slot, "1001", contract.TriggerEventAbnormal) > 0 {
-				return slot
-			}
-		}
-		t.Fatalf("%s wrote no ABNORMAL of strategy 1001 by Slot %d; endings %v", worker.id, slot, worker.slotEndings(queryGroup))
-		return 0
-	}
-	endOn := func(worker *workerOfTwo, slot execution.EvaluationTime) execution.EvaluationTime {
-		t.Helper()
-		fixture.value.Store(belowThreshold)
-		before := held(worker)
-		for last := slot + 300; slot <= last; slot += 60 {
-			fixture.runUntilEnded(worker, queryGroup, slot)
-			if worker.eventsOfKind(slot, "1001", contract.TriggerEventRecovery) > 0 {
-				return slot
-			}
-			if got := held(worker); got != before {
-				t.Fatalf("%s's recovery gate held %v RECOVERYs by Slot %d: the alert the last owner opened was not handed over",
-					worker.id, got-before, slot)
-			}
-		}
-		t.Fatalf("%s wrote no RECOVERY of strategy 1001 by Slot %d; endings %v", worker.id, slot, worker.slotEndings(queryGroup))
-		return 0
-	}
-	move := func(to, from *workerOfTwo) {
-		t.Helper()
-		fixture.placement.pin(to.id, queryGroup)
-		fixture.reconcile("the move to "+to.id, func() bool {
-			return !from.holds()[queryGroup] && to.holds()[queryGroup] && settledRunner(t, to.bundle, queryGroup) != nil
-		})
-	}
-
-	opened := openOn(a, execution.EvaluationTime(fixture.base+60))
-	move(b, a)
+	opened := fixture.openOn(a, execution.EvaluationTime(fixture.base+60))
+	agedOpenAlertRecords(t, fixture.redisClient)
+	fixture.move(b, a)
 	if ledger(a, observability.HandoverLedgerWritten) != 1 || carried(a, "exported") != 1 {
 		t.Fatalf("worker-a let the Query Group go with %v ledgers written carrying %v open alerts, want one carrying its alert",
 			ledger(a, observability.HandoverLedgerWritten), carried(a, "exported"))
 	}
-	if ledger(b, observability.HandoverLedgerLoaded) != 1 || carried(b, "imported") != 1 {
-		t.Fatalf("worker-b took the Query Group over with %v ledgers loaded carrying %v open alerts, want worker-a's with its alert",
+	if ledger(b, observability.HandoverLedgerLoaded) != 1 || carried(b, "imported") != 0 {
+		t.Fatalf("worker-b took the Query Group over with %v ledgers loaded and %v open alerts taken from them, want worker-a's and none",
 			ledger(b, observability.HandoverLedgerLoaded), carried(b, "imported"))
 	}
-	ended := endOn(b, opened+60)
+	ended := fixture.endOn(b, opened+60)
 
-	reopened := openOn(b, ended+60)
-	move(a, b)
+	reopened := fixture.openOn(b, ended+60)
+	fixture.move(a, b)
 	if ledger(b, observability.HandoverLedgerWritten) != 1 || ledger(a, observability.HandoverLedgerLoaded) != 1 {
 		t.Fatalf("moved back: worker-b wrote %v ledgers and worker-a loaded %v, want one each",
 			ledger(b, observability.HandoverLedgerWritten), ledger(a, observability.HandoverLedgerLoaded))
 	}
-	endOn(a, reopened+60)
+	fixture.endOn(a, reopened+60)
 	for _, worker := range []*workerOfTwo{a, b} {
 		for _, result := range []string{observability.HandoverLedgerWriteFailed, observability.HandoverLedgerStale,
 			observability.HandoverLedgerUnreadable, observability.HandoverLedgerReadFailed} {
@@ -157,6 +173,24 @@ func TestAnAlertTheLastOwnerOpenedIsEndedByTheNextOwnerAfterAHandover(t *testing
 			}
 		}
 	}
+}
+
+// Killed with its alert open, worker-a hands nothing over: what a kill leaves
+// the next owner is the lease's next epoch and no ledger. The next owner ends
+// the alert all the same, from the record. Killed at any point of the Slot
+// that opened it: activecopy
+// TestTheNextOwnerKnowsTheAlertsOfOneThatWasKilled.
+func TestAnAlertIsEndedByTheNextOwnerAfterTheLastOneWasKilled(t *testing.T) {
+	fixture := startNoLinkFixture(t)
+	a, b := fixture.a, fixture.b
+	opened := fixture.openOn(a, execution.EvaluationTime(fixture.base+60))
+	agedOpenAlertRecords(t, fixture.redisClient)
+	a.bundle.dependencies.WriteHandoverLedger = nil
+	fixture.move(b, a)
+	if got := b.cacheReading(t, "alarmd_handover_ledger_total", "result", observability.HandoverLedgerLoaded); got != 0 {
+		t.Fatalf("worker-b loaded %v ledgers of worker-a's, want none: the case is about an owner that left none", got)
+	}
+	fixture.endOn(b, opened+60)
 }
 
 // ledgerFakeStore is the ownership store as the ledger uses it: the value
@@ -245,6 +279,22 @@ const (
 	ledgerAlertB = "fedcba9876543210fedcba9876543210"
 )
 
+// startLedgerRedis is the Redis the records of a case's processes are kept in.
+func startLedgerRedis(t *testing.T) *redis.Client {
+	t.Helper()
+	_, client := startPhaseTwoRedis(t)
+	return client
+}
+
+func ledgerOwn(t *testing.T, client *redis.Client, now func() time.Time) *activecopy.Own {
+	t.Helper()
+	store, err := activecopy.NewOwnStore(client, "alarmd:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return activecopy.NewOwn(store, now)
+}
+
 // A ledger is taken only from the owner just before this one: written under
 // epoch 4 and read at 5, its alert joins the record and passes; read at 6 -
 // an owner at 5 left none - it is stale and taken from nobody. A Query Group
@@ -254,19 +304,13 @@ const (
 func TestALedgerIsTakenOnlyFromTheOwnerJustBeforeThisOne(t *testing.T) {
 	now := func() time.Time { return time.Unix(1_788_000_000, 0) }
 	store := &ledgerFakeStore{values: map[execution.QueryGroupIdentity][]byte{}}
-	previous, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
-	writer := newProductionHandoverLedger(store, previous, nil, now, counts.record)
-	writer.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-a", 4))
-	writer.notePlans("query-group-1", []activecopy.StrategyKey{{TenantID: "system", StrategyID: "1001"}})
-	previous.Acknowledged([]contract.TriggerEventV1{acknowledgedAbnormal("1001", ledgerAlertA), acknowledgedAbnormal("2002", ledgerAlertB)})
-	writer.handOver(context.Background(), "query-group-1")
-	if counts.results[observability.HandoverLedgerWritten] != 1 || counts.exported != 1 ||
-		!reflect.DeepEqual(store.fences, []execution.OwnerFence{{QueryGroup: "query-group-1", OwnerID: "worker-a", OwnerEpoch: 4, LeaseToken: "token"}}) {
-		t.Fatalf("handed over: %+v under %v, want one ledger of strategy 1001's alert alone, under epoch 4", counts, store.fences)
-	}
+	// As the version before 019 wrote it.
+	store.values["query-group-1"] = []byte(`{"version":1,"owner_epoch":4,"written_at_ms":1788000000000,"own":[` +
+		`{"t":"system","s":"1001","f":"` + ledgerAlertA + `","l":1788000000000,"i":1,"p":1}]}`)
+	redisOf := startLedgerRedis(t)
 
 	take := func(epoch uint64) (*activecopy.Own, *ledgerCounts) {
-		own, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
+		own, counts := ledgerOwn(t, redisOf, now), &ledgerCounts{results: map[string]int{}}
 		reader := newProductionHandoverLedger(store, own, nil, now, counts.record)
 		reader.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-b", epoch))
 		reader.load(context.Background(), []execution.QueryGroupIdentity{"query-group-1"})
@@ -276,13 +320,13 @@ func TestALedgerIsTakenOnlyFromTheOwnerJustBeforeThisOne(t *testing.T) {
 		!own.Contains("system", "1001", ledgerAlertA) || own.Contains("system", "2002", ledgerAlertB) {
 		t.Fatalf("read at epoch 5: %+v, want the alert of strategy 1001 taken and passing", counts)
 	}
-	if own, counts := take(6); counts.results[observability.HandoverLedgerStale] != 1 || own.Known() != 0 {
-		t.Fatalf("read at epoch 6: %+v and %d alerts taken, want it stale and nothing taken", counts, own.Known())
+	if own, counts := take(6); counts.results[observability.HandoverLedgerStale] != 1 || own.Stats().Known != 0 {
+		t.Fatalf("read at epoch 6: %+v and %d alerts taken, want it stale and nothing taken", counts, own.Stats().Known)
 	}
 
 	// Rebuilt here: held at 5, released and acquired at 6. Read once at 5,
 	// not again at 6, nor again at 6.
-	own, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
+	own, counts := ledgerOwn(t, redisOf, now), &ledgerCounts{results: map[string]int{}}
 	reader := newProductionHandoverLedger(store, own, nil, now, counts.record)
 	first := ledgerSession(t, "query-group-1", "worker-b", 5)
 	reader.bind("query-group-1", first)
@@ -304,67 +348,108 @@ func TestALedgerIsTakenOnlyFromTheOwnerJustBeforeThisOne(t *testing.T) {
 		case "read_failed":
 			store.readErr = errors.New("redis unanswered")
 		}
-		if own, counts := take(5); !reflect.DeepEqual(counts.results, map[string]int{name: 1}) || own.Known() != 0 {
-			t.Fatalf("%s: %v and %d alerts taken, want it counted and nothing taken", name, counts.results, own.Known())
+		if own, counts := take(5); !reflect.DeepEqual(counts.results, map[string]int{name: 1}) || own.Stats().Known != 0 {
+			t.Fatalf("%s: %v and %d alerts taken, want it counted and nothing taken", name, counts.results, own.Stats().Known)
 		}
 	}
 }
 
 // What a process hands over is the alerts of the strategies the Query
-// Group's Slots evaluated here and of the ones its own ledger named - one
-// taken over and let go before a Slot ran hands on what it took - and
-// nothing when there is none: no write. A write that fails is counted and
-// nothing else; the next owner finds the ledger before it, stale.
+// Group's Slots evaluated here and of the ones its own ledger named, for a
+// version before 019 to read, rolled back to; one that finds them all in
+// Redis, as the ledger says, takes none from it. Nothing to hand over is no
+// write. A ledger that fails to be written is counted and nothing else: the
+// alerts are in Redis.
 func TestAProcessHandsOverWhatItTookAndCountsAWriteThatFailed(t *testing.T) {
 	now := func() time.Time { return time.Unix(1_788_000_000, 0) }
+	ctx := context.Background()
+	client := startLedgerRedis(t)
+	strategy := activecopy.StrategyKey{TenantID: "system", StrategyID: "1001"}
+	group := []execution.QueryGroupIdentity{"query-group-1"}
 	store := &ledgerFakeStore{values: map[execution.QueryGroupIdentity][]byte{}}
-	first := activecopy.NewOwn(now)
-	writer := newProductionHandoverLedger(store, first, nil, now, (&ledgerCounts{results: map[string]int{}}).record)
-	writer.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-a", 4))
-	writer.notePlans("query-group-1", []activecopy.StrategyKey{{TenantID: "system", StrategyID: "1001"}})
-	first.Acknowledged([]contract.TriggerEventV1{acknowledgedAbnormal("1001", ledgerAlertA)})
-	writer.handOver(context.Background(), "query-group-1")
+	at := func(worker string, epoch uint64, client *redis.Client) (*productionHandoverLedger, *activecopy.Own, *ledgerCounts) {
+		own, counts := ledgerOwn(t, client, now), &ledgerCounts{results: map[string]int{}}
+		ledger := newProductionHandoverLedger(store, own, nil, now, counts.record)
+		ledger.bind("query-group-1", ledgerSession(t, "query-group-1", worker, epoch))
+		return ledger, own, counts
+	}
+	written := func() handoverLedgerValue {
+		t.Helper()
+		var value handoverLedgerValue
+		if err := json.Unmarshal(store.values["query-group-1"], &value); err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
 
-	// Taken over at 5, let go before any Slot ran: what it took goes on.
-	second, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
-	passing := newProductionHandoverLedger(store, second, nil, now, counts.record)
-	passing.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-b", 5))
-	passing.load(context.Background(), []execution.QueryGroupIdentity{"query-group-1"})
-	passing.handOver(context.Background(), "query-group-1")
-	var written handoverLedgerValue
-	if err := json.Unmarshal(store.values["query-group-1"], &written); err != nil || written.OwnerEpoch != 5 ||
-		len(written.Own) != 1 || written.Own[0].Fingerprint != ledgerAlertA || counts.results[observability.HandoverLedgerWritten] != 1 {
-		t.Fatalf("let go before a Slot ran: wrote %+v (%v), counted %v, want the alert it took under epoch 5", written, err, counts.results)
+	writer, first, counts := at("worker-a", 4, client)
+	first.Load(ctx, "query-group-1", strategy)
+	writer.notePlans("query-group-1", []activecopy.StrategyKey{strategy})
+	first.Acknowledged([]contract.TriggerEventV1{acknowledgedAbnormal("1001", ledgerAlertA), acknowledgedAbnormal("2002", ledgerAlertB)})
+	writer.handOver(ctx, "query-group-1")
+	if value := written(); value.OwnerEpoch != 4 || len(value.Own) != 1 || value.Own[0].Fingerprint != ledgerAlertA || !value.OwnKept ||
+		counts.results[observability.HandoverLedgerWritten] != 1 || counts.exported != 1 ||
+		!reflect.DeepEqual(store.fences, []execution.OwnerFence{{QueryGroup: "query-group-1", OwnerID: "worker-a", OwnerEpoch: 4, LeaseToken: "token"}}) {
+		t.Fatalf("handed over %+v (%+v) under %v, want strategy 1001's alert alone, in Redis too, under epoch 4", value, counts, store.fences)
+	}
+	agedOpenAlertRecords(t, client)
+	reader, second, counts := at("worker-b", 5, client)
+	reader.load(ctx, group)
+	second.Load(ctx, "query-group-1", strategy)
+	if counts.results[observability.HandoverLedgerLoaded] != 1 || counts.imported != 0 || !second.Contains("system", "1001", ledgerAlertA) {
+		t.Fatalf("taken over: %+v, want the alert known from Redis and none imported", counts)
+	}
+
+	// Taken over from the version before and let go before any Slot ran: what
+	// was taken goes on, by the ledger as by Redis.
+	store.values["query-group-1"] = []byte(`{"version":1,"owner_epoch":5,"written_at_ms":1788000000000,"own":[` +
+		`{"t":"system","s":"1001","f":"` + ledgerAlertB + `","l":1788000000000,"i":1,"p":1}]}`)
+	passing, _, counts := at("worker-b", 6, client)
+	passing.load(ctx, group)
+	passing.handOver(ctx, "query-group-1")
+	if value := written(); value.OwnerEpoch != 6 || len(value.Own) != 1 || value.Own[0].Fingerprint != ledgerAlertB || !value.OwnKept || counts.imported != 1 {
+		t.Fatalf("let go before a Slot ran: wrote %+v, counted %+v, want the alert it took under epoch 6", value, counts)
+	}
+	_, next, _ := at("worker-c", 7, client)
+	next.Load(ctx, "query-group-1", strategy)
+	if !next.Contains("system", "1001", ledgerAlertB) {
+		t.Fatal("the alert taken over must be in Redis as the Query Group leaves")
+	}
+
+	// Redis did not take the alerts: the ledger says so, and the next owner
+	// has them from it.
+	unanswered := redis.NewClient(&redis.Options{Addr: "127.0.0.1:1", MaxRetries: -1})
+	t.Cleanup(func() { _ = unanswered.Close() })
+	stranded, lost, _ := at("worker-c", 7, unanswered)
+	lost.Load(ctx, "query-group-1", strategy)
+	stranded.notePlans("query-group-1", []activecopy.StrategyKey{strategy})
+	lost.Acknowledged([]contract.TriggerEventV1{acknowledgedAbnormal("1001", ledgerAlertA)})
+	stranded.handOver(ctx, "query-group-1")
+	if value := written(); value.OwnKept || len(value.Own) != 1 {
+		t.Fatalf("Redis unanswered: wrote %+v, want the alert and that Redis has it not", value)
+	}
+	rescuer, rescued, counts := at("worker-d", 8, client)
+	rescuer.load(ctx, group)
+	if counts.imported != 1 || !rescued.Contains("system", "1001", ledgerAlertA) {
+		t.Fatalf("after it: %+v, want the alert taken from the ledger", counts)
 	}
 
 	// Nothing to hand over: nothing written.
-	empty, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
-	nothing := newProductionHandoverLedger(store, empty, nil, now, counts.record)
-	nothing.bind("query-group-2", ledgerSession(t, "query-group-2", "worker-b", 2))
-	nothing.notePlans("query-group-2", []activecopy.StrategyKey{{TenantID: "system", StrategyID: "1001"}})
-	nothing.handOver(context.Background(), "query-group-2")
-	if _, wrote := store.values["query-group-2"]; wrote || !reflect.DeepEqual(counts.results, map[string]int{observability.HandoverLedgerEmpty: 1}) {
+	nothing, _, counts := at("worker-b", 2, client)
+	delete(store.values, "query-group-1")
+	nothing.handOver(ctx, "query-group-1")
+	if _, wrote := store.values["query-group-1"]; wrote || !reflect.DeepEqual(counts.results, map[string]int{observability.HandoverLedgerEmpty: 1}) {
 		t.Fatalf("nothing to hand over: wrote %v, counted %v, want nothing written and it counted empty", wrote, counts.results)
 	}
 
-	// A write refused: counted, and the next owner at 7 finds epoch 5's.
 	store.writeErr = ownership.ErrStaleFence
-	refused, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
-	failing := newProductionHandoverLedger(store, refused, nil, now, counts.record)
-	failing.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-c", 6))
-	failing.load(context.Background(), []execution.QueryGroupIdentity{"query-group-1"})
-	failing.handOver(context.Background(), "query-group-1")
-	if !reflect.DeepEqual(counts.results, map[string]int{observability.HandoverLedgerLoaded: 1, observability.HandoverLedgerWriteFailed: 1}) ||
-		counts.exported != 0 {
-		t.Fatalf("a refused write: counted %v and %d exported, want it loaded, the write failed and nothing exported", counts.results, counts.exported)
-	}
-	store.writeErr = nil
-	next, counts := activecopy.NewOwn(now), &ledgerCounts{results: map[string]int{}}
-	reader := newProductionHandoverLedger(store, next, nil, now, counts.record)
-	reader.bind("query-group-1", ledgerSession(t, "query-group-1", "worker-d", 7))
-	reader.load(context.Background(), []execution.QueryGroupIdentity{"query-group-1"})
-	if !reflect.DeepEqual(counts.results, map[string]int{observability.HandoverLedgerStale: 1}) || next.Known() != 0 {
-		t.Fatalf("after a refused write: counted %v and %d alerts taken, want the ledger before it stale", counts.results, next.Known())
+	failing, refused, counts := at("worker-c", 6, client)
+	refused.Load(ctx, "query-group-1", strategy)
+	failing.notePlans("query-group-1", []activecopy.StrategyKey{strategy})
+	refused.Acknowledged([]contract.TriggerEventV1{acknowledgedAbnormal("1001", ledgerAlertA)})
+	failing.handOver(ctx, "query-group-1")
+	if !reflect.DeepEqual(counts.results, map[string]int{observability.HandoverLedgerWriteFailed: 1}) || counts.exported != 0 {
+		t.Fatalf("a refused write: counted %v and %d exported, want the write failed and nothing exported", counts.results, counts.exported)
 	}
 }
 

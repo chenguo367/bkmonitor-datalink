@@ -369,6 +369,80 @@ func TestWhatIsHeldOfAStrategyGoneIsLetGoOf(t *testing.T) {
 	}
 }
 
+// What alarmd's record holds open of a strategy evaluated here for the first time answers its first question, and has
+// the link asked: the next is answered by the link, that it has the alert or that it has none. The record says nothing
+// of what this process or the link has said already.
+func TestTheRecordAnswersTheFirstQuestionAndTheLinkTheNext(t *testing.T) {
+	gate := newGateOverTime(t)
+	gate.copy.Track(24*time.Hour, gate.key)
+	gate.copy.Holds("t", "1", fp(3))
+	gate.copy.Pass(context.Background())
+	gate.copy.Recorded(gate.key, []string{fp(1), fp(2), fp(3)})
+	for alert, want := range map[string]bool{fp(1): true, fp(2): true, fp(3): false, fp(4): false} {
+		if got := gate.copy.Contains("t", "1", alert); got != want {
+			t.Errorf("first question about %s: passed %t, want %t", alert, got, want)
+		}
+	}
+	if answers := gate.copy.Stats().Answers; answers[AnswerRecorded] != 2 || answers[AnswerYoungMiss] != 1 {
+		t.Errorf("answers = %v, want two by the record and one by the link's miss", answers)
+	}
+	gate.pass(24 * time.Hour)
+	gate.copy.Track(24*time.Hour, gate.key)
+	if !gate.copy.Contains("t", "1", fp(1)) || gate.copy.Contains("t", "1", fp(2)) {
+		t.Fatal("the second question is not answered by the link: it has the first alert and not the second")
+	}
+	if held, _ := gate.copy.Known("t", "1", fp(1)); !held {
+		t.Fatal("the link's alert is not known open")
+	}
+}
+
+// The record says an alert is open that the link has closed since - someone closed it there by hand while no process
+// judged it: one RECOVERY of it is sent, which the link takes for an orphan and tells nobody of, and never another,
+// whether the link answers from then on or not.
+func TestAnAlertTheRecordHoldsAndTheLinkClosedIsRecoveredOnce(t *testing.T) {
+	for _, period := range []time.Duration{time.Minute, 10 * time.Minute, 24 * time.Hour} {
+		for _, down := range []bool{false, true} {
+			t.Run(fmt.Sprintf("every %s, link down %t", period, down), func(t *testing.T) {
+				gate := newGateOverTime(t)
+				gate.link.active = nil
+				if down {
+					gate.link.errs = slices.Repeat([]error{errors.New("search failed")}, 100_000)
+				}
+				gate.copy.Track(period, gate.key)
+				gate.copy.Recorded(gate.key, []string{fp(1)})
+				var sent []int
+				for round := 1; round <= 12; round++ {
+					gate.copy.Track(period, gate.key)
+					if gate.copy.Contains("t", "1", fp(1)) {
+						sent = append(sent, round)
+						gate.send(contract.TriggerEventRecovery)
+					}
+					gate.pass(period)
+				}
+				if fmt.Sprint(sent) != "[1]" {
+					t.Fatalf("sent in rounds %v, want the first alone", sent)
+				}
+			})
+		}
+	}
+}
+
+// A recorded alert is one of those the strategy is known to have open, and is let go of with the rest once the strategy
+// went untracked: another owner's record is read again then.
+func TestARecordedAlertIsLetGoOfWithItsStrategy(t *testing.T) {
+	gate := newGateOverTime(t)
+	gate.copy.Track(time.Minute, gate.key)
+	gate.copy.Recorded(gate.key, []string{fp(1)})
+	if !gate.copy.KnowsOpen("t", "1") {
+		t.Fatal("the strategy is not known to have an alert open")
+	}
+	gate.clk.at = gate.clk.at.Add(untrackedGap + time.Second)
+	gate.copy.Track(time.Minute, gate.key)
+	if gate.copy.Contains("t", "1", fp(1)) {
+		t.Fatal("kept across a gap another owner may have changed")
+	}
+}
+
 // What the gate holds is readable: how many, how many past the one round it means to hold, whether the link has the
 // alert active, since when and for how many rounds - and it is over once the RECOVERY passes, the alert opens again, a
 // search finds none, or the Query Group is let go of.

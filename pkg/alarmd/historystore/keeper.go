@@ -147,6 +147,9 @@ type Options struct {
 	Now   func() time.Time
 	// Read is a physical query read again (uq.Client.Recheck).
 	Read func(context.Context, execution.PhysicalQuerySpec, execution.ProviderSeriesSink) (execution.ProviderCompletion, error)
+	// LeastForLater is the least a read of a query is given beyond the usual
+	// (uq.Client.LeastForLater); nil gives every one the usual.
+	LeastForLater func(execution.QueryPlanFacts) time.Duration
 	// Permit grants a query permit nobody is waiting for, or refuses with why;
 	// its yield is closed when a Slot's own query has to wait for one.
 	Permit func() (release func(), yield <-chan struct{}, refused string)
@@ -680,7 +683,11 @@ func (keeper *Keeper) readPoints(ctx context.Context, window settle) (points *po
 	if refused != "" {
 		return nil, "", true
 	}
-	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	given := readTimeout
+	if keeper.options.LeastForLater != nil {
+		given = max(given, keeper.options.LeastForLater(window.spec.PlanFacts))
+	}
+	readCtx, cancel := context.WithTimeout(ctx, given)
 	defer cancel()
 	go func() {
 		select {

@@ -33,7 +33,7 @@ import (
 
 // The realtime input gate opens only on a ready set that all declares realtime-input.v1, names the workers that do
 // not, and before any ownership round reads the registry once rather than take no ready set; a registry it cannot
-// read admits nothing and says it does not know, and is read again on the next round (016 B7). The multi-detect gate
+// read, and a ready set of none, admit nothing and say they do not know (016 B7). The multi-detect gate
 // on the same ready set is its own: a worker declaring one capability is not taken for one declaring the other.
 func TestTheRealtimeInputGateOpensOnlyOnAReadySetThatAllDeclaresIt(t *testing.T) {
 	both := ownership.WorkerRegistration{WorkerID: "worker-new",
@@ -62,8 +62,8 @@ func TestTheRealtimeInputGateOpensOnlyOnAReadySetThatAllDeclaresIt(t *testing.T)
 		t.Fatalf("the multi-detect gate on the same ready set: %+v, want it open", got)
 	}
 	gate.record(nil)
-	if got := gate.realtimeInput(context.Background()); got.Admitted || !got.Known {
-		t.Fatalf("a round with no worker ready: %+v, want it closed and known", got)
+	if got := gate.realtimeInput(context.Background()); got.Admitted || got.Known {
+		t.Fatalf("a round with no worker ready: %+v, want it neither open nor closed: nobody was asked", got)
 	}
 }
 
@@ -79,6 +79,22 @@ func TestARoundsRealtimeInputIsReadWithTheGate(t *testing.T) {
 	gate = controlplane.RealtimeInputAdmission{Admitted: true, Known: true}
 	if got := round.read(context.Background()).Admission; !got.Admitted {
 		t.Fatalf("admission %+v, want the gate's, read each round", got)
+	}
+	// The tables' switchovers are read where a group may be read in process: with the gate open, and with no worker
+	// known, where a group split by salt stays so and a switchover turning salt off still sends it back.
+	round.salt = func(context.Context, map[controlplane.RealtimeChannelKey]controlplane.RealtimeChannel) controlplane.RealtimeSaltInput {
+		return controlplane.RealtimeSaltInput{Known: true}
+	}
+	for name, want := range map[string]struct {
+		admission controlplane.RealtimeInputAdmission
+		read      bool
+	}{"open": {controlplane.RealtimeInputAdmission{Admitted: true, Known: true}, true},
+		"no worker known":   {controlplane.RealtimeInputAdmission{}, true},
+		"held for a worker": {controlplane.RealtimeInputAdmission{Known: true, Unaware: []string{"worker-old"}}, false}} {
+		gate = want.admission
+		if got := round.read(context.Background()).Salt.Known; got != want.read {
+			t.Errorf("%s: the switchovers read %t, want %t", name, got, want.read)
+		}
 	}
 }
 

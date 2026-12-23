@@ -12,6 +12,8 @@ package openepisodes_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -84,7 +86,7 @@ func gateFixture(t *testing.T, link *pagedLink) (*openepisodes.Gate, *openepisod
 	if err != nil {
 		t.Fatal(err)
 	}
-	gate.Track(time.Minute, gateKey)
+	gate.Track("group-1", time.Minute, gateKey)
 	return gate, store, client, clk
 }
 
@@ -197,7 +199,7 @@ func TestOnlyAStrategyThatAsksTheLinkTakesAPlaceInThePass(t *testing.T) {
 		return openepisodes.Key{TenantID: "tenant-a", StrategyID: name + strconv.Itoa(n)}
 	}
 	for n := range ready - 1 {
-		gate.Track(time.Minute, key("9", n))
+		gate.Track("group-1", time.Minute, key("9", n))
 	}
 	passAt(gate, clk, 0)
 	if got := gate.Stats()[openepisodes.GateBackfillWaiting]; got != ready {
@@ -205,7 +207,7 @@ func TestOnlyAStrategyThatAsksTheLinkTakesAPlaceInThePass(t *testing.T) {
 	}
 	// Strategies ordered before the ready ones: one half new, one half held by another process.
 	for n := range waiting {
-		gate.Track(time.Minute, key("1", n))
+		gate.Track("group-1", time.Minute, key("1", n))
 		if n%2 == 0 {
 			if err := client.Set(context.Background(), store.KeyOf(key("1", n))+":backfill", "worker-2", time.Hour).Err(); err != nil {
 				t.Fatal(err)
@@ -292,12 +294,12 @@ func TestTheDetailsARoundWantsAreReadOnTheNextPass(t *testing.T) {
 func TestTheWordOfAStrategyOfALongPeriodIsThereAtItsNextRound(t *testing.T) {
 	link := &pagedLink{pages: [][]linkdmanage.Alert{{linkAlert("fp-1", "3")}}}
 	gate, _, _, clk := gateFixture(t, link)
-	gate.Track(time.Hour, gateKey)
+	gate.Track("group-1", time.Hour, gateKey)
 	hour := func() {
 		for minute := 0; minute < 60; minute++ {
 			passAt(gate, clk, time.Minute)
 		}
-		gate.Track(time.Hour, gateKey)
+		gate.Track("group-1", time.Hour, gateKey)
 	}
 	hour()
 	if open, known := gate.Word(gateKey); !known || len(open) != 1 {
@@ -319,7 +321,7 @@ func TestTheStrategiesReadLongestAgoAreReadFirst(t *testing.T) {
 		keys = append(keys, openepisodes.Key{TenantID: "tenant-a", StrategyID: strconv.Itoa(id)})
 	}
 	for pass := 0; pass < 3; pass++ {
-		gate.Track(time.Minute, keys...)
+		gate.Track("group-1", time.Minute, keys...)
 		passAt(gate, clk, openepisodes.GateReadEvery)
 	}
 	missed := 0
@@ -333,5 +335,49 @@ func TestTheStrategiesReadLongestAgoAreReadFirst(t *testing.T) {
 	}
 	if missed > 0 {
 		t.Fatalf("%d of %d strategies not read in three passes", missed, len(keys))
+	}
+}
+
+// A strategy tracked for the first time, or again after its word was let go of, is said so: its round reads what the
+// record holds open, before any pass does and whether or not the record is backfilled. A record that cannot be read is
+// not waited for.
+func TestTheRecordOfAStrategyTrackedForTheFirstTimeIsReadInItsRound(t *testing.T) {
+	gate, store, client, clk := gateFixture(t, &pagedLink{})
+	key := func(id string) openepisodes.Key { return openepisodes.Key{TenantID: "tenant-a", StrategyID: id} }
+	if err := store.Apply(context.Background(), []openepisodes.Change{{Key: key("7"), Fingerprint: "fp-1", Open: true, Entry: openepisodes.Entry{Version: "3", OpenedAt: clk.at.Unix()}},
+		{Key: key("7"), Fingerprint: "fp-2", Open: true, Entry: openepisodes.Entry{Version: "3", OpenedAt: clk.at.Unix()}}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if first := gate.Track("group-1", time.Minute, gateKey, key("7"), key("8")); !reflect.DeepEqual(first, []openepisodes.Key{key("7"), key("8")}) {
+		t.Fatalf("first tracked = %v, want the two not tracked before", first)
+	}
+	opened := gate.Opened(context.Background(), []openepisodes.Key{key("7"), key("8")})
+	sort.Strings(opened[key("7")])
+	if !reflect.DeepEqual(opened, map[openepisodes.Key][]string{key("7"): {"fp-1", "fp-2"}}) {
+		t.Fatalf("open by the record = %v, want strategy 7's two", opened)
+	}
+	clk.at = clk.at.Add(9 * time.Minute)
+	if first := gate.Track("group-1", time.Minute, key("7")); len(first) != 0 {
+		t.Fatalf("tracked for the first time again nine minutes later: %v", first)
+	}
+	clk.at = clk.at.Add(11 * time.Minute)
+	if first := gate.Track("group-1", time.Minute, key("7")); len(first) != 1 {
+		t.Fatal("not first after eleven minutes untracked, past which its word is let go of")
+	}
+	// Another slice of the strategy comes here from another process: its alerts are in the record since, though the
+	// strategy is evaluated here already. So are those of one let go of and given back; the slice that stayed is known.
+	if first := gate.Track("group-2", time.Minute, key("7")); len(first) != 1 {
+		t.Fatal("not new to a Query Group come here, another of its strategy's being here already")
+	}
+	gate.LetGo("group-2")
+	if first := gate.Track("group-1", time.Minute, key("7")); len(first) != 0 {
+		t.Fatalf("new again to the Query Group that stayed: %v", first)
+	}
+	if first := gate.Track("group-2", time.Minute, key("7")); len(first) != 1 {
+		t.Fatal("not new to a Query Group given back")
+	}
+	_ = client.Close()
+	if opened := gate.Opened(context.Background(), []openepisodes.Key{key("7")}); len(opened) != 0 {
+		t.Fatalf("open by a record that cannot be read = %v", opened)
 	}
 }

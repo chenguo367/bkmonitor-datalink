@@ -174,8 +174,10 @@ func (fact previousFact) transient() bool {
 // seedSettled is whether what the group's first Slot here would seed from is
 // all there and final, so that Slot is known before it is frozen: the group
 // is seeded, or its own record holds what its predecessors closed with, or
-// each of them reads closed, zero or corrupt and none was waited on. Called
-// with the group's lock held.
+// each of them reads closed, zero or corrupt and none was waited on. A link
+// that names no last Slot asks nothing of its predecessor, whose record names
+// the same one: the two are computed alike, by whoever links the groups and by
+// the owner that closes the old one. Called with the group's lock held.
 func (controller *Controller) seedSettled(state *entry, predecessors map[execution.QueryGroupIdentity]Inspection) bool {
 	if state.seeded || inherited(state.record, state.spec) {
 		return true

@@ -986,7 +986,7 @@ func (m *effectiveMaintenance) sendClose(ctx context.Context, qg execution.Query
 	key inactiveKey, since time.Time) (string, error) {
 	// Counted in flight on the Query Group's lifecycle, as a Slot is: a
 	// handover waits for the close before releasing the lease it is under.
-	lifecycle, owned := m.bundle.enterOwnedWork(qg)
+	lifecycle, owned := m.bundle.enterOwnedWork(qg, workClose)
 	if !owned {
 		err := fmt.Errorf("%w: %w", errClosePrecheck, errCloseNotHeld)
 		m.observe(ctx, qg, closeOutcomePrecheckFailed, err, 0)
@@ -995,7 +995,7 @@ func (m *effectiveMaintenance) sendClose(ctx context.Context, qg execution.Query
 		delete(m.groups, qg)
 		return "", err
 	}
-	defer m.bundle.exitOwnedWork(lifecycle)
+	defer m.bundle.exitOwnedWork(lifecycle, workClose)
 	var checkedAt time.Time
 	inactiveNext := false
 	err := runner.withMaintenance(ctx, func(round context.Context, check func(context.Context) error) error {

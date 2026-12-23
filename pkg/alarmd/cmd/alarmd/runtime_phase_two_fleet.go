@@ -197,7 +197,9 @@ type fleetPublisher struct {
 	// historyStore is where the store of settled points is for each owned
 	// object whose history the storage refuses (017); nil without one.
 	historyStore func() map[string]fleet.HistoryStoreFacts
-	readHolds    func() map[string]fleet.ReadHoldFacts
+	// queryParts is how each query group's query read in parts is; nil for none.
+	queryParts func() map[string]fleet.QueryPartsFacts
+	readHolds  func() map[string]fleet.ReadHoldFacts
 	// holdOf is a Query Group's read hold as the lookback's group page knows
 	// it, for the overdue episodes; nil without read holds, and an episode's
 	// hold is then unknown. onOverdue hears an episode begin (began) and end.
@@ -885,6 +887,11 @@ func (publisher *fleetPublisher) snapshot(ctx context.Context) fleet.Snapshot {
 		held := publisher.historyStore()
 		fleet.AttachHistoryStore(snapshot.Anomalies, held)
 		fleet.AttachHistoryStore(snapshot.Demoted, held)
+	}
+	if publisher.queryParts != nil {
+		read := publisher.queryParts()
+		fleet.AttachQueryParts(snapshot.Anomalies, read)
+		fleet.AttachQueryParts(snapshot.Demoted, read)
 	}
 	// And the objects whose data stopped: rounds completing, nothing coming
 	// back. In no column, and on the data side's line.

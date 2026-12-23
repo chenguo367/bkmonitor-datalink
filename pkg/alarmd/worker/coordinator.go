@@ -2593,6 +2593,10 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 	// The sink's own count of what it handed the broker, for the line: a
 	// batch the protocol has no message for is a success that wrote nothing.
 	ctx, outputWrite := observability.ContextWithOutputWriteReport(ctx)
+	keeper, keeps := coordinator.ports.OpenAlerts.(execution.OpenAlertKeeper)
+	if keeps {
+		keeper.KeepOpening(ctx, events)
+	}
 	started := time.Now()
 	err := coordinator.ports.Events.WriteBatch(ctx, events)
 	reason := execution.ReasonCode(observability.ReasonNone)
@@ -2681,6 +2685,9 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 	// requires the port; the guard is for tests that build the struct.
 	if coordinator.ports.OpenAlerts != nil && len(acked) > 0 {
 		coordinator.ports.OpenAlerts.Acknowledged(acked)
+		if keeps {
+			keeper.KeepAcknowledged(ctx, acked)
+		}
 		coordinator.observeNewOpens(ctx, operation, plan)
 	}
 	if err != nil {
@@ -3226,14 +3233,12 @@ func (coordinator *SlotExecutionCoordinator) observeWithCounts(
 	})
 }
 
-// emitObservation applies the shared result and reason defaults of internal
-// stage observations and hands the observation to the Observer; an observer
-// panic never fails the Slot.
-// observeOutputUnapplied writes the one line a Slot leaves when the broker
-// acknowledged its events and the ownership store then refused their State:
-// the Slot stops, Progress stays, and the next owner redoes the Slot from
-// Progress and sends the same events again. A refusal with no event before it
-// sent nothing and is not this; nor is a State write that failed for any other
+// observeOutputUnapplied writes the one line a Slot leaves when it sent its
+// events and stops with their State not written: refused by the ownership
+// store, or the Slot cancelled from above - while the events were on their way
+// (outputCutShort), whether they landed not known, or after. Progress stays,
+// and the next owner redoes the Slot from it and sends the same events again.
+// A Slot that sent none is not this; nor is one that failed for any other
 // reason, which the same owner retries.
 func (coordinator *SlotExecutionCoordinator) observeOutputUnapplied(
 	ctx context.Context,
@@ -3243,8 +3248,9 @@ func (coordinator *SlotExecutionCoordinator) observeOutputUnapplied(
 	withoutMessageByState map[execution.StateKeyIdentity][]execution.EventWithoutMessage,
 	err error,
 ) {
-	refusal, refused := ownership.RefusalReason(err)
-	if !refused {
+	// A cancelled one has no refusal's reason; emitObservation names it.
+	reason, refused := ownership.RefusalReason(err)
+	if !refused && !observability.CancelledFromAbove(ctx, err) {
 		return
 	}
 	sent, _ := outputsOf(accepted, eventsByState, withoutMessageByState)
@@ -3254,11 +3260,20 @@ func (coordinator *SlotExecutionCoordinator) observeOutputUnapplied(
 	coordinator.emitObservation(ctx, observability.Observation{
 		Component: observability.ComponentState, Stage: observability.StageOutputUnapplied,
 		Result: observability.ResultFailed, Operation: observability.Operation(operation),
-		ReasonCode: observability.ReasonCode(refusal),
+		ReasonCode: observability.ReasonCode(reason),
 		Counts:     observability.Counts{Events: int64(len(sent))}, Err: err,
 	})
 }
 
+// outputCutShort says a batch failed with the brokers asked and no answer: it
+// may have landed.
+func outputCutShort(err error) bool {
+	return observability.OutputFailureKindOf(err) == observability.OutputFailureAckUnknown
+}
+
+// emitObservation applies the shared result and reason defaults of internal
+// stage observations and hands the observation to the Observer; an observer
+// panic never fails the Slot.
 func (coordinator *SlotExecutionCoordinator) emitObservation(ctx context.Context, observation observability.Observation) {
 	if observation.Err != nil {
 		observation.Result = observability.Result(observability.ResultFailed)

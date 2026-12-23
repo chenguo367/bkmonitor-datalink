@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
@@ -53,7 +54,7 @@ func TestThePortCountsWhatTheCopySaysOpened(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			copy, _ := activeCopyAgainst(t, 200, func(string) string { return `{"items":[]}` })
 			port := openAlertCopyPort{copy: copy, opens: newopens.New(nil)}
-			port.TrackPlans("qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "801"}, Period: time.Minute}})
+			port.TrackPlans(context.Background(), "qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "801"}, Period: time.Minute}})
 			for _, batch := range test.batches {
 				port.Acknowledged(batch)
 			}
@@ -91,7 +92,7 @@ func TestASeriesMovingBetweenLevelsIsOneOpen(t *testing.T) {
 	}
 	copy, _ := activeCopyAgainst(t, 200, func(string) string { return `{"items":[]}` })
 	port := openAlertCopyPort{copy: copy, opens: newopens.New(nil)}
-	port.TrackPlans("qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "803"}, Period: time.Minute}})
+	port.TrackPlans(context.Background(), "qg-test", []execution.TrackedPlan{{Identity: execution.PlanIdentity{TenantID: "default", StrategyID: "803"}, Period: time.Minute}})
 	for _, event := range []contract.TriggerEventV1{
 		envelope(contract.TriggerEventAbnormal, level(info, contract.LevelResultAbnormal)),
 		envelope(contract.TriggerEventAbnormal, level(warning, contract.LevelResultAbnormal), level(info, contract.LevelResultAbnormal)),

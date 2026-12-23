@@ -39,6 +39,8 @@ const (
 	BackfillPages = 20
 	// backfillClaimLife is how long one process holds a strategy's backfill.
 	backfillClaimLife = 5 * time.Minute
+	// openedWait bounds what a round waits for the records of the strategies it is the first to evaluate here.
+	openedWait = time.Second
 	// DetailRequestsPerPass bounds the link searches one pass makes for details, linkdmanage.MaxLimit fingerprints
 	// each.
 	DetailRequestsPerPass = 4
@@ -103,7 +105,9 @@ type Gate struct {
 	mu sync.Mutex
 	// tracked says how long a strategy went untracked: past activecopy.UntrackedAfter, what the gate holds of it is
 	// dropped.
-	tracked   map[Key]activecopy.Tracking
+	tracked map[Key]activecopy.Tracking
+	// holders is the Query Groups whose Slots evaluate each strategy here.
+	holders   map[Key]map[string]struct{}
 	words     map[Key]gateWord
 	forgets   map[Key]map[string]struct{}
 	refreshed map[Key]time.Time
@@ -132,22 +136,73 @@ func NewGate(options GateOptions) (*Gate, error) {
 	if options.Store == nil || options.Link == nil || options.EventSourceID == "" || options.Now == nil {
 		return nil, errors.New("alarmd openepisodes: the gate's store, link, event source and clock are required")
 	}
-	return &Gate{options: options, tracked: map[Key]activecopy.Tracking{}, words: map[Key]gateWord{}, forgets: map[Key]map[string]struct{}{},
+	return &Gate{options: options, tracked: map[Key]activecopy.Tracking{}, holders: map[Key]map[string]struct{}{}, words: map[Key]gateWord{}, forgets: map[Key]map[string]struct{}{},
 		refreshed: map[Key]time.Time{}, counts: map[string]uint64{}, details: map[Key]map[string]Detail{},
 		wanted: map[Key]map[string]struct{}{}}, nil
 }
 
-// Track says the process evaluates the strategies, every period.
-func (gate *Gate) Track(period time.Duration, keys ...Key) {
+// Track says a Query Group's Slots evaluate the strategies here, every period, and returns those it is new to: another
+// process may have opened alerts of its series since. New is a Query Group come here, though another one here evaluates
+// the strategy already - the slices of a strategy are Query Groups of their own - and one back after so long that what
+// the gate held of the strategy is let go of.
+func (gate *Gate) Track(group string, period time.Duration, keys ...Key) (first []Key) {
 	if gate == nil {
-		return
+		return nil
 	}
 	now := gate.options.Now()
 	gate.mu.Lock()
 	defer gate.mu.Unlock()
 	for _, key := range keys {
+		if gate.tracked[key].Gone(now) {
+			delete(gate.holders, key)
+		}
+		if _, holds := gate.holders[key][group]; !holds {
+			first = append(first, key)
+			if gate.holders[key] == nil {
+				gate.holders[key] = map[string]struct{}{}
+			}
+			gate.holders[key][group] = struct{}{}
+		}
 		gate.tracked[key] = gate.tracked[key].Again(period, now)
 	}
+	return first
+}
+
+// LetGo says this process lets a Query Group go: back here, it is new to its strategies.
+func (gate *Gate) LetGo(group string) {
+	if gate == nil {
+		return
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	for key, groups := range gate.holders {
+		if delete(groups, group); len(groups) == 0 {
+			delete(gate.holders, key)
+		}
+	}
+}
+
+// Opened is the episodes the records of the strategies hold open, whether or not the record is whole: the first round
+// of a strategy's Query Group here reads them, before any pass does, so the RECOVERY of an alert the process before
+// this one opened need not wait a round for the link. A strategy not read within openedWait, or not readable, has none.
+func (gate *Gate) Opened(ctx context.Context, keys []Key) map[Key][]string {
+	if gate == nil || len(keys) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, openedWait)
+	defer cancel()
+	opened := make(map[Key][]string, len(keys))
+	for _, key := range keys {
+		record, err := gate.options.Store.Load(ctx, key)
+		if err != nil {
+			gate.count(GateReadFailed, 1)
+			return opened
+		}
+		for _, entry := range record.Entries {
+			opened[key] = append(opened[key], entry.Fingerprint)
+		}
+	}
+	return opened
 }
 
 // Word is the strategy's word: known false when the record cannot say; known with the fingerprints of its open
@@ -399,6 +454,7 @@ func (gate *Gate) takeWork(now time.Time) (map[Key][]string, []Key) {
 	for key, last := range gate.tracked {
 		if last.Gone(now) {
 			delete(gate.tracked, key)
+			delete(gate.holders, key)
 			delete(gate.words, key)
 			delete(gate.refreshed, key)
 			delete(gate.details, key)

@@ -394,13 +394,15 @@ func (held *missedRoundHeldError) Unwrap() error { return held.err }
 // to need itself, or of the evaluation, which would fail again - is tried
 // once more and then given up, so that it does not hold the round.
 func (missed *missedRounds) supplement(ctx context.Context, round execution.SlotExecutionRequest, read execution.KeptRead) (execution.ReaskOutcome, error) {
-	coordinator, began := missed.coordinator, time.Now()
+	coordinator := missed.coordinator
+	// By the clock the time left is told by.
+	began := coordinator.now()
 	defer coordinator.ports.State.ReleaseSlotWitnesses(round.Contract.Slot)
 	ctx = execution.WithKeptRead(execution.WithCommitBeside(ctx), read)
 	defer execution.LeaveCommit(ctx, execution.SlotStageEvaluate)
 	result, inputs, err := coordinator.executeSupplement(withSlotTrace(ctx, round), round)
 	missed.mu.Lock()
-	missed.longest = max(missed.longest, time.Since(began))
+	missed.longest = max(missed.longest, coordinator.now().Sub(began))
 	missed.mu.Unlock()
 	var exceeded *provisionalBudgetExceededError
 	switch {

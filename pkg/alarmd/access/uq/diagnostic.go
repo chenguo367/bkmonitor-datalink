@@ -243,6 +243,11 @@ func (client *DiagnosticClient) Query(ctx context.Context, spec execution.Physic
 	if completion.Completeness != execution.CompletenessFull {
 		result.Limitations = append(result.Limitations, "provider_"+strings.ToLower(string(completion.Completeness)))
 	}
+	// It asks for the whole query, as a round's read does not once it was
+	// refused (WithParts): that this one is refused does not say the round's was.
+	if _, can := execution.HighestInPartsOf(spec.PlanFacts); can && refusedForSamples(completion) {
+		result.Limitations = append(result.Limitations, "read_whole_rounds_read_in_parts")
+	}
 	result.Complete = completion.Completeness == execution.CompletenessFull && !result.Truncated
 	return result, nil
 }

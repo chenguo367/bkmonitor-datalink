@@ -416,7 +416,7 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 	physical := execution.PhysicalQueryCompletion{Ref: "provider-result-1", PhysicalQuery: "physical-query-1",
 		Range:         &execution.PhysicalQueryRange{Primary: true, AskedSeconds: 60, AcceptedSeconds: 60},
 		QueryRevision: queryRevision, Completeness: completeness, DataState: execution.DataStateData, Delivery: delivery,
-		Stats: execution.ProviderStats{QueryMillis: source.queryMillis,
+		Stats: execution.ProviderStats{QueryMillis: source.queryMillis, Series: uint64(len(call.delivered)),
 			SharedFrameWaitConsumerMicros: source.frameWait, SharedFrameWaitReaderMicros: 2 * source.frameWait}}
 	if source.millisOf != nil {
 		physical.Stats.QueryMillis = source.millisOf(call.slice, len(call.delivered))

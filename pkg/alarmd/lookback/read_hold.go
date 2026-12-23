@@ -795,7 +795,7 @@ func (trial *earlierSample) readOfLocked() earlierReadOf {
 func (engine *Engine) earlierRead(ctx context.Context, trial *earlierSample, read earlierReadOf, release func(), yield <-chan struct{}) {
 	// As long as a read of the group's query takes, never past the candidate
 	// readiness point: the trial can never delay the formal read.
-	budget := min(engine.rereadTimeout(read.queryGroup), max(read.readyAt.Sub(engine.options.Now()), 0))
+	budget := min(engine.rereadTimeout(read.queryGroup, read.spec.PlanFacts), max(read.readyAt.Sub(engine.options.Now()), 0))
 	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, read.kind), budget)
 	engine.mu.Lock()
 	trial.cancel = cancel

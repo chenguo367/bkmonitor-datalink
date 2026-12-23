@@ -410,8 +410,9 @@ func (reconciler *SourceReconciler) ConfigureNoDataPolicy(policy func() NoDataPo
 
 // ConfigureMultiDetectAdmission sets where each round reads whether it admits
 // the Plans of items detected over several inputs: every ready worker
-// declares the capability. Nothing configured admits none, which keeps them
-// withheld as MULTI_DETECT_NOT_ENABLED.
+// declares the capability. Nothing configured is no worker known: a Plan
+// published stays, and one never published is withheld as
+// MULTI_DETECT_NOT_ENABLED.
 func (reconciler *SourceReconciler) ConfigureMultiDetectAdmission(admission func(context.Context) MultiDetectAdmission) error {
 	if reconciler == nil {
 		return errors.New("alarmd controlplane: no source reconciler")

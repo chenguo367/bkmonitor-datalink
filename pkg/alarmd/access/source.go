@@ -555,7 +555,7 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 		attempt := execution.QueryAttempt{Spec: query.Spec, Slot: request.Contract.Slot, Operation: request.Operation,
 			AttemptNo: request.AttemptNo, DeadlineUnixMilli: queryDeadline.UnixMilli(), RecoveryPermit: permit.RecoveryPermit(),
 			BudgetStartUnixMilli: budgetStart, ReadyAtUnixMilli: query.ReadyAtUnixMilli,
-			Strategies: queryStrategies(query), Slice: request.Slice}
+			Strategies: queryStrategies(query), Slice: request.Slice, Primary: queryIndex == firstRead}
 		if err := attempt.Validate(); err != nil {
 			permit.Release()
 			dispatchErr = err

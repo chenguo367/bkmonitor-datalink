@@ -14,10 +14,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -340,7 +342,7 @@ func runPhaseTwoApplicationWithDependencies(
 		server.SetLiveness(bundle.liveness)
 	}
 	if err != nil {
-		lifecycle.stop(lifecycleStopStartFailed, err, nil)
+		lifecycle.stop(lifecycleStopStartFailed, err, nil, recorder.OutputUnapplied())
 		cancelRuntime()
 		cancelHTTP()
 		httpErr := waitRuntimeComponent(httpDone, time.Now().Add(cfg.ShutdownTimeout.Duration()))
@@ -409,7 +411,7 @@ func runPhaseTwoApplicationWithDependencies(
 	if bundle != nil {
 		drain = bundle.shutdownDrain()
 	}
-	lifecycle.stop(stopReason, stopErr, drain)
+	lifecycle.stop(stopReason, stopErr, drain, recorder.OutputUnapplied())
 	result := errors.Join(
 		normalizeRuntimeShutdownError(runErr, bundleStoppedEarly),
 		normalizeRuntimeShutdownError(httpErr, httpStoppedEarly),
@@ -641,11 +643,40 @@ type phaseTwoQueryGroupLifecycle struct {
 	// waits on idle waits for exactly what is already running.
 	inflight int
 	idle     chan struct{}
+	// working is inflight by the kind of work (workSlot and the others), for
+	// a stop to say what it did not wait for.
+	working map[string]int
 	// realtime numbers the lifecycle for the realtime input runtime, which holds the group's realtime input under it
 	// (realtimeruntime.Lifecycle); realtimeHeld says the runtime was asked to, once a lifecycle, by the Runner's first
 	// realtime Slot.
 	realtime     realtimeruntime.Lifecycle
 	realtimeHeld atomic.Bool
+}
+
+// The kinds of work counted on a Query Group's lifecycle: a Slot, and the work
+// that acts on its lease beside its Slots (enterOwnedWork).
+const (
+	workSlot       = "slot"
+	workSupplement = "lookback supplement"
+	workClose      = "inactive close"
+	workEarlyWrite = "early write"
+)
+
+// begin and end count one piece of work on the lifecycle, under the bundle's
+// lock.
+func (lifecycle *phaseTwoQueryGroupLifecycle) begin(work string) {
+	if lifecycle.inflight == 0 {
+		lifecycle.idle, lifecycle.working = make(chan struct{}), map[string]int{}
+	}
+	lifecycle.inflight++
+	lifecycle.working[work]++
+}
+
+func (lifecycle *phaseTwoQueryGroupLifecycle) end(work string) {
+	lifecycle.inflight--
+	if lifecycle.working[work]--; lifecycle.working[work] == 0 {
+		delete(lifecycle.working, work)
+	}
 }
 
 // declinedQueryGroup is a Query Group this replica will not run while the
@@ -786,7 +817,7 @@ type phaseTwoWorkerBundleDependencies struct {
 	DropStateCache func(execution.QueryGroupIdentity)
 	// ForgetOpenAlertMisses lets go of what the link's active-alert copy
 	// judged missed for a Query Group's strategies when this process lets
-	// it go (activecopy.Copy.ForgetMisses); nil without a copy.
+	// it go or loses it (activecopy.Copy.ForgetMisses); nil without a copy.
 	ForgetOpenAlertMisses func(execution.QueryGroupIdentity)
 	// WriteHandoverLedger writes a Query Group's handover ledger as this
 	// process lets it go - moved away, declined, stopping, or opened and not
@@ -2884,11 +2915,7 @@ func (bundle *phaseTwoWorkerBundle) enterScheduledRunner(scheduled phaseTwoSched
 	if bundle.draining || bundle.closed || bundle.runners[scheduled.queryGroup] != scheduled.lifecycle {
 		return false
 	}
-	lifecycle := scheduled.lifecycle
-	if lifecycle.inflight == 0 {
-		lifecycle.idle = make(chan struct{})
-	}
-	lifecycle.inflight++
+	scheduled.lifecycle.begin(workSlot)
 	bundle.slotsRunning++
 	return true
 }
@@ -2896,7 +2923,7 @@ func (bundle *phaseTwoWorkerBundle) enterScheduledRunner(scheduled phaseTwoSched
 func (bundle *phaseTwoWorkerBundle) exitScheduledRunner(lifecycle *phaseTwoQueryGroupLifecycle) {
 	bundle.mu.Lock()
 	bundle.slotsRunning--
-	bundle.leaveLifecycleAndUnlock(lifecycle)
+	bundle.leaveLifecycleAndUnlock(lifecycle, workSlot)
 }
 
 // enterOwnedWork is enterScheduledRunner for the work other than a Slot
@@ -2908,31 +2935,28 @@ func (bundle *phaseTwoWorkerBundle) exitScheduledRunner(lifecycle *phaseTwoQuery
 // uncounted, a handover released the lease while such a send was in flight
 // and the next owner, free to acquire at once, could send the same window
 // again. Not a Slot: runningSlots does not count it.
-func (bundle *phaseTwoWorkerBundle) enterOwnedWork(queryGroup execution.QueryGroupIdentity) (*phaseTwoQueryGroupLifecycle, bool) {
+func (bundle *phaseTwoWorkerBundle) enterOwnedWork(queryGroup execution.QueryGroupIdentity, work string) (*phaseTwoQueryGroupLifecycle, bool) {
 	bundle.mu.Lock()
 	defer bundle.mu.Unlock()
 	lifecycle, owned := bundle.runners[queryGroup]
 	if bundle.draining || bundle.closed || !owned || lifecycle == nil {
 		return nil, false
 	}
-	if lifecycle.inflight == 0 {
-		lifecycle.idle = make(chan struct{})
-	}
-	lifecycle.inflight++
+	lifecycle.begin(work)
 	return lifecycle, true
 }
 
-func (bundle *phaseTwoWorkerBundle) exitOwnedWork(lifecycle *phaseTwoQueryGroupLifecycle) {
+func (bundle *phaseTwoWorkerBundle) exitOwnedWork(lifecycle *phaseTwoQueryGroupLifecycle, work string) {
 	bundle.mu.Lock()
-	bundle.leaveLifecycleAndUnlock(lifecycle)
+	bundle.leaveLifecycleAndUnlock(lifecycle, work)
 }
 
 // leaveLifecycleAndUnlock takes one piece of work off its lifecycle, with
 // the bundle's lock held, and releases the lock. The last one out closes
 // idle, and lifts the Query Group's decline when that lifecycle's hung
 // execution was what it waited for.
-func (bundle *phaseTwoWorkerBundle) leaveLifecycleAndUnlock(lifecycle *phaseTwoQueryGroupLifecycle) {
-	lifecycle.inflight--
+func (bundle *phaseTwoWorkerBundle) leaveLifecycleAndUnlock(lifecycle *phaseTwoQueryGroupLifecycle, work string) {
+	lifecycle.end(work)
 	var lifted execution.QueryGroupIdentity
 	var entry *declinedQueryGroup
 	if lifecycle.inflight == 0 {
@@ -2964,6 +2988,16 @@ func (bundle *phaseTwoWorkerBundle) slotsInFlight(lifecycle *phaseTwoQueryGroupL
 		return 0, nil
 	}
 	return lifecycle.inflight, lifecycle.idle
+}
+
+// countWorking adds a Query Group to counts for each kind of work its
+// lifecycle still has.
+func (bundle *phaseTwoWorkerBundle) countWorking(lifecycle *phaseTwoQueryGroupLifecycle, counts map[string]int) {
+	bundle.mu.RLock()
+	defer bundle.mu.RUnlock()
+	for work := range lifecycle.working {
+		counts[work]++
+	}
 }
 
 // runningSlots is how many Slots are running in this process, detached
@@ -3011,6 +3045,8 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 	bundle.shutdownOnce.Do(func() {
 		var result []error
 		result = append(result, shutdownStep("begin draining", bundle.beginDraining(ctx)))
+		waitCtx, cancelWait := waitBeforeReleases(ctx)
+		defer cancelWait()
 		bundle.mu.RLock()
 		cancelMaintain := bundle.cancelMaintain
 		bundle.mu.RUnlock()
@@ -3022,7 +3058,7 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		// spend the whole of this context on them and leave no time for the
 		// releases below, and every lease would expire by TTL instead.
 		if drain := bundle.shutdownDrain(); drain == nil || drain.Unreturned == 0 {
-			result = append(result, shutdownStep("wait in-flight", waitPhaseTwoGroup(ctx, &bundle.inflightWG)))
+			result = append(result, shutdownStep("wait in-flight", waitPhaseTwoGroup(waitCtx, &bundle.inflightWG)))
 		}
 		bundle.mu.Lock()
 		runners := make([]*phaseTwoQueryGroupLifecycle, 0, len(bundle.runners))
@@ -3035,23 +3071,16 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 		}
 		bundle.setOwnedQueryGroupsLocked()
 		bundle.mu.Unlock()
-		maintenanceErr := waitPhaseTwoGroup(ctx, &bundle.maintenanceWG)
-		result = append(result, shutdownStep("wait maintenance", maintenanceErr))
+		maintenanceErr := waitPhaseTwoGroup(waitCtx, &bundle.maintenanceWG)
 		// What is counted on a lifecycle besides the dispatcher's Slots - a
-		// supplement, a close send - is waited for before its lease goes, as
-		// a handover waits for it; skipped, as the scheduler's group is, when
-		// the drain already left Slots it cancelled unreturned.
-		if drain := bundle.shutdownDrain(); drain == nil || drain.Unreturned == 0 {
-			for _, lifecycle := range runners {
-				if _, idle := bundle.slotsInFlight(lifecycle); idle != nil {
-					select {
-					case <-idle:
-					case <-ctx.Done():
-					}
-				}
-			}
-		}
-		for index, lifecycle := range runners {
+		// supplement, a close send, an early write - is waited for before its
+		// lease goes, as a handover waits for it, and no longer than leaves
+		// the releases their time (waitBeforeReleases); skipped, as the
+		// scheduler's group is, when the drain already left Slots it cancelled
+		// unreturned. The leases with no work on them go first: a send that
+		// does not return keeps back its own Query Group's.
+		release := func(index int) {
+			lifecycle := runners[index]
 			bundle.writeHandoverLedger(ctx, queryGroups[index])
 			releaseErr := lifecycle.runner.Release(ctx)
 			result = append(result, shutdownStep("release query group "+string(queryGroups[index]), releaseErr))
@@ -3061,11 +3090,43 @@ func (bundle *phaseTwoWorkerBundle) Shutdown(ctx context.Context) error {
 			}
 			bundle.observeOwnership(ctx, observability.StageAssignmentLost, transitionResult, queryGroups[index], releaseErr)
 		}
+		abandoned := false
+		if drain := bundle.shutdownDrain(); drain != nil {
+			abandoned = drain.Unreturned > 0
+		}
+		var busy []int
+		for index, lifecycle := range runners {
+			if working, _ := bundle.slotsInFlight(lifecycle); working > 0 && !abandoned {
+				busy = append(busy, index)
+				continue
+			}
+			release(index)
+		}
+		unreturned := map[string]int{}
+		for _, index := range busy {
+			if _, idle := bundle.slotsInFlight(runners[index]); idle != nil {
+				select {
+				case <-idle:
+				case <-waitCtx.Done():
+					bundle.countWorking(runners[index], unreturned)
+				}
+			}
+			release(index)
+		}
+		for _, work := range slices.Sorted(maps.Keys(unreturned)) {
+			result = append(result, shutdownStep(fmt.Sprintf("wait %s on %d Query Groups", work, unreturned[work]), context.DeadlineExceeded))
+		}
 		// The worker session goes after the Query Group leases, so the Control
 		// Leader reads this worker as gone once its Query Groups are let go.
 		if maintainer, ok := bundle.dependencies.Ownership.(phaseTwoWorkerSessionMaintainer); ok {
 			result = append(result, shutdownStep("release worker session", maintainer.ReleaseWorkerSession(ctx)))
 		}
+		// The leases are released: a maintenance not back in the time before
+		// them has what is left of the stop's.
+		if maintenanceErr != nil {
+			maintenanceErr = waitPhaseTwoGroup(ctx, &bundle.maintenanceWG)
+		}
+		result = append(result, shutdownStep("wait maintenance", maintenanceErr))
 		// The Control Leader lease goes last among the leases, and only when
 		// every leader task has stopped: a wait that timed out may leave one
 		// still writing, and releasing then would let the next leader start
@@ -4118,11 +4179,13 @@ func (bundle *phaseTwoWorkerBundle) detachQueryGroup(
 	reason string,
 ) bool {
 	bundle.mu.Lock()
-	defer bundle.mu.Unlock()
 	if bundle.runners[queryGroup] != lifecycle {
+		bundle.mu.Unlock()
 		return false
 	}
 	bundle.removeRunnerLocked(queryGroup, reason)
+	bundle.mu.Unlock()
+	bundle.forgetOpenAlertMisses(queryGroup)
 	return true
 }
 
@@ -5006,6 +5069,21 @@ func phaseTwoCapabilitiesDigest(cfg config.Config) (string, error) {
 		SchemaVersion: schemaVersion, AlgorithmRegistry: strategy.NewDefaultAlgorithmCompilerRegistry().CapabilityDigest(),
 		Limits: cfg.Limits, Coordinator: cfg.PhaseTwo.Coordinator,
 	})
+}
+
+// waitBeforeReleases bounds what a stop waits for before it releases its
+// leases to half the time it has: a send the brokers do not answer does not
+// watch its context, and waited for until ctx ended it left every lease of the
+// process, not only its own Query Group's, to expire. Work still running then
+// is left as a Slot past its drain is: its lease goes, the fence refuses its
+// later State writes, and an event of it that lands carries the event ID the
+// next owner writes it under.
+func waitBeforeReleases(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, bounded := ctx.Deadline()
+	if !bounded {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, time.Until(deadline)/2)
 }
 
 func waitPhaseTwoGroup(ctx context.Context, group *sync.WaitGroup) error {

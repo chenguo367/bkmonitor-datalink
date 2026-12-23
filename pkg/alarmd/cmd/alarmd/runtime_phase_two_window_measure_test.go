@@ -347,14 +347,7 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 		StartTime string `json:"start_time"`
 		EndTime   string `json:"end_time"`
 		QueryList []struct {
-			Conditions struct {
-				Fields []struct {
-					Field    string   `json:"field_name"`
-					Operator string   `json:"op"`
-					Values   []string `json:"value"`
-				} `json:"field_list"`
-				Connectors []string `json:"condition_list"`
-			} `json:"conditions"`
+			Conditions windowMeasureConditions `json:"conditions"`
 		} `json:"query_list"`
 	}
 	if err := json.NewDecoder(request.Body).Decode(&query); err != nil {
@@ -371,29 +364,12 @@ func (answers windowMeasureAnswers) ServeHTTP(writer http.ResponseWriter, reques
 		http.Error(writer, err.Error(), http.StatusBadRequest)
 		return
 	}
-	// A sliced read's conditions, as UQ reads them for VictoriaMetrics: OR
-	// groups of ANDed conditions; only the req and nreq ones on the answer's
-	// own dimensions are judged, the strategy's own conditions holding for
-	// every series this fake answers.
 	var groups [][]windowMeasureCondition
 	if len(query.QueryList) > 0 {
-		conditions := query.QueryList[0].Conditions
-		current := []windowMeasureCondition{}
-		for index, field := range conditions.Fields {
-			if index > 0 && index-1 < len(conditions.Connectors) && conditions.Connectors[index-1] == "or" {
-				groups, current = append(groups, current), []windowMeasureCondition{}
-			}
-			if (field.Operator != "req" && field.Operator != "nreq") || len(field.Values) != 1 {
-				continue
-			}
-			pattern, err := regexp.Compile(field.Values[0])
-			if err != nil {
-				http.Error(writer, err.Error(), http.StatusBadRequest)
-				return
-			}
-			current = append(current, windowMeasureCondition{dimension: field.Field, negated: field.Operator == "nreq", pattern: pattern})
+		if groups, err = query.QueryList[0].Conditions.groups(); err != nil {
+			http.Error(writer, err.Error(), http.StatusBadRequest)
+			return
 		}
-		groups = append(groups, current)
 	}
 	if answers.stuck != nil && answers.stuck(end, groups) {
 		writer.WriteHeader(http.StatusGatewayTimeout)
@@ -540,6 +516,39 @@ type windowMeasureCondition struct {
 	dimension string
 	negated   bool
 	pattern   *regexp.Regexp
+}
+
+// windowMeasureConditions is a query's conditions as UQ is sent them.
+type windowMeasureConditions struct {
+	Fields []struct {
+		Field    string   `json:"field_name"`
+		Operator string   `json:"op"`
+		Values   []string `json:"value"`
+	} `json:"field_list"`
+	Connectors []string `json:"condition_list"`
+}
+
+// groups is a sliced read's conditions, as UQ reads them for VictoriaMetrics:
+// OR groups of ANDed conditions; only the req and nreq ones on the answer's
+// own dimensions are judged, the strategy's own conditions holding for every
+// series a fake answers.
+func (conditions windowMeasureConditions) groups() ([][]windowMeasureCondition, error) {
+	var groups [][]windowMeasureCondition
+	current := []windowMeasureCondition{}
+	for index, field := range conditions.Fields {
+		if index > 0 && index-1 < len(conditions.Connectors) && conditions.Connectors[index-1] == "or" {
+			groups, current = append(groups, current), []windowMeasureCondition{}
+		}
+		if (field.Operator != "req" && field.Operator != "nreq") || len(field.Values) != 1 {
+			continue
+		}
+		pattern, err := regexp.Compile(field.Values[0])
+		if err != nil {
+			return nil, err
+		}
+		current = append(current, windowMeasureCondition{dimension: field.Field, negated: field.Operator == "nreq", pattern: pattern})
+	}
+	return append(groups, current), nil
 }
 
 // windowMeasureSeriesIn is whether the series with these values is in the

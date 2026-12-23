@@ -64,6 +64,9 @@ const (
 	// CallerLinkd is the alert link's facts when they ride the runtime
 	// connection.
 	CallerLinkd = "linkd"
+	// CallerOpenAlertRecord is the record of the alerts alarmd opened, where
+	// there is no alert link to ask (activecopy.OwnStore).
+	CallerOpenAlertRecord = "open_alert_record"
 	// CallerStoreCensus is the census of what the stores hold by key family
 	// (package storecensus): the Control Leader's, every ten minutes.
 	CallerStoreCensus = "store_census"
@@ -94,7 +97,7 @@ const (
 // Callers is every caller name, for callers that must enumerate them.
 var Callers = []string{CallerDirectoryRead, CallerDiagnosticWrite, CallerDiagnosticRead, CallerCostProjection,
 	CallerStrategySource, CallerLegacyEffectiveTime, CallerControlPlane, CallerOwnership, CallerRuntimeState, CallerQueryCooldown, CallerHistoryStore,
-	CallerFleet, CallerCMDBCache, CallerTargetGroup, CallerDynamicConfig, CallerSpaceRoute, CallerLinkd, CallerStoreCensus,
+	CallerFleet, CallerCMDBCache, CallerTargetGroup, CallerDynamicConfig, CallerSpaceRoute, CallerLinkd, CallerOpenAlertRecord, CallerStoreCensus,
 	CallerLegacyOutput, CallerLegacyPodCache, CallerEffectiveMaintenance, CallerLeaseConfirmation,
 	CallerCatalogTimelineRenewal, CallerCatalogObjectRenewal, CallerCatalogContextRenewal}
 

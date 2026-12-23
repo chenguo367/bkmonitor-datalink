@@ -186,7 +186,7 @@ func startLifecycleFixtureOn(t *testing.T, address string, client *redis.Client,
 	fixture.tracker = fleet.NewTracker(nil, "lifecycle", func() time.Time { return time.UnixMilli(fixture.clock.Load()) })
 
 	uqServer := httptest.NewServer(http.HandlerFunc(fixture.answerQuery))
-	t.Cleanup(uqServer.Close)
+	cleanupAndLetGo(t, uqServer.Close)
 
 	cfg := validGoAccessRuntimeConfig()
 	cfg.Redis.Address = address
@@ -205,7 +205,7 @@ func startLifecycleFixtureOn(t *testing.T, address string, client *redis.Client,
 	// Without it the open alert copy is not configured and asks nothing, so
 	// the cases that publish an open alert and wait for it to be read need it.
 	link := httptest.NewServer(lifecycleLink(client))
-	t.Cleanup(link.Close)
+	cleanupAndLetGo(t, link.Close)
 	cfg.PhaseTwo.Linkd.ControlPlane = config.LinkdControlPlaneConfig{URL: link.URL, JWTSecret: "example-secret"}
 	if configure != nil {
 		configure(&cfg)
@@ -426,7 +426,7 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		t.Fatalf("start the bundle of %s: %v", workerID, err)
 	}
 	fixture.bundle, fixture.workerID = bundle, workerID
-	t.Cleanup(func() { fixture.closeBundle(bundle) })
+	cleanupAndLetGo(t, func() { fixture.closeBundle(bundle) })
 	// The Query Group is owned once the Leader has placed it on this Worker
 	// and the Worker holds its lease, which the bundle's own loops do on the
 	// wall clock.
@@ -455,6 +455,17 @@ func (fixture *lifecycleFixture) open(workerID string, client *http.Client) {
 		}
 		time.Sleep(20 * time.Millisecond) // fixed-wait: the poll interval of a condition wait bounded by the test deadline
 	}
+}
+
+// cleanupAndLetGo is t.Cleanup for what holds a whole runtime. The testing
+// package keeps a finished parallel subtest, and every cleanup it was given,
+// until its parent ends: twenty-four worlds side by side by twos held all of
+// their runtimes at once, near five gigabytes of them.
+func cleanupAndLetGo(t *testing.T, cleanup func()) {
+	t.Cleanup(func() {
+		cleanup()
+		cleanup = nil
+	})
 }
 
 // closeBundle shuts a bundle down the way a process stopping does: it
@@ -839,23 +850,6 @@ func (fixture *lifecycleFixture) progressSlots() (next, lastFull int64) {
 		fixture.t.Fatalf("Progress %q does not decode: %v", raw, err)
 	}
 	return stored.Progress.NextSlot, stored.Progress.LastFullSlot
-}
-
-// heldForNoOpenAlert is how many RECOVERY records the open alert gate has held
-// so far because the consumer holds no alert on the series, as the rounds
-// reported them.
-func (fixture *lifecycleFixture) heldForNoOpenAlert() uint64 {
-	fixture.observationsMu.Lock()
-	defer fixture.observationsMu.Unlock()
-	var held uint64
-	for _, observation := range fixture.observations {
-		for _, gate := range observation.OpenAlertGates {
-			if gate.Outcome == observability.OpenAlertGateHeldNoOpenAlert {
-				held += gate.Records
-			}
-		}
-	}
-	return held
 }
 
 // lifecycleLinkPrefix is where the fixture's link stub keeps each

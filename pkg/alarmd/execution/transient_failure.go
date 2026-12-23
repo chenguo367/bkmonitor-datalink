@@ -21,7 +21,7 @@ import (
 // read of the same range may not meet: the provider ran out of time, was
 // failing or shedding load, or gave no answer. A refusal of the query as it
 // is written, a limit it went past, and a whole answer that says it failed
-// are none - asking again gets the same.
+// are none - asking again gets the same, unless it is asked in parts then.
 func TransientAttempt(attempt RouteAttemptFact) bool {
 	if attempt.Result != RouteAttemptFailed {
 		return false
@@ -32,7 +32,7 @@ func TransientAttempt(attempt RouteAttemptFact) bool {
 	case status == http.StatusBadRequest:
 		// The provider answers a storage of its own that ran out of time
 		// as a bad request.
-		return attempt.Rejection != nil && attempt.Rejection.Class == RejectionClassStorageReadTimeout
+		return attempt.AskedOtherwise || attempt.Rejection != nil && attempt.Rejection.Class == RejectionClassStorageReadTimeout
 	case status != 0 || attempt.Request != nil && attempt.Request.AnswerStatus != 0:
 		return false
 	}

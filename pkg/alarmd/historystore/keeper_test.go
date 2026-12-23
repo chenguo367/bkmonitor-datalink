@@ -51,7 +51,8 @@ type storage struct {
 	tires    time.Duration  // from how long after a window on it has no answer for it
 	together sync.WaitGroup // reads that wait for each other to begin
 	waiting  int
-	reads    []int64 // the ends of the windows read
+	reads    []int64       // the ends of the windows read
+	given    time.Duration // how long the last read had
 }
 
 func (storage *storage) clock() time.Time {
@@ -64,6 +65,9 @@ func (storage *storage) read(ctx context.Context, spec execution.PhysicalQuerySp
 	storage.mu.Lock()
 	now, readable, arrives, count, moving := storage.now, storage.readable, storage.arrives, storage.series, storage.moving
 	storage.reads = append(storage.reads, spec.LogicalWindow.End)
+	if until, bounded := ctx.Deadline(); bounded {
+		storage.given = time.Until(until)
+	}
 	waits := storage.waiting > 0
 	if waits {
 		storage.waiting--
@@ -279,6 +283,25 @@ func TestWindowsAreSettledFromTheFirstRefusalOn(t *testing.T) {
 	answered := pointsOf(t, held.Refused(context.Background(), Refusal{Query: testQuery, Times: []int64{at}, Furthest: 24 * time.Hour}))
 	if point := answered[at]; len(point) != 2 || point[series("101")] != (Value{Number: float64(at / 60)}) {
 		t.Fatalf("Refused() = %v, want the two series' settled values", answered)
+	}
+}
+
+// A window of a query read in parts is given what those take, one read whole
+// the thirty seconds a settling read has.
+func TestAWindowReadInPartsIsGivenTheirTime(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		least, want time.Duration
+	}{{"whole", 0, 30 * time.Second}, {"in parts", 2 * time.Minute, 2 * time.Minute}} {
+		t.Run(test.name, func(t *testing.T) {
+			store, _ := newTestStore(t)
+			held := newWorkerOf(t, store, &storage{readable: 25 * time.Minute, arrives: 5 * time.Minute, series: 1})
+			held.Keeper.options.LeastForLater = func(execution.QueryPlanFacts) time.Duration { return test.least }
+			held.slots(t, startOfTest(), 1, 13)
+			if given := held.storage.given; given > test.want || given < test.want-5*time.Second {
+				t.Fatalf("a window's read was given %v, want %v", given, test.want)
+			}
+		})
 	}
 }
 

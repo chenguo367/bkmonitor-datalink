@@ -10,6 +10,7 @@
 package metric
 
 import (
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 	"slices"
@@ -69,9 +70,12 @@ type flowMetrics struct {
 	// reason, each reason built at zero.
 	pointsDropped *prometheus.CounterVec
 	// requestEnd is the requests sent, by how their end was asked.
-	requestEnd        *prometheus.CounterVec
-	decisionLag       prometheus.Histogram
-	outputRejectedAll prometheus.Counter
+	requestEnd *prometheus.CounterVec
+	// queriesInParts is the queries read in parts, by what they came to, and
+	// queryParts the requests for one, by result.
+	queriesInParts, queryParts *prometheus.CounterVec
+	decisionLag                prometheus.Histogram
+	outputRejectedAll          prometheus.Counter
 	// backend is the query backend's last answer and last failure, the
 	// dependency entry's health for the role (QueryBackendHealth).
 	backend *queryBackendBook
@@ -197,6 +201,22 @@ func newFlowMetrics(work *prometheus.CounterVec) flowMetrics {
 	for _, outcome := range observability.QueryRequestEndOutcomes {
 		m.requestEnd.WithLabelValues(outcome)
 	}
+	m.queriesInParts = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_in_parts_total",
+		Help: "Queries for the highest series read a part of them at a time, the storage having refused one for its samples " +
+			"(VM_SAMPLE_LIMIT), by what they came to: answered, every part and one answer made of them; failed, a part not " +
+			"answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the " +
+			"query in as many parts as one is read in, which no later read changes."}, []string{"outcome"})
+	for _, outcome := range queryInPartsOutcomes {
+		m.queriesInParts.WithLabelValues(outcome)
+	}
+	m.queryParts = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_parts_total",
+		Help: "Requests sent for one part of a query read in parts (access_query_in_parts_total), by result: answered; " +
+			"transient, no answer for a reason of the moment, read once more; sample_limit, refused for its samples and cut " +
+			"smaller for the next round; failed, refused otherwise. Each is one request to the query service and holds one " +
+			"query permit."}, []string{"result"})
+	for _, result := range accessuq.PartResults {
+		m.queryParts.WithLabelValues(result)
+	}
 	m.backend = &queryBackendBook{}
 	m.failures = make(map[string]prometheus.Counter, len(queryFailureReasons))
 	for _, reason := range queryFailureReasons {
@@ -225,6 +245,33 @@ func (r *Recorder) RecordPhysicalQuery(elapsed time.Duration, failure string) {
 	}
 	counter.Inc()
 	flow.backend.note(time.Now(), failure)
+}
+
+// What a query read in parts came to.
+const (
+	queryInPartsAnswered = "answered"
+	queryInPartsFailed   = "failed"
+	queryInPartsAtMost   = "at_most"
+)
+
+var queryInPartsOutcomes = []string{queryInPartsAnswered, queryInPartsFailed, queryInPartsAtMost}
+
+// RecordQueryInParts counts one query read in parts, and each request for one.
+func (r *Recorder) RecordQueryInParts(read accessuq.PartsRead) {
+	if r == nil {
+		return
+	}
+	outcome := queryInPartsFailed
+	switch {
+	case read.Most:
+		outcome = queryInPartsAtMost
+	case read.Read == read.Of:
+		outcome = queryInPartsAnswered
+	}
+	r.phaseTwo.flow.queriesInParts.WithLabelValues(outcome).Inc()
+	for _, result := range read.Results {
+		r.phaseTwo.flow.queryParts.WithLabelValues(result).Inc()
+	}
 }
 
 // RecordQueryRequestEnd counts one request sent by how its end was asked; an

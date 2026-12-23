@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -91,7 +92,7 @@ func warnLinkdUnconfigured(cfg config.Config, logger *observability.Logger) {
 	}
 	logger.WarnEvent("linkd_control_plane_unconfigured", "degraded", 0,
 		slog.String("detail", "no phase_two.linkd block: alerts are not read back from or closed at the link; the recovery gate "+
-			"passes a RECOVERY only for an alert this process opened, and no edit, absent, inactive or scope close is made"))
+			"passes a RECOVERY only for an alert in alarmd's own record of the ones it opened, and no edit, absent, inactive or scope close is made"))
 }
 
 // newActiveCopy is the copy for a deployment with the link's management
@@ -128,11 +129,11 @@ func recoveriesHeldWarning(logger *observability.Logger) func(activecopy.HeldRec
 // whose alerts do not go to the link (no phase_two.linkd block; one with the
 // block does not load without the control plane): never linked, so the
 // worker keeps no no-data end index, and the gate answers from own, the
-// record of the alerts this process opened, as it did before the link copy
-// existed.
+// record of the alerts alarmd opened.
 type openAlertCopyPort struct {
 	copy *activecopy.Copy
-	// own answers the gate when there is no copy; nil beside a copy.
+	// own answers the gate when there is no copy, from the record alarmd keeps
+	// in Redis; nil beside a copy.
 	own *activecopy.Own
 	// registerOwned also tells the effective-time maintenance which Plans
 	// this process evaluates; nil in tests that need only the copy.
@@ -185,8 +186,8 @@ func (port openAlertCopyPort) Holds(tenantID, strategyID, fingerprint string) (b
 }
 
 // Contains is the recovery gate's question: the link copy's answer where
-// the link is the destination, the record of this process's own opens
-// where it is not.
+// the link is the destination, the record of alarmd's own opens where it is
+// not.
 func (port openAlertCopyPort) Contains(tenantID, strategyID, fingerprint string) bool {
 	if port.copy == nil {
 		return port.own.Contains(tenantID, strategyID, fingerprint)
@@ -194,16 +195,25 @@ func (port openAlertCopyPort) Contains(tenantID, strategyID, fingerprint string)
 	return port.copy.Contains(tenantID, strategyID, fingerprint)
 }
 
-func (port openAlertCopyPort) TrackPlans(qg execution.QueryGroupIdentity, plans []execution.TrackedPlan) {
+func (port openAlertCopyPort) TrackPlans(ctx context.Context, qg execution.QueryGroupIdentity, plans []execution.TrackedPlan) {
 	keys := make([]activecopy.StrategyKey, 0, len(plans))
 	identities := make([]execution.PlanIdentity, 0, len(plans))
+	var first []openepisodes.Key
+	var gated []activecopy.StrategyKey
 	for _, plan := range plans {
 		key := activecopy.StrategyKey{TenantID: plan.Identity.TenantID, StrategyID: plan.Identity.StrategyID}
 		port.copy.Track(plan.Period, key)
-		port.own.Track(plan.Period, key)
-		port.episodes.Track(plan.Period, openepisodes.Key{TenantID: key.TenantID, StrategyID: key.StrategyID})
+		unread := port.episodes.Track(string(qg), plan.Period, openepisodes.Key{TenantID: key.TenantID, StrategyID: key.StrategyID})
+		if plan.Gated {
+			first, gated = append(first, unread...), append(gated, key)
+			port.own.Track(plan.Period, key)
+		}
 		keys, identities = append(keys, key), append(identities, plan.Identity)
 	}
+	for key, fingerprints := range port.episodes.Opened(ctx, first) {
+		port.copy.Recorded(activecopy.StrategyKey{TenantID: key.TenantID, StrategyID: key.StrategyID}, fingerprints)
+	}
+	port.own.Load(ctx, string(qg), gated...)
 	port.handover.notePlans(qg, keys)
 	if port.registerOwned != nil {
 		port.registerOwned(qg, identities)
@@ -217,6 +227,17 @@ func (port openAlertCopyPort) Acknowledged(events []contract.TriggerEventV1) {
 	port.own.Acknowledged(events)
 	port.record.Acknowledged(events, changed)
 	port.opens.Note(changed)
+}
+
+// KeepOpening and KeepAcknowledged keep own's record in Redis
+// (execution.OpenAlertKeeper); beside a copy there is no own and they do
+// nothing.
+func (port openAlertCopyPort) KeepOpening(ctx context.Context, events []contract.TriggerEventV1) {
+	port.own.Opening(ctx, events)
+}
+
+func (port openAlertCopyPort) KeepAcknowledged(ctx context.Context, events []contract.TriggerEventV1) {
+	port.own.Settle(ctx, events)
 }
 
 // OpenLevels is the copy's word on which Levels of the series' alert are

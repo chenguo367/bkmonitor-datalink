@@ -311,6 +311,7 @@ func (coordinator *SlotExecutionCoordinator) observeQueryCompleted(
 		ReasonCode: reason, Duration: time.Since(started), DurationKnown: true,
 		QueryFailure: facts, QueryStatus: providerStatusFacts(completion), QueryCodec: providerCodecFacts(completion),
 		QueryUnavailable: providerUnavailableFacts(completion), QueryTruncation: providerTruncationFacts(completion),
+		QueryParts:  providerPartsFacts(completion),
 		QueryRanges: providerRangeFacts(completion), QueryPointsDropped: pointsDroppedFacts(completion),
 		RequestTargets:   providerRequestTargets(completion),
 		EvaluationResult: evaluationResult, EvaluationReason: evaluationReason,
@@ -476,6 +477,17 @@ func providerTruncationFacts(completion execution.QueryExecutionCompletion) []ob
 // own range.
 // pointsDroppedFacts is the points every physical query of the completion
 // let go in its normalization, by reason; nil when none.
+func providerPartsFacts(completion execution.QueryExecutionCompletion) []observability.QueryPartsFacts {
+	var facts []observability.QueryPartsFacts
+	for _, item := range completion.PhysicalQueries {
+		if parts := item.RouteFacts.Parts; parts != nil {
+			facts = append(facts, observability.QueryPartsFacts{Digest: string(item.PhysicalQuery), Of: parts.Of, Read: parts.Read,
+				SideBySide: parts.SideBySide, Again: parts.Again, NotRead: parts.Failed, AtMost: parts.Most})
+		}
+	}
+	return facts
+}
+
 func pointsDroppedFacts(completion execution.QueryExecutionCompletion) *observability.PointDrops {
 	var dropped observability.PointDrops
 	for _, item := range completion.PhysicalQueries {

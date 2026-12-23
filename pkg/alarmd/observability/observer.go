@@ -3246,6 +3246,8 @@ type Observation struct {
 	// QueryTruncation is every physical query of the completion whose
 	// answer may have been cut by the query service's terms cap.
 	QueryTruncation []QueryTruncationFacts
+	// QueryParts is every physical query of the completion read in parts.
+	QueryParts []QueryPartsFacts
 	// QueryRanges is every primary physical query of the completion with the
 	// range it asked and accepts.
 	QueryRanges []QueryRangeFacts

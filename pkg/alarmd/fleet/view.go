@@ -1851,6 +1851,8 @@ type Anomaly struct {
 	// HistoryStore is on a row whose history the storage refused to read for
 	// its samples: where alarmd's own points in its place are.
 	HistoryStore *HistoryStoreFacts `json:"history_store,omitempty"`
+	// QueryParts is on the row of an object whose query is read in parts.
+	QueryParts *QueryPartsFacts `json:"query_parts,omitempty"`
 	// ReadHold is on rows of KindReadHeld: the hold alarmd reads the object
 	// with, the arrival age it was measured from, and the time_delay that
 	// would need none.
@@ -2488,9 +2490,10 @@ type RebalanceFacts struct {
 	ShardAware *ShardAwareFacts `json:"shard_aware,omitempty"`
 	// RealtimeInput is the same round's realtime input gate (016 B7): open
 	// while every ready worker declares realtime-input.v1, the ready workers
-	// that do not by id. While it is closed every REAL_TIME item is read
+	// that do not by id. While one does not every REAL_TIME item is read
 	// polled, detected as ever, and counted
-	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}.
+	// alarmd_catalog_noted_objects{reason="REALTIME_INPUT_HELD"}; with none
+	// ready the gate reads closed too, and an item read in process stays so.
 	RealtimeInput *RealtimeInputFacts `json:"realtime_input,omitempty"`
 	// SaltPieces is the same round's salt pieces gate (016 section 4): open
 	// while every ready worker declares salt-pieces.v1, the ready workers

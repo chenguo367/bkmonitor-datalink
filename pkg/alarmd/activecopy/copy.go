@@ -11,9 +11,11 @@
 // link holds an active alert on, as the recovery gate and the no-data end
 // ask it (contract.OpenAlertSet, execution.OpenAlertJudge).
 //
-// The copy knows a fingerprint in one of three ways: this process sent its
+// The copy knows a fingerprint in one of four ways: this process sent its
 // ABNORMAL and the broker took it (own_sent); the link's search found an
-// active alert of it (search_hit); or the search found none (search_miss).
+// active alert of it (search_hit); the search found none (search_miss); or
+// alarmd's record of the episodes it opened held it open when this process
+// first evaluated its strategy (recorded).
 // Anything else is unknown. Only what a caller asks about is ever refreshed:
 // a fingerprint the gate holds a RECOVERY for, or the no-data end needs a
 // judgement on, that the copy has no current word on is queued, and a pass
@@ -28,8 +30,10 @@
 // the next round answers it: hold one round. Deciding, checking and sending
 // inside the evaluation (decide/check/send) would put the link's latency and
 // its 429s inside every Slot's evaluation; holding costs one evaluation
-// interval of delay, only for fingerprints the copy had no word on - after
-// this process started, after a RECOVERY was sent, or once a word aged out.
+// interval of delay, only for fingerprints the copy had no word on - after a
+// RECOVERY was sent, or once a word aged out. After this process started, the
+// record answers the first question, and has the link asked for the next: a
+// round held at every start is a day of a strategy evaluated once a day.
 //
 // A read that failed or was refused (429) answers nothing: the fingerprints
 // stay queued and held, counted. A miss is the link's word only once a
@@ -130,8 +134,11 @@ func UntrackedAfter(period time.Duration) time.Duration {
 type Answer string
 
 const (
-	AnswerOwnSent    Answer = "own_sent"
-	AnswerSearchHit  Answer = "search_hit"
+	AnswerOwnSent   Answer = "own_sent"
+	AnswerSearchHit Answer = "search_hit"
+	// AnswerRecorded is an alert open by alarmd's own record, as the process
+	// before this one left it: it answers until the link does.
+	AnswerRecorded   Answer = "recorded"
 	AnswerSearchMiss Answer = "search_miss"
 	// AnswerYoungMiss is a run of misses shorter than MissMinAge: held by
 	// the gate, not judged by the no-data end.
@@ -148,7 +155,7 @@ const (
 )
 
 // Answers lists every Answer, for the metric that pre-creates them all.
-var Answers = []Answer{AnswerOwnSent, AnswerSearchHit, AnswerSearchMiss, AnswerYoungMiss, AnswerUnknown, AnswerFull,
+var Answers = []Answer{AnswerOwnSent, AnswerSearchHit, AnswerRecorded, AnswerSearchMiss, AnswerYoungMiss, AnswerUnknown, AnswerFull,
 	AnswerLinkUnsupported}
 
 // Pass outcomes. Closed: a metric label.
@@ -228,6 +235,7 @@ const (
 	kindOwnSent kind = iota + 1
 	kindHit
 	kindMiss
+	kindRecorded
 )
 
 type word struct {
@@ -240,7 +248,7 @@ type word struct {
 	// Nil is not known - a word from a search, or one from before a restart.
 	levels []uint32
 	// recoveredAt is when the broker took a RECOVERY of the alert a search
-	// found, zero for none.
+	// found or the record holds, zero for none.
 	recoveredAt time.Time
 }
 
@@ -252,20 +260,23 @@ func (w word) life() time.Duration {
 		return OwnLife
 	case kindHit:
 		return HitLife
+	case kindRecorded:
+		return 0
 	}
 	return MissLife
 }
 
-// stands says the word on m still answers. A hit waits HitWaits, but once a
-// RECOVERY of its alert was taken no more than its life: that alert is over,
-// or open at another Level, which the link is asked. The others wait for
-// their life, or for the next rounds of a strategy evaluated less often: there
-// is a miss of every series asked about, and a send of every event that opened
-// an alert nothing ends, and a longer wait would keep them all.
+// stands says the word on m still answers. A hit waits HitWaits, and so does a
+// recorded alert, but once a RECOVERY of its alert was taken no more than its
+// life: that alert is over, or open at another Level, which the link is asked.
+// The others wait for their life, or for the next rounds of a strategy
+// evaluated less often: there is a miss of every series asked about, and a send
+// of every event that opened an alert nothing ends, and a longer wait would
+// keep them all.
 func (c *Copy) stands(m member, w word, now time.Time) bool {
 	waits := HitWaits
 	switch {
-	case w.kind != kindHit:
+	case w.kind == kindOwnSent || w.kind == kindMiss:
 		waits = max(w.life(), untrackedPeriods*c.tracked[m.key].period)
 	case !w.recoveredAt.IsZero():
 		waits = w.life()
@@ -404,7 +415,7 @@ func (c *Copy) Holds(tenantID, strategyID, fingerprint string) (held, judged boo
 	answer, open := c.lookup(m, c.options.Now())
 	c.answers[answer]++
 	switch answer {
-	case AnswerOwnSent, AnswerSearchHit:
+	case AnswerOwnSent, AnswerSearchHit, AnswerRecorded:
 		return open, true
 	case AnswerSearchMiss:
 		return false, true
@@ -514,7 +525,7 @@ func (c *Copy) lookup(m member, now time.Time) (Answer, bool) {
 	if w, ok := c.words[m]; ok && c.stands(m, w, now) {
 		// A young miss is asked again only once a search can see what the
 		// first could not.
-		if now.Sub(w.at) > w.life() || w.kind == kindMiss && !w.judgedMiss() && now.Sub(w.firstMiss) >= MissMinAge {
+		if now.Sub(w.at) >= w.life() || w.kind == kindMiss && !w.judgedMiss() && now.Sub(w.firstMiss) >= MissMinAge {
 			c.queue(m)
 		}
 		switch {
@@ -522,6 +533,8 @@ func (c *Copy) lookup(m member, now time.Time) (Answer, bool) {
 			return AnswerOwnSent, true
 		case w.kind == kindHit:
 			return AnswerSearchHit, true
+		case w.kind == kindRecorded:
+			return AnswerRecorded, true
 		case w.judgedMiss():
 			return AnswerSearchMiss, false
 		}
@@ -551,9 +564,9 @@ func (c *Copy) queue(m member) bool {
 // Acknowledged takes the envelopes the broker acknowledged: an ABNORMAL is
 // the copy's own word that the alert is open; a RECOVERY makes the copy
 // forget it, so the next question about the fingerprint is asked of the
-// link, and has the link asked again about an alert a search found. Only
-// envelopes the link sees count: a compatibility-protocol one
-// goes elsewhere, and one without a fingerprint opens nothing.
+// link, and has the link asked again about an alert a search found or the
+// record holds. Only envelopes the link sees count: a compatibility-protocol
+// one goes elsewhere, and one without a fingerprint opens nothing.
 //
 // It returns the envelopes that change alarmd's record of the episodes it
 // opened (package openepisodes): an ABNORMAL the copy held no own send of
@@ -618,7 +631,7 @@ func (c *Copy) Acknowledged(events []contract.TriggerEventV1) []contract.Trigger
 				// Which Levels are open is not known: the episode stays, and
 				// the link is asked whether the alert does. Until it says so,
 				// the RECOVERY is sent again for no longer than a hit's life.
-				if known && old.kind == kindHit {
+				if known && (old.kind == kindHit || old.kind == kindRecorded) {
 					old.recoveredAt = now
 					c.set(m, old)
 					c.queue(m)
@@ -689,6 +702,23 @@ func openLevels(open []uint32, results []contract.LevelResultV1) []uint32 {
 		}
 	}
 	return next
+}
+
+// Recorded takes the alerts alarmd's record holds open of a strategy this
+// process evaluates for the first time. What the copy knows already stands.
+func (c *Copy) Recorded(key StrategyKey, fingerprints []string) {
+	if c == nil {
+		return
+	}
+	now := c.options.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, fingerprint := range fingerprints {
+		m := member{key: key, fingerprint: fingerprint}
+		if _, known := c.words[m]; !known && len(c.words)+len(c.queued) < MaxEntries {
+			c.set(m, word{kind: kindRecorded, at: now})
+		}
+	}
 }
 
 // Track notes strategies this process evaluates, every period. A strategy

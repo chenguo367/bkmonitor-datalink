@@ -27,8 +27,9 @@ type levelCopy struct {
 	acknowledged []contract.TriggerEventV1
 }
 
-func (c *levelCopy) Contains(string, string, string) bool                             { return true }
-func (c *levelCopy) TrackPlans(execution.QueryGroupIdentity, []execution.TrackedPlan) {}
+func (c *levelCopy) Contains(string, string, string) bool { return true }
+func (c *levelCopy) TrackPlans(context.Context, execution.QueryGroupIdentity, []execution.TrackedPlan) {
+}
 func (c *levelCopy) Acknowledged(events []contract.TriggerEventV1) {
 	c.acknowledged = append(c.acknowledged, events...)
 }

@@ -855,7 +855,7 @@ func BuildCatalog(ctx context.Context, request BuildRequest) (Catalog, error) {
 			}
 			continue
 		}
-		if candidate.multiDetect != "" && !request.MultiDetect.Admitted {
+		if candidate.multiDetect != "" && !request.MultiDetect.admits(lastGood[source.SourceID]) {
 			// Compiled whole, and held out of the Catalog until every ready
 			// worker can run it: a reversible capability refusal, the alerts
 			// it holds left open, the Plan back on the round that admits it.

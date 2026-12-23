@@ -182,6 +182,11 @@ type QueryAttempt struct {
 	// its digest and the result reference are the unsliced query's.
 	Slice InputSlice
 
+	// Primary is set on the formal read of the query's own points, not a
+	// comparison's earlier ones: what it is refused says how the query is to
+	// be read from then on.
+	Primary bool
+
 	// Earlier is the missed rounds the query is asked from earlier for; nil
 	// asks for its own range alone. As a slice does, it shapes the request
 	// and nothing the query is known by.
@@ -253,6 +258,10 @@ type RouteAttemptFact struct {
 	// deadlines access planned it under; nil until access annotates a
 	// failed attempt.
 	Planned *PlannedQueryFacts `json:",omitempty"`
+	// AskedOtherwise is set on a query refused as it was asked that is read
+	// in parts, or in more, from the next time on: what it was refused for
+	// says nothing of that read.
+	AskedOtherwise bool `json:",omitempty"`
 }
 
 // Which context's deadline governed a request, and which context had expired
@@ -449,7 +458,10 @@ const (
 	// ResponseFailureLimitEarlierGroups is a query asked from earlier
 	// answered with as many groups as its source answers at most: groups of
 	// the query's own range may be among the ones left out.
-	ResponseFailureLimitEarlierGroups  = "limit_earlier_groups"
+	ResponseFailureLimitEarlierGroups = "limit_earlier_groups"
+	// ResponseFailureInfiniteValue is a query read in parts whose metric merge
+	// comes to an infinite value, which the provider has no way to answer.
+	ResponseFailureInfiniteValue       = "infinite_value"
 	ResponseFailureFormatUnsupported   = "format_unsupported"
 	ResponseFailureFrameInvalid        = "frame_invalid"
 	ResponseFailureSchemaInvalid       = "schema_invalid"
@@ -497,7 +509,7 @@ func ResponseRouteDetail(class string) string {
 	switch class {
 	case ResponseFailureIsPartialMissing, ResponseFailureOffRequestGrid,
 		ResponseFailureNamedOutputContract, ResponseFailureNamedOutputDuplicateKey,
-		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords, ResponseFailureLimitEarlierGroups,
+		ResponseFailureLimitResponseBytes, ResponseFailureLimitSeriesBytes, ResponseFailureLimitTotalSeries, ResponseFailureLimitTotalRecords, ResponseFailureLimitEarlierGroups, ResponseFailureInfiniteValue,
 		ResponseFailureLimitFrameBytes, ResponseFailureLimitFrameSeries, ResponseFailureLimitDictionary,
 		ResponseFailureFormatUnsupported, ResponseFailureFrameInvalid, ResponseFailureSchemaInvalid,
 		ResponseFailureFooterMissing, ResponseFailureFooterCountMismatch:
@@ -597,6 +609,21 @@ type ProviderRouteFacts struct {
 	// points instead (access.HistoryStore): the attempts beside it are the
 	// refusal. Omitted on every other route.
 	HistoryStore *HistoryStoreFact `json:",omitempty"`
+	// Parts is how a query read in parts was. Omitted for every other.
+	Parts *QueryPartsFact `json:",omitempty"`
+}
+
+// QueryPartsFact is a query read in parts: how many it was to be read in and
+// how many were answered, the most read at once and those read again, which
+// part was not answered, and whether that one was refused with the query in as
+// many parts as there may be.
+type QueryPartsFact struct {
+	Of         int    `json:"of"`
+	Read       int    `json:"read"`
+	SideBySide int    `json:"side_by_side,omitempty"`
+	Again      int    `json:"again,omitempty"`
+	Failed     string `json:"failed,omitempty"`
+	Most       bool   `json:"most,omitempty"`
 }
 
 // HistoryStoreFact is how many settled points a refused history read was

@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -208,6 +209,53 @@ func TestAFailedWriteAndAFullQueueAreCounted(t *testing.T) {
 	}
 	if stats := w.writer.Stats(); stats[openepisodes.OutcomeQueueFull] != 1 || time.Since(started) > time.Second {
 		t.Fatalf("stats %v after %v", stats, time.Since(started))
+	}
+}
+
+// What a worker acknowledged and had not written when its loop ended is in the
+// record once a Query Group is let go of: the next owner reads it there.
+func TestWhatIsQueuedIsWrittenBeforeAQueryGroupIsLetGoOf(t *testing.T) {
+	server := redistest.Start(t)
+	if server == nil {
+		t.Skip("no redis-server")
+	}
+	client := server.Client()
+	w := newWorker(t, client, &clock{at: time.Unix(1_800_000_000, 0)})
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	w.writer.Run(stopped)
+	first := []contract.TriggerEventV1{envelope(contract.TriggerEventAbnormal, 1), envelope(contract.TriggerEventAbnormal, 2)}
+	w.writer.Acknowledged(first, w.copy.Acknowledged(first))
+	// A Query Group released on a context that ended already is not a Redis
+	// that does not answer: the next one's Flush still waits.
+	w.writer.Flush(stopped)
+	second := []contract.TriggerEventV1{envelope(contract.TriggerEventRecovery, 1)}
+	w.writer.Acknowledged(second, w.copy.Acknowledged(second))
+	w.writer.Flush(context.Background())
+	if record := load(t, client); len(record.Entries) != 1 || record.Entries[0].Fingerprint != fp(2) || w.writer.Pending() != 0 {
+		t.Fatalf("record %+v, %d batches pending, want the second episode alone", record, w.writer.Pending())
+	}
+}
+
+// A Redis that takes the connection and answers nothing holds the Query
+// Groups let go of up for one wait together, not for one each.
+func TestARedisThatDoesNotAnswerIsWaitedForOnce(t *testing.T) {
+	silent, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = silent.Close() })
+	client := redis.NewClient(&redis.Options{Addr: silent.Addr().String()})
+	t.Cleanup(func() { _ = client.Close() })
+	w := newWorker(t, client, &clock{at: time.Unix(1_800_000_000, 0)})
+	started := time.Now()
+	for n := 1; n <= 20; n++ {
+		event := []contract.TriggerEventV1{envelope(contract.TriggerEventAbnormal, n)}
+		w.writer.Acknowledged(event, w.copy.Acknowledged(event))
+		w.writer.Flush(context.Background())
+	}
+	if took := time.Since(started); took > 5*time.Second {
+		t.Fatalf("20 Query Groups let go of took %v, want about one wait of a second", took)
 	}
 }
 

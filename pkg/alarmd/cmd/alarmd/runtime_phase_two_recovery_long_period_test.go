@@ -48,19 +48,18 @@ func (fixture *lifecycleFixture) attemptAfterPasses(round int64) {
 	fixture.mustAttempt(round)
 }
 
-// The alert of a strategy evaluated every minute up to every day recovers, whichever process opened it: in the first
-// round under the threshold when the process that opened it judges it, and in the second once another took over - a
-// restart, a move to another worker - as the new one asks the link in the first. Before, a period of ten minutes held
-// every RECOVERY for good, and one of six those of alerts opened before the process started.
+// The alert of a strategy evaluated every minute up to every day recovers in the first round under the threshold,
+// whichever process opened it: one that took over - a restart, a move to another worker - reads what it left open. Held
+// a round to ask the link, the alert of a strategy evaluated once a day would stay open a day. Before that, a period of
+// ten minutes held every RECOVERY for good, and one of six those of alerts opened before the process started.
 func TestTheAlertOfAStrategyOfALongPeriodRecovers(t *testing.T) {
 	for _, period := range []time.Duration{time.Minute, 5 * time.Minute, 10 * time.Minute, 30 * time.Minute, time.Hour, 24 * time.Hour} {
 		for _, test := range []struct {
 			name, worker string
-			recovers     int64
 		}{
-			{name: "the same process", recovers: 2},
-			{name: "the worker restarted", worker: "alarmd-worker-0", recovers: 3},
-			{name: "moved to another worker", worker: "alarmd-worker-1", recovers: 3},
+			{name: "the same process"},
+			{name: "the worker restarted", worker: "alarmd-worker-0"},
+			{name: "moved to another worker", worker: "alarmd-worker-1"},
 		} {
 			t.Run(period.String()+" "+test.name, func(t *testing.T) {
 				fixture := startLongPeriodFixture(t, lifecycleStrategy{revision: 7, noDataOff: true, interval: int64(period / time.Second)})
@@ -81,16 +80,37 @@ func TestTheAlertOfAStrategyOfALongPeriodRecovers(t *testing.T) {
 					if len(recovered) == 0 {
 						continue
 					}
-					if round != test.recovers || recovered[0].DedupeMD5 != opened[0].DedupeMD5 {
-						t.Fatalf("recovered in round %d under %s, want round %d under the alert's %s", round, recovered[0].DedupeMD5,
-							test.recovers, opened[0].DedupeMD5)
+					if round != 2 || recovered[0].DedupeMD5 != opened[0].DedupeMD5 {
+						t.Fatalf("recovered in round %d under %s, want round 2 under the alert's %s", round, recovered[0].DedupeMD5,
+							opened[0].DedupeMD5)
 					}
 					return
 				}
-				t.Fatalf("not recovered in four rounds under the threshold, want it in round %d; held %+v", test.recovers,
+				t.Fatalf("not recovered in four rounds under the threshold, want it in the first; held %+v",
 					fixture.activeCopyPort().copy.Stats().Held)
 			})
 		}
+	}
+}
+
+// The alert opened by a process as it stops - its loops ended, the record not written yet - recovers in the next
+// process's first round under the threshold too.
+func TestTheAlertOpenedAsAProcessStopsRecoversInTheNextOnesFirstRound(t *testing.T) {
+	fixture := startLongPeriodFixture(t, lifecycleStrategy{revision: 7, noDataOff: true, interval: 24 * 3600})
+	fixture.serve(false, 90, lifecycleHostA)
+	requireSettledView(t, context.Background(), fixture.bundle)
+	fixture.bundle.cancelMaintain()
+	fixture.mustAttempt(1)
+	opened := fixture.thresholdEventsFor(lifecycleHostA)
+	if len(opened) != 1 || opened[0].EventKind != contract.TriggerEventAbnormal {
+		t.Fatalf("round 1 sent %+v, want one ABNORMAL", opened)
+	}
+	fixture.publishOpenAlert(opened[0].DedupeMD5)
+	fixture.replace("alarmd-worker-1")
+	fixture.serve(false, 5, lifecycleHostA)
+	fixture.mustAttempt(2)
+	if recovered := recoveriesOf(fixture.thresholdEventsFor(lifecycleHostA)); len(recovered) != 1 || recovered[0].DedupeMD5 != opened[0].DedupeMD5 {
+		t.Fatalf("round 2 sent %+v, want the alert's RECOVERY", recovered)
 	}
 }
 
@@ -136,10 +156,8 @@ func (fixture *lifecycleFixture) countEvents(counts map[int64]int) {
 }
 
 // A strategy evaluated every minute whose one series has a point every quarter of an hour: the rounds between read
-// nothing, and its alert recovers on the first point under the threshold all the same. When another process opened it,
-// that is so for a metric - the rounds without the series ask the link for its alert, to close it should it stay gone -
-// and one point later for events, whose alert absence does not end: the first point asks. Before, the alert of an
-// event strategy never recovered, as each point found the strategy untracked since the last.
+// nothing, and its alert recovers on the first point under the threshold all the same, whichever process opened it.
+// Before, the alert of an event strategy never recovered, as each point found the strategy untracked since the last.
 func TestTheAlertOfASparseSeriesRecovers(t *testing.T) {
 	// The other process takes over once the first point has left every range asked, so nothing asks for its alert but
 	// what this case is about.
@@ -147,13 +165,12 @@ func TestTheAlertOfASparseSeriesRecovers(t *testing.T) {
 	for _, test := range []struct {
 		name, worker string
 		edit         func(map[string]any)
-		recovers     int64
 	}{
-		{name: "a metric, the same process", recovers: 1 + every},
-		{name: "a metric, moved to another worker", worker: "alarmd-worker-1", recovers: 1 + every},
-		{name: "events, the same process", edit: asEvents, recovers: 1 + every},
-		{name: "events, the worker restarted", worker: "alarmd-worker-0", edit: asEvents, recovers: 1 + 2*every},
-		{name: "events, moved to another worker", worker: "alarmd-worker-1", edit: asEvents, recovers: 1 + 2*every},
+		{name: "a metric, the same process"},
+		{name: "a metric, moved to another worker", worker: "alarmd-worker-1"},
+		{name: "events, the same process", edit: asEvents},
+		{name: "events, the worker restarted", worker: "alarmd-worker-0", edit: asEvents},
+		{name: "events, moved to another worker", worker: "alarmd-worker-1", edit: asEvents},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			fixture := startLongPeriodFixture(t, lifecycleStrategy{revision: 7, noDataOff: true, edit: test.edit})
@@ -177,13 +194,13 @@ func TestTheAlertOfASparseSeriesRecovers(t *testing.T) {
 				}
 				fixture.attemptAfterPasses(round)
 				if recovered := recoveriesOf(fixture.thresholdEventsFor(lifecycleHostA)); len(recovered) > 0 {
-					if round != test.recovers {
-						t.Fatalf("recovered in round %d, want %d", round, test.recovers)
+					if round != 1+every {
+						t.Fatalf("recovered in round %d, want %d", round, 1+every)
 					}
 					return
 				}
 			}
-			t.Fatalf("not recovered in three points under the threshold, want it in round %d; held %+v", test.recovers,
+			t.Fatalf("not recovered in three points under the threshold, want it in round %d; held %+v", 1+every,
 				fixture.activeCopyPort().copy.Stats().Held)
 		})
 	}

@@ -25,13 +25,16 @@ type timedMissedReads struct {
 	start *coldStart
 	mu    sync.Mutex
 	// read and noTime are how many slices it was asked for in, by what
-	// became of the round.
+	// became of the round, and series how many it was told their own reads'
+	// primaries had.
 	read, noTime int
+	series       uint64
 }
 
 func (source *timedMissedReads) ReadMissedRounds(_ context.Context, request execution.MissedReadRequest) execution.MissedRead {
 	source.mu.Lock()
 	defer source.mu.Unlock()
+	source.series += request.PrimarySeries
 	takes, outcome := time.Duration(request.AnsweredMillis)*time.Millisecond, execution.ReaskReasked
 	if source.start.now().Add(takes + time.Duration(len(request.Rounds))*request.RoundTime).After(request.Until) {
 		outcome = execution.ReaskNoTime
@@ -82,6 +85,11 @@ func TestAMissedRoundLeavesARoundTheTimeOfItsSlices(t *testing.T) {
 	}
 	if reads.read == 0 || reads.noTime == 0 {
 		t.Fatalf("the missed round was asked for in %d slices and given up for time in %d: the case needs both", reads.read, reads.noTime)
+	}
+	// Two of each of the ten hosts: a missed round of a source that answers so
+	// many at most is asked for by how many the slice has.
+	if reads.series != 20 {
+		t.Errorf("the slices had %d series between them as the missed round was asked for, want all twenty", reads.series)
 	}
 	t.Logf("%d slices in %v; the missed round asked for in %d, no time for it in %d", len(start.asked), took, reads.read, reads.noTime)
 }

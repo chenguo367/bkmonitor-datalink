@@ -75,6 +75,18 @@ Labels: `reason`
 
 Physical queries that did not answer, by what their last failed attempt says: timeout, refused (the backend answered no), not_found (its status names something that does not exist), transport, decode (the answer broke the wire contract), other, sample_limit (the backend refused the query as reading more samples than it serves in one query, VM_SAMPLE_LIMIT; which Query Group it was is on the fleet's page). Closed set.
 
+## alarmd_access_query_in_parts_total
+
+Labels: `outcome`
+
+Queries for the highest series read a part of them at a time, the storage having refused one for its samples (VM_SAMPLE_LIMIT), by what they came to: answered, every part and one answer made of them; failed, a part not answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the query in as many parts as one is read in, which no later read changes.
+
+## alarmd_access_query_parts_total
+
+Labels: `result`
+
+Requests sent for one part of a query read in parts (access_query_in_parts_total), by result: answered; transient, no answer for a reason of the moment, read once more; sample_limit, refused for its samples and cut smaller for the next round; failed, refused otherwise. Each is one request to the query service and holds one query permit.
+
 ## alarmd_access_query_points_dropped_total
 
 Labels: `reason`
@@ -189,7 +201,7 @@ What the copy holds: known (fingerprints with a word) and queued (waiting for a 
 
 Labels: `answer`
 
-The recovery gate's and the no-data end's lookups by how the copy answered: own_sent (this process's acknowledged ABNORMAL, within 24 hours or 4 of the strategy's periods), search_hit (an active alert the link's search found, within 96 hours; past 5 minutes the question it answers has the link asked again), search_miss (two misses at least 2 minutes apart, within an hour or 4 of the strategy's periods), young_miss (one run of misses shorter than that: held, not judged), unknown (no current word: queued for the next pass, held meanwhile), full (unknown and not queued, the copy at its bound), link_unsupported (unknown while the link answers it cannot search: queued for the retry, held meanwhile).
+The recovery gate's and the no-data end's lookups by how the copy answered: own_sent (this process's acknowledged ABNORMAL, within 24 hours or 4 of the strategy's periods), search_hit (an active alert the link's search found, within 96 hours; past 5 minutes the question it answers has the link asked again), recorded (open by alarmd's own record when this process first evaluated its strategy, until the link answers), search_miss (two misses at least 2 minutes apart, within an hour or 4 of the strategy's periods), young_miss (one run of misses shorter than that: held, not judged), unknown (no current word: queued for the next pass, held meanwhile), full (unknown and not queued, the copy at its bound), link_unsupported (unknown while the link answers it cannot search: queued for the retry, held meanwhile).
 
 ## alarmd_active_copy_misses_forgotten_total
 
@@ -1059,13 +1071,13 @@ Planned handovers - a Query Group this Worker is no longer desired for - by how 
 
 Labels: `direction`
 
-Open alerts the handover ledgers carried, by direction: exported (written for the next owner) and imported (taken from the previous one into the recovery gate's record; one the record already held from a later ABNORMAL is not counted). Both series exist from startup. Reader: the release acceptance, from /metrics after each deploy.
+Open alerts the handover ledgers carried, by direction: exported (written for the next owner) and imported (taken from the previous one into the recovery gate's record, where the runtime Redis does not have them all: the previous owner ran a version before that record, or its last write failed; one the record already held from a later ABNORMAL is not counted). Both series exist from startup. Reader: the release acceptance, from /metrics after each deploy.
 
 ## alarmd_handover_ledger_total
 
 Labels: `result`
 
-Query Groups' handover ledgers, by result: what a process that lets a Query Group go (moved away, declined, stopping, or opened and never started) writes under the Query Group's fence before it releases the lease, and its next owner reads once it holds it. It carries what the lookback had of the Query Group - its Slots on the reread ladder and its series_late state - written wherever the process runs a lookback, and the recovery gate's record of the open alerts where that gate answers from its own record (recovery_gate_source{source="own"}: without it the next owner holds every RECOVERY of an alert the previous one opened); where the gate answers from the link's copy, that part is empty. On the writer: written; empty (nothing to hand over, nothing written); write_failed (refused by the fence - the handover's grace ran out first - or Redis failed: the next owner does as before the ledger). On the reader, for each Query Group taken over - not one this process rebuilt, which it held the epoch before: loaded; absent; stale (left by an owner before the previous one, which left none: not read); unreadable; read_failed. Every result has a series at startup; loaded is read against the previous owners' written. Reader: the release acceptance, from /metrics after each deploy.
+Query Groups' handover ledgers, by result: what a process that lets a Query Group go (moved away, declined, stopping, or opened and never started) writes under the Query Group's fence before it releases the lease, and its next owner reads once it holds it. It carries what the lookback had of the Query Group - its Slots on the reread ladder and its series_late state - written wherever the process runs a lookback, and, where the recovery gate answers from its own record (recovery_gate_source{source="own"}), the open alerts, for a version that does not keep them in the runtime Redis (open_alert_record_total); where the gate answers from the link's copy, that part is empty. On the writer: written; empty (nothing to hand over, nothing written); write_failed (refused by the fence - the handover's grace ran out first - or Redis failed: the next owner does as before the ledger). On the reader, for each Query Group taken over - not one this process rebuilt, which it held the epoch before: loaded; absent; stale (left by an owner before the previous one, which left none: not read); unreadable; read_failed. Every result has a series at startup; loaded is read against the previous owners' written. Reader: the release acceptance, from /metrics after each deploy.
 
 ## alarmd_heap_inuse_live_bytes
 
@@ -1687,6 +1699,18 @@ Labels: `observer`
 
 Panics an observer raised and the fan-out recovered, by observer; every other observer still received the observation. entry is a panic before any member. Any count is a defect. Reader: the release acceptance, at +5 and +15 minutes after each deploy (its observer_panics column).
 
+## alarmd_open_alert_record_alerts
+
+Labels: `kind`
+
+The alerts of that record in this process: known (open), and unwritten (changed here and not yet in the runtime Redis: lost if the process is killed now).
+
+## alarmd_open_alert_record_total
+
+Labels: `result`
+
+The record of the alerts alarmd opened, which the recovery gate answers from where phase_two.linkd is not configured (recovery_gate_source{source="own"}), by what became of it. Per alert: written (its entry written or removed in the runtime Redis), write_failed (it did not land: written again at the strategy's next Slot, the events sent all the same), given_up (still unwritten when its Query Group left this process: the next owner does not know the alert, or knows one too many), passed_unknown (a RECOVERY sent once for its series in the first day of a strategy's record, which cannot say whether an alert was open before it: an orphan at the consumer unless one was), expired (removed after 30 days without an ABNORMAL), evicted (let go of in this process at its bound of 1,048,576 alerts). Per read of a strategy's record, before its first Slot here and once a day: loaded; absent (there was none: its first day begins); read_failed (the RECOVERYs of alerts this process does not know are held until it reads, tried again at the next Slot). Every result has a series at startup where the gate answers from own, and none where it does not.
+
 ## alarmd_open_episode_gate_total
 
 Labels: `outcome`
@@ -1741,7 +1765,7 @@ Events decided that the protocol has no message for, by the event's resolved wir
 
 Labels: `refusal`
 
-Slots whose events the broker acknowledged and whose State write the ownership store then refused, by the refusal: the Slot stops there, Progress does not move, and the next owner redoes it from Progress and sends the same events again (same event identities). Counted where the Slot holds both facts, once per Slot. A planned handover or stop that waits for the Slot keeps this at zero; what is left is a Slot that outlived its lease - a crash, a hung Slot, a drain deadline - and a lease lost to the store. ownership_refusals_total{site="state_apply"} counts every refused State write, with or without events before it; this is the subset that sent something. Every refusal has a series at startup. Reader: the release acceptance, from /metrics after each deploy.
+Slots that sent their events and stopped with their State not written: Progress does not move, and the next owner redoes the Slot from Progress and sends the same events again (same event identities). By why: the ownership store's refusal of the State write, the broker having acknowledged the events; or SLOT_CANCELLED, a Slot cancelled from above - a stop's drain deadline, its Query Group leaving - after the acknowledgement or while the events were on their way, when whether they landed is not known. Counted where the Slot holds both facts, once per Slot; the ends of series that stopped arriving are sent apart, one not acknowledged stays due, and none is counted here. A planned handover or stop that waits for the Slot keeps this at zero; what is left is a Slot that outlived its lease - a crash, a hung Slot, a drain deadline - and a lease lost to the store. ownership_refusals_total{site="state_apply"} counts every refused State write, with or without events before it; the refusals here are the subset that sent something. Every value has a series at startup. What a process counts while it stops comes after its last scrape: its stop record has the total (alarmd-cli lifecycle.get, output_unapplied), but for the Slots that had not returned when it was written (drain.unreturned). Reader: the release acceptance, from /metrics and the stop records after each deploy.
 
 ## alarmd_ownership_assignment_sweep_scan_pages_total
 
@@ -2309,7 +2333,7 @@ Assignments the latest rebalance round on this Control Leader planned to move fr
 
 Labels: `source`
 
-1 for what this process's recovery gate and no-data end answer from, 0 for the other, from startup: own (the alerts this process opened and the broker took, where phase_two.linkd is not configured: an alert another process opened is not seen, and its RECOVERY is held) or copy (alarmd's copy of the link's active alerts). The gate acts on the Plans that publish the standard protocol only: a Plan on the compatibility protocol builds no RECOVERY envelope and never asks it, counted as trigger_open_alert_gate_total{outcome="protocol_not_gated"}.
+1 for what this process's recovery gate and no-data end answer from, 0 for the other, from startup: own (the record of the alerts alarmd opened, kept in the runtime Redis, where phase_two.linkd is not configured: open_alert_record_total) or copy (alarmd's copy of the link's active alerts). The gate acts on the Plans that publish the standard protocol only: a Plan on the compatibility protocol builds no RECOVERY envelope and never asks it, counted as trigger_open_alert_gate_total{outcome="protocol_not_gated"}.
 
 ## alarmd_redis_bytes_total
 
@@ -3539,13 +3563,13 @@ The configured permit ceiling, exported beside the occupancy so a reader does no
 
 Labels: `kind`
 
-Cumulative permit-hold time by holder - each operation, the lookback, and missed reads - including permits still held. Its rate over a window is the mean number of permits occupied in that window, so rate divided by worker_query_permit_budget is the fraction of the budget in use. Permits that are never released keep raising it, which is the intended behaviour: a stuck query should look like permanent occupancy rather than disappear.
+Cumulative permit-hold time by holder - each operation, the lookback (the parts of a query read beside its first among it), and missed reads - including permits still held. Its rate over a window is the mean number of permits occupied in that window, so rate divided by worker_query_permit_budget is the fraction of the budget in use. Permits that are never released keep raising it, which is the intended behaviour: a stuck query should look like permanent occupancy rather than disappear.
 
 ## alarmd_worker_query_permits_held
 
 Labels: `kind`
 
-Query permits held at the moment of the scrape, by holder: each operation, the lookback, and missed reads. This is an instant, not an average: a scrape that lands between two queries reports what is running then, which is why it must NOT be used to judge whether the budget is full. Use the rate of worker_query_permit_seconds_total for that.
+Query permits held at the moment of the scrape, by holder: each operation, the lookback - the parts of a query read beside its first among it - and missed reads. This is an instant, not an average: a scrape that lands between two queries reports what is running then, which is why it must NOT be used to judge whether the budget is full. Use the rate of worker_query_permit_seconds_total for that.
 
 ## alarmd_worker_query_permits_waiting
 

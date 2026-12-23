@@ -443,10 +443,10 @@ func lessItem(left, right contract.RealtimeItemKey) bool {
 }
 
 // ownPoints is the points of the read in [start, start + 60) the group's piece holds and one of plans takes, each once
-// by series and event time: a group split by series hash holds the series whose digest falls in its piece, one split by
-// salt the points salted into its piece; a Plan takes a point of its metric whose series passes its conditions, as the
-// stream routes it. The series the aggregate path holds are counted over these, as the stream's are over what it
-// routed.
+// by metric, series and event time: a group split by series hash holds the series whose digest falls in its piece, one
+// split by salt the points salted into its piece; a Plan takes a point of its metric whose series passes its
+// conditions, as the stream routes it. The series the aggregate path holds are counted over these, as the stream's are
+// over what it routed.
 func (source *Source) ownPoints(period closingPeriod, plans []stallPlan, points []realtimeinput.Point) []realtimeinput.Point {
 	var shard execution.ShardRef
 	var facts execution.QueryPlanFacts
@@ -527,13 +527,14 @@ func takerOf(plans []stallPlan, point realtimeinput.Point) stallPlan {
 	return plans[0]
 }
 
-// seriesKey is the series point is of as its record is delivered: the digest its group's facts derive from its
-// identity fields (PointSeriesDigest), so a series the aggregate path stores under labels the stream's point does not
-// carry is the stream's series. A point whose labels name one dimension twice, which is never delivered, is named by
-// every label.
+// seriesKey is the series point is of as its record is delivered: its metric, and the digest its group's facts derive
+// from its identity fields (PointSeriesDigest), so a series the aggregate path stores under labels the stream's point
+// does not carry is the stream's series. The digest names no metric: a group's Plans read several of one table, and a
+// host's points of two of them, written in one row, are of one second. A point whose labels name one dimension twice,
+// which is never delivered, is named by every label.
 func seriesKey(facts execution.QueryPlanFacts, point realtimeinput.Point) string {
 	if digest, err := PointSeriesDigest(facts, point); err == nil {
-		return digest
+		return point.Metric + "\x00" + digest
 	}
 	return point.Identity()
 }

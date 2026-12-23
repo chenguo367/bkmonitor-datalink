@@ -78,6 +78,12 @@ func (session *seriesDecoder) accept(ctx context.Context, series responseSeries,
 		return ErrTotalRecordsExceeded
 	}
 	session.totalRecords += uint64(len(series.Values))
+	if session.attempt.Part != nil {
+		// Handed on once every part is in; until then it counts as what the
+		// answer came with.
+		session.delivery.Series, session.delivery.Records = session.totalSeries, session.totalRecords
+		return session.attempt.Part.take(ctx, series, encodedBytes)
+	}
 	if session.earlier != nil {
 		var own bool
 		if encodedBytes, own = session.earlier.take(ctx, session, &series, encodedBytes); !own {
@@ -173,6 +179,9 @@ func (session *seriesDecoder) limitCompletion(completion *execution.ProviderComp
 // its status carried one, on the attempt for the client to keep with the
 // request it answered (statusExcerpt).
 func (session *seriesDecoder) finish(ctx context.Context, status *responseStatus, isPartial *bool, resultTableIDs []string) (execution.ProviderCompletion, error) {
+	if part := session.attempt.Part; part != nil {
+		part.status, part.partial, part.tables, part.receivedAt = status, isPartial, resultTableIDs, session.receivedAt
+	}
 	completion, err := session.complete(ctx, status, isPartial, resultTableIDs)
 	if err == nil && session.earlier != nil {
 		if session.earlier.cut(session.totalSeries) {

@@ -200,15 +200,18 @@ type Permit func() (release func(), yield <-chan struct{}, refused string)
 // Supplement runs a supplement of one Slot on the late series a directed
 // read kept for it (see directed.go); nil reads no Query Group directed.
 type Options struct {
-	Now        func() time.Time
-	Recheck    Recheck
-	Permit     Permit
-	Refusals   []string
-	Owns       func(execution.QueryGroupIdentity) bool
-	Owned      func() int
-	OnFault    func(reason string, queryGroup execution.QueryGroupIdentity)
-	Memory     func(bytes uint64) bool
-	Supplement func(context.Context, SupplementJob) SupplementOutcome
+	Now     func() time.Time
+	Recheck Recheck
+	// LeastForLater is the least a reread of a query is given
+	// (uq.Client.LeastForLater); nil gives each what its first reads took.
+	LeastForLater func(execution.QueryPlanFacts) time.Duration
+	Permit        Permit
+	Refusals      []string
+	Owns          func(execution.QueryGroupIdentity) bool
+	Owned         func() int
+	OnFault       func(reason string, queryGroup execution.QueryGroupIdentity)
+	Memory        func(bytes uint64) bool
+	Supplement    func(context.Context, SupplementJob) SupplementOutcome
 	// Respec plans a Slot handed over by the previous owner again, for its
 	// reread (handover.go); nil reads none of them. ShapeKnown says whether
 	// this process has read the Query Group, so knows the slices a reread
@@ -1039,13 +1042,20 @@ func (engine *Engine) faultLocked(reason, source string, queryGroup execution.Qu
 // taken from finished inside their own formal budget, so it is bounded by
 // that budget too, and a reread holds only a permit nobody is waiting for and
 // gives it back the moment a formal query asks.
-func (engine *Engine) rereadTimeout(queryGroup execution.QueryGroupIdentity) time.Duration {
+//
+// A query read in parts since is given what its parts take, which its first
+// reads do not say yet (Options.LeastForLater).
+func (engine *Engine) rereadTimeout(queryGroup execution.QueryGroupIdentity, facts execution.QueryPlanFacts) time.Duration {
+	least := RecheckTimeout
+	if engine.options.LeastForLater != nil {
+		least = max(least, engine.options.LeastForLater(facts))
+	}
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	if state := engine.groups[queryGroup]; state != nil {
-		return state.rereadBound()
+		return max(least, state.rereadBound())
 	}
-	return RecheckTimeout
+	return least
 }
 
 // RereadBound is the group's own reading of how long its query takes - the
@@ -1680,7 +1690,7 @@ func (candidate *sample) lookbackRead() execution.LookbackRead {
 // while the reread runs.
 func (engine *Engine) recheck(ctx context.Context, candidate *sample, at int, kind execution.LookbackRead, release func(), yield <-chan struct{}) {
 	defer engine.publishReadHold()
-	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, kind), engine.rereadTimeout(candidate.queryGroup))
+	readCtx, cancel := context.WithTimeout(execution.WithLookbackRead(ctx, kind), engine.rereadTimeout(candidate.queryGroup, candidate.spec.PlanFacts))
 	// The watcher waits for the read to come back, not for the read's
 	// context: a read that honours neither the yield nor its deadline is
 	// still holding its permit after its context ended, and a yield that

@@ -813,6 +813,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		// one series a side, SharedFrameWaitSides
 		fqName("access_shared_frame_wait_seconds_total"): len(SharedFrameWaitSides),
 		fqName("access_query_request_end_total"):         len(observability.QueryRequestEndOutcomes),
+		fqName("access_query_in_parts_total"):            3,
+		fqName("access_query_parts_total"):               4,
 		fqName("output_events_rejected_all_total"):       1,
 		fqName("access_response_codec_total"):            3 * 3 * 4,
 		// One per source answered through Elasticsearch terms.
@@ -948,7 +950,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("dispatch_queue_turnaways_total"):      len(dispatchTurnawayOutcomes) * len(dispatchTurnawayCohorts),
 		fqName("handover_drains_total"):               len(handoverDrainOutcomes()),
 		fqName("handover_drain_seconds"):              histogramSeries(1, len(handoverDrainBuckets)),
-		fqName("output_unapplied_total"):              len(ownership.RefusalReasons),
+		fqName("output_unapplied_total"):              len(ownership.RefusalReasons) + 1,
 		fqName("executions_hung_total"):               len(observability.ExecutionHungOutcomes),
 		fqName("control_tier_paused_total"):           len(ControlTierFunctions),
 		fqName("assignment_moves_total"):              8,
@@ -1106,6 +1108,8 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 	bounds[fqName("active_copy_entries")] = 2
 	bounds[fqName("active_copy_link_unsupported")] = 1
 	bounds[fqName("recovery_gate_source")] = len(activecopy.Gates)
+	bounds[fqName("open_alert_record_total")] = len(activecopy.OwnOutcomes)
+	bounds[fqName("open_alert_record_alerts")] = 2
 	bounds[fqName("active_copy_misses_forgotten_total")] = 1
 	bounds[fqName("active_copy_recoveries_held")] = 3
 	bounds[fqName("active_copy_recovery_held_oldest_seconds")] = 1

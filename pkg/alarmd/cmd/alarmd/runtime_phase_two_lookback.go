@@ -109,11 +109,11 @@ func lookbackRespec(ownership *lookbackOwnership, planned func() func(context.Co
 		if bundle == nil {
 			return lookback.RestoredPlan{}, errors.New("lookback respec: no bundle")
 		}
-		lifecycle, owned := bundle.enterOwnedWork(queryGroup)
+		lifecycle, owned := bundle.enterOwnedWork(queryGroup, workSupplement)
 		if !owned {
 			return lookback.RestoredPlan{}, errors.New("lookback respec: Query Group not owned")
 		}
-		defer bundle.exitOwnedWork(lifecycle)
+		defer bundle.exitOwnedWork(lifecycle, workSupplement)
 		planner, supported := lifecycle.runner.(supplementPlanner)
 		plan := planned()
 		if !supported || plan == nil {
@@ -148,11 +148,11 @@ func (ownership *lookbackOwnership) supplementRunner(queryGroup execution.QueryG
 	if bundle == nil {
 		return nil, nil, false
 	}
-	lifecycle, owned := bundle.enterOwnedWork(queryGroup)
+	lifecycle, owned := bundle.enterOwnedWork(queryGroup, workSupplement)
 	if !owned {
 		return nil, nil, false
 	}
-	done = func() { bundle.exitOwnedWork(lifecycle) }
+	done = func() { bundle.exitOwnedWork(lifecycle, workSupplement) }
 	runner, supported := lifecycle.runner.(supplementRunner)
 	if !supported {
 		done()
