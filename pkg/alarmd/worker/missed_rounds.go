@@ -186,7 +186,7 @@ func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completi
 	defer cancel()
 	defer context.AfterFunc(ctx, cancel)()
 	step := &missedStep{missed: missed, room: &missedRoom{stream: stream}, until: stream.missedUntil(ctx),
-		left: left, outcomes: outcomes}
+		left: left, outcomes: outcomes, sliced: !slice.IsZero()}
 	defer step.room.close()
 	missed.begin()
 	err := step.run(stepCtx, slice, own)
@@ -345,6 +345,8 @@ type missedStep struct {
 	// tooLong is how many of the oldest asked for were let go for the samples
 	// of so long a range: asked again they are refused again.
 	tooLong int
+	// sliced is that the slice is one of several the round is read in.
+	sliced bool
 }
 
 func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, own ownAnswers) error {
@@ -410,7 +412,7 @@ func (step *missedStep) judge(ctx context.Context, reads []execution.MissedRound
 			left--
 		}
 		if held == nil && step.waitsFor(at, outcome) {
-			held = &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, outputAway: true, err: fmt.Errorf("the output is away, and it was not asked for whole: %s", outcome)}
+			held = &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, outputAway: missed.request.OutputMayBeAway, err: fmt.Errorf("it was not asked for whole: %s", outcome)}
 		}
 		step.outcomes[step.left[at]] = outcome
 	}
@@ -422,18 +424,29 @@ func (step *missedStep) judge(ctx context.Context, reads []execution.MissedRound
 // judged at the next attempt is not judged past. A Plan with no events in
 // the round itself waits for nothing, and its State would be past the missed
 // round, whose events are then never decided.
+//
+// One there was no time or no permit for ends the first attempt whether the
+// output is away or not: the next has its time over, for the round's alerts some
+// seconds later, a minute at most. Not so one that was asked for and not
+// answered, which the storage is as slow for the second time; nor a round read in
+// slices, which reads all of them again for it; nor one that asks whether the
+// Query Group can be taken out of the cooldown, which would run into the round
+// that is to say so.
 func (step *missedStep) waitsFor(at int, outcome execution.ReaskOutcome) bool {
+	request := step.missed.request
+	waits := request.OutputMayBeAway
 	switch outcome {
+	case execution.ReaskNoTime, execution.ReaskBusy:
+		waits = waits || !step.sliced && !request.QueryCooldownProbe
 	case execution.ReaskAskFailed:
 		if at < step.tooLong {
 			return false
 		}
-	case execution.ReaskNoTime, execution.ReaskBusy, execution.ReaskPartial, execution.ReaskNoRoom:
+	case execution.ReaskPartial, execution.ReaskNoRoom:
 	default:
 		return false
 	}
-	request := step.missed.request
-	return request.OutputMayBeAway && step.missed.coordinator.missedDone.tryAgain(request)
+	return waits && step.missed.coordinator.missedDone.tryAgain(request)
 }
 
 // missedRoundHeldError ends an attempt whose missed round could not be judged

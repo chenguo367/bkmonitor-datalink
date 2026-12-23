@@ -1977,6 +1977,12 @@ func TestProductionPhaseTwoBundleCompletesIncompleteAccessWithoutStoppingHealthy
 	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
 		t.Fatalf("runScheduledOnce(recovered sibling) error = %v", err)
 	}
+	// A period of a second leaves no time to ask for the round lost before it:
+	// this one is asked again a second later, and judged then without it.
+	clock.Store(base + 3)
+	if err := runScheduledOnceSettled(t, ctx, bundle); err != nil {
+		t.Fatalf("runScheduledOnce(recovered sibling, asked again) error = %v", err)
+	}
 	recovered := loadPhaseTwoProgress(t, ctx, productionOwnership, queryGroupsByStrategy["1001"])
 	if recovered.LastFullSlot != execution.EvaluationTime(base+2) ||
 		recovered.LastCompletionKind != execution.CompletionFull || recovered.NextSlot != execution.EvaluationTime(base+3) {

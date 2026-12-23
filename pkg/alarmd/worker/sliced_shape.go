@@ -209,8 +209,11 @@ func (coordinator *SlotExecutionCoordinator) shapeRules(reading *sliceReading) i
 // shape it started in: its window was short.
 func (coordinator *SlotExecutionCoordinator) shapeCutShort(reading *sliceReading, before slicedReading, current []string, sliceable bool, remembered *slicedReading) {
 	// With none answered, nothing says its time is the slice's and not the
-	// backend's.
-	if reading.answered == 0 || !reading.tree.ByPrefix() || reading.tree.Switched() || reading.unsliceable || !sliceable {
+	// backend's. Others may be coming back meanwhile (noteBack).
+	reading.treeMu.Lock()
+	answered := reading.answered
+	reading.treeMu.Unlock()
+	if answered == 0 || !reading.tree.ByPrefix() || reading.tree.Switched() || reading.unsliceable || !sliceable {
 		return
 	}
 	reading.compactForNext(1)

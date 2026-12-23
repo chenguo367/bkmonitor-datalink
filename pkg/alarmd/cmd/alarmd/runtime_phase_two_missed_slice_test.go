@@ -33,21 +33,22 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
-// The rounds of missedSliceRun: the first reads the Query Group whole, the
-// ones after in slices, and from missedSliceLost on one slice is not answered
-// for as many rounds as the case says. A round judges the minute before the
-// last whole one: the one missedSliceKinds has a character for each of.
+// The rounds of missedSliceRun: the first asks for the Query Group whole and
+// has it cut for its size, the ones after ask in slices, and from
+// missedSliceLost on one slice is not answered for as many rounds as the case
+// says. A round judges the minute before the last whole one: the one
+// missedSliceKinds has a character for each of.
 const (
-	missedSliceSeries = 90_000
+	missedSliceSeries = slicedOutageSeries
 	missedSliceLost   = int64(5)
 	missedSliceRounds = int64(8)
 	// missedSliceOf is a series of the slice that is not answered.
-	missedSliceOf = 45_000
+	missedSliceOf = missedSliceSeries / 2
 )
 
 // missedSliceKinds is how each kind of series that is ever over the
-// threshold goes, a character a round, 'A' over it: one series in 301, so that
-// their names end in every digit and no slice holds them all.
+// threshold goes, a character a round, 'A' over it: one series in seven, so
+// that their names end in every digit and no slice holds them all.
 // Two of three rounds over it raise the alert, so what a series does at the
 // lost round is the alert's second round, or its first, or in its window.
 var missedSliceKinds = []string{
@@ -59,10 +60,10 @@ var missedSliceKinds = []string{
 }
 
 func missedSliceKind(index int) string {
-	if index%301 != 0 {
+	if index%7 != 0 {
 		return strings.Repeat("n", len(missedSliceKinds[0]))
 	}
-	return missedSliceKinds[index/301%len(missedSliceKinds)]
+	return missedSliceKinds[index/7%len(missedSliceKinds)]
 }
 
 // missedSliceEvent is one event as its consumer reads it.
@@ -179,6 +180,7 @@ func missedSliceRun(t *testing.T, lost int64) missedSliceResult {
 
 	cfg := largeGroupConfig(t, address, server.URL)
 	cfg.Redis.StatePrefix = "alarmd-missed-slice"
+	cfg.PhaseTwo.Coordinator.MaxRetainedBytes = slicedOutagePool
 	completed := map[int64]string{}
 	observer := observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
 		mu.Lock()

@@ -2335,6 +2335,17 @@ func (reading *sliceReading) noteSliceCompletion(completion execution.QueryExecu
 	}
 }
 
+// foundEmpty is whether the Slot's slices, every one answered whole, held no
+// series, for a Query Group none is known of, and it can be read whole: that
+// takes no longer than they did together. No series alone does not say so - an
+// aggregation past its threshold delivers none of the millions it reads (015 C2
+// section 4.1). A slice answered in part says nothing of what it left out, and
+// is short as one not answered is.
+func (reading *sliceReading) foundEmpty() bool {
+	return reading.unknownSize && reading.seriesRead == 0 && reading.read == 0 && reading.shortSlices == 0 &&
+		slicesByTime(reading.queryMillis) <= 1
+}
+
 // everySliceTargetMissing is whether every slice the Slot read completed
 // with its target missing.
 func (reading *sliceReading) everySliceTargetMissing() bool {
@@ -2503,6 +2514,11 @@ func (coordinator *SlotExecutionCoordinator) rememberSlotInput(request execution
 			remembered.timeoutDeepening = before.timeoutDeepening + 1
 		}
 		switch {
+		case reading.tree != nil && reading.foundEmpty():
+			// The time it was cut for was its backend's, and is over: it is read
+			// whole next rather than a slice fewer a round.
+			slices, remembered.slices = 1, 1
+			reading.shape.merged = reading.shape.started
 		case reading.tree != nil && reading.tree.Switched():
 			// A tree cut by prefix a slice of which was let go for its size:
 			// its shape dropped, the next Slot cut from the end of the values

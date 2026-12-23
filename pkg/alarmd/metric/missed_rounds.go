@@ -48,7 +48,8 @@ func newMissedRoundsMetrics() missedRoundsMetrics {
 				"near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query " +
 				"several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a " +
 				"query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a " +
-				"part was answered, and judged alone; not_transient, it failed for a reason asking again does not answer; plan_failed, it " +
+				"part was answered again, and what came is judged - one a round of a Query Group whose storage keeps " +
+				"answering in part; not_transient, it failed for a reason asking again does not answer; plan_failed, it " +
 				"could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds " +
 				"still waiting for an answered round are not here yet.",
 		}, []string{"outcome"}),

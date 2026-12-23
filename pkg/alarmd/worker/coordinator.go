@@ -2579,13 +2579,15 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 	if len(events) == 0 && len(withoutMessage) == 0 {
 		return nil
 	}
-	// The broker knows no owner fence: it is checked before the batch, in
-	// its step, and the Slot begun.
-	cleared, notCleared := coordinator.beforeWrite(ctx, true)
-	if notCleared != nil {
-		return notCleared
+	if len(events) > 0 {
+		// The broker knows no owner fence: it is checked before the batch, in
+		// its step, and the Slot begun. One with no event left sends nothing.
+		cleared, notCleared := coordinator.beforeWrite(ctx, true)
+		if notCleared != nil {
+			return notCleared
+		}
+		ctx = cleared
 	}
-	ctx = cleared
 	if err := execution.EnterCommit(ctx, execution.SlotStageOutput); err != nil {
 		return err
 	}

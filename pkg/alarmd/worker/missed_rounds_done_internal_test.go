@@ -227,6 +227,47 @@ func TestAnAttemptEndsAtAMissedRoundThatMayBeJudgedNext(t *testing.T) {
 	}
 }
 
+// With the output there, the first attempt ends at a missed round no permit or
+// time was left for, and at no other: not at one the storage did not answer for,
+// nor in a round read in slices or one that probes the cooldown. While the output
+// may be away it ends at each that may be judged next, but for the oldest let go
+// for the samples of so long a range.
+func TestTheFirstAttemptEndsAtAMissedRoundItHadNoPermitOrTimeFor(t *testing.T) {
+	short := []execution.ReaskOutcome{execution.ReaskNoTime, execution.ReaskBusy}
+	next := append(slices.Clone(short), execution.ReaskAskFailed, execution.ReaskPartial, execution.ReaskNoRoom)
+	for name, test := range map[string]struct {
+		attempt             uint32
+		away, sliced, probe bool
+		at                  int
+		want                []execution.ReaskOutcome
+	}{
+		"the output there":                 {attempt: 1, at: 1, want: short},
+		"the second attempt":               {attempt: 2, at: 1},
+		"read in slices":                   {attempt: 1, at: 1, sliced: true},
+		"probing the cooldown":             {attempt: 1, at: 1, probe: true},
+		"the output away":                  {attempt: 1, at: 1, away: true, want: next},
+		"the output away, in slices":       {attempt: 1, at: 1, away: true, sliced: true, want: next},
+		"the output away, probing":         {attempt: 1, at: 1, away: true, probe: true, want: next},
+		"the output away, one of too many": {attempt: 1, at: 0, away: true, want: slices.DeleteFunc(slices.Clone(next), func(one execution.ReaskOutcome) bool { return one == execution.ReaskAskFailed })},
+	} {
+		var got []execution.ReaskOutcome
+		for _, outcome := range execution.ReaskOutcomes {
+			request := execution.SlotExecutionRequest{AttemptNo: test.attempt, OutputMayBeAway: test.away, QueryCooldownProbe: test.probe}
+			request.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: 60}
+			step := &missedStep{missed: &missedRounds{coordinator: &SlotExecutionCoordinator{}, request: request}, sliced: test.sliced, tooLong: 1}
+			if step.waitsFor(test.at, outcome) {
+				got = append(got, outcome)
+			}
+		}
+		want := slices.Clone(test.want)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: the attempt ends at %v, want %v", name, got, want)
+		}
+	}
+}
+
 // A missed round the round was judged past counts as what it was passed for,
 // though a later attempt judges it: some of its series were past it by then. So
 // it does at the Slot after, whose missed rounds it is still among; and one

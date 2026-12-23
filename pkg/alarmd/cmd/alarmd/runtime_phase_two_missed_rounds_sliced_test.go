@@ -38,8 +38,8 @@ import (
 )
 
 // slicedOutage is what one run of the sliced case left: the alerts written,
-// by Slot and series, the queries from before the Slot that asked them, and
-// what each missed read said.
+// by Slot and series, the queries of its rounds from before the Slot that
+// asked them, and what each missed read said.
 type slicedOutage struct {
 	alerts map[[2]string]int
 	late   []outageQuery
@@ -124,12 +124,15 @@ func runSlicedOutage(t *testing.T, first, last, end, atOnce int64, inPart, other
 		delete(shape, "start_time")
 		delete(shape, "end_time")
 		slice, _ := json.Marshal(shape)
+		// The lookback's loop runs on the host's clock: its later read of a
+		// round is no round's own, and names itself.
+		lookback := strings.Contains(request.UserAgent(), "lookback=")
 		mu.Lock()
-		if newest = max(newest, asked.last); asked.first != asked.last || inPart && asked.last < newest {
+		if newest = max(newest, asked.last); !lookback && (asked.first != asked.last || inPart && asked.last < newest) {
 			run.late = append(run.late, asked)
 		}
 		short := inPart && newest >= first && newest <= last
-		if short && firstSlice == "" {
+		if short && !lookback && firstSlice == "" {
 			firstSlice = string(slice)
 		}
 		part := short && string(slice) == firstSlice

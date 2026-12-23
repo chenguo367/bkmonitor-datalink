@@ -1291,7 +1291,8 @@ func newPhaseTwoMetrics() phaseTwoMetrics {
 			"kept, a slice split for its time kept in it; merged, a kept split taken back: its last split kept for " +
 			"its time, after three rounds in a row that read each of its leaves whole under half a slice's target, or " +
 			"its last split kept for a slice's size (sized_split, sized_kept), after three rounds in a row whose leaves " +
-			"of it together held at most half a slice's series and half the input a slice may retain; " +
+			"of it together held at most half a slice's series and half the input a slice may retain, or all of them, " +
+			"after a round whose slices, every one answered whole and together in under half a provider's limit, held no series, nor did the read before; " +
 			"voided_revision, voided_dimensions, voided_max_leaves, dropped as the query revision or the dimensions " +
 			"changed or it grew past a starting tree's leaves; voided_max_leaves also counts, on the next Slot to " +
 			"complete, the shape of a Slot started in it and refused INPUT_SLICE_LEAVES_EXHAUSTED, dropped there so " +

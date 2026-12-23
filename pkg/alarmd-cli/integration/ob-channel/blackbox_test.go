@@ -332,13 +332,21 @@ func (h *harness) profileToken() string {
 	}
 	var profiles struct {
 		Profiles map[string]struct {
-			AccessToken string `json:"access_token"`
+			EnvironmentID string `json:"environment_id"`
+			AccessToken   string `json:"access_token"`
 		} `json:"profiles"`
 	}
-	if json.Unmarshal(raw, &profiles) != nil || profiles.Profiles[environment].AccessToken == "" {
-		h.t.Fatal("profile did not contain test session")
+	if json.Unmarshal(raw, &profiles) != nil {
+		h.t.Fatal("login wrote an invalid profile")
 	}
-	return profiles.Profiles[environment].AccessToken
+	// Keyed by its name, which a login not given one takes from the deployment.
+	for _, profile := range profiles.Profiles {
+		if profile.EnvironmentID == environment && profile.AccessToken != "" {
+			return profile.AccessToken
+		}
+	}
+	h.t.Fatal("profile did not contain test session")
+	return ""
 }
 
 func (h *harness) run(name string, want int, stdin string, args ...string) map[string]any {

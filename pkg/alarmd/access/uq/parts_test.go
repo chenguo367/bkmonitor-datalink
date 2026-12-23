@@ -232,7 +232,14 @@ func permitsOf(count int) *partPermits {
 	return permits
 }
 
+// take gives a permit when one is free and nobody waits for it, as WithParts
+// asks for.
 func (permits *partPermits) take() (PartPermit, bool) {
+	select {
+	case <-permits.yields:
+		return nil, false
+	default:
+	}
 	select {
 	case <-permits.free:
 		return onePart{permits}, true

@@ -604,21 +604,25 @@ func TestTheLostRoundsTheStorageRefusesTogetherAreAskedForInFewer(t *testing.T) 
 // 2.2 seconds of the five to six there are. As long over each, the two left
 // would take until 6.6: the older gives its place up, counted for want of
 // time, the newer is judged by 4.4, and the round alerts for itself. At four
-// seconds each there is time for neither.
+// seconds each there is time for neither. Two lost rounds have not put the
+// Query Group in the cooldown: the attempt ends there instead, and the next has
+// its time over and judges the second.
 func TestTheLostRoundsJudgedSlowlyLeaveTheRoundItsTime(t *testing.T) {
-	const last, end = int64(4), int64(6)
 	for _, tc := range []struct {
+		last    int64
 		takes   time.Duration
 		alerted []string
 	}{
-		{2200 * time.Millisecond, []string{"slot 2", "slot 4", "slot 5"}},
-		{4 * time.Second, []string{"slot 2", "slot 5"}},
+		{4, 2200 * time.Millisecond, []string{"slot 2", "slot 4", "slot 5"}},
+		{4, 4 * time.Second, []string{"slot 2", "slot 5"}},
+		{3, 4 * time.Second, []string{"slot 2", "slot 3", "slot 4"}},
 	} {
-		t.Run(tc.takes.String(), func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d lost, %s", tc.last-outageFirst+1, tc.takes), func(t *testing.T) {
+			last, end, lost := tc.last, tc.last+2, float64(tc.last-outageFirst+1)
 			// The round's own alert is not a lost round's.
 			judged := float64(len(tc.alerted) - 1)
 			got, _ := outageRun{last: last, end: end, takes: tc.takes, ended: func(holder *workerOfTwo) {
-				for outcome, want := range map[execution.ReaskOutcome]float64{execution.ReaskReasked: judged, execution.ReaskNoTime: 3 - judged} {
+				for outcome, want := range map[execution.ReaskOutcome]float64{execution.ReaskReasked: judged, execution.ReaskNoTime: lost - judged} {
 					if got := counterValue(t, holder.recorder, "alarmd_missed_rounds_total", map[string]string{"outcome": string(outcome)}); got != want {
 						t.Errorf("%v rounds are counted %s, want %v", got, outcome, want)
 					}

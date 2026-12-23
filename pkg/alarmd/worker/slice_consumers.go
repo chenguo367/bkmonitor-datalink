@@ -296,11 +296,14 @@ func (coordinator *SlotExecutionCoordinator) consumeSideBySide(ctx context.Conte
 		return completions
 	}
 	var wait sync.WaitGroup
+	// Taken before any consumer starts: landSlice moves the attempt's window of
+	// run's own, which a slice's job carries (sliceJob.attemptStartedAt).
+	template := run.queryRequest
 	for _, consumer := range consumers {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			consumer.run(withRetainedOwner(consumerCtx, consumer.stream), coordinator, run.queryRequest, events)
+			consumer.run(withRetainedOwner(consumerCtx, consumer.stream), coordinator, template, events)
 		}()
 	}
 	// Every consumer ends before the Slot goes on, on every return: a

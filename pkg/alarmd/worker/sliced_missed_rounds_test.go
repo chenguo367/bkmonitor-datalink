@@ -122,9 +122,13 @@ func TestJudgingAMissedRoundTakesNothingOfTheSlicesReadBesideIt(t *testing.T) {
 	judged := make(chan struct{})
 	// The fixture's clock is every slice's: it moves once no read is out.
 	// The first two slices may hold no series, and the window begins at the
-	// first that does.
+	// first that does. The first two are held to be read side by side: with
+	// the third slice read before the second, the read held for the fourth
+	// would be the second's, which the other consumer waits for to complete.
 	request, reads = start.missing(request, func(read int64) time.Duration {
 		switch read {
+		case 1:
+			testwait.Until(t, "the other consumer's first slice at its missed round", func() bool { return reads.reads.Load() >= 2 })
 		case 3:
 			testwait.Until(t, "the other consumer's slice at its missed round", func() bool { return reads.reads.Load() >= 4 })
 			start.elapsed.Add(int64(coldStartWindow + time.Second))

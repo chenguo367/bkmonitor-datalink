@@ -78,9 +78,10 @@ type CoverageGap struct {
 	To        time.Time
 }
 
-// PartitionProgress is how far a partition has been read: the latest event time seen, and whether the reader has reached
-// the partition's high watermark, which is what lets an idle partition's watermark follow the wall clock (design 016
-// section 3.3).
+// PartitionProgress is how far a partition has been read: the latest event time seen, a row's taken as no later than its
+// message's writing, and whether the reader has reached the partition's high watermark, which is what lets an idle
+// partition's watermark follow the wall clock (design 016 section 3.3). A row past its message's writing comes of a clock
+// that is ahead: taken as it says, it would close the periods the partition is still being read for as whole.
 type PartitionProgress struct {
 	MaxEventTimeMs int64
 	CaughtUp       bool
@@ -882,9 +883,14 @@ func (r *Reader) read(partition int32, consumer sarama.PartitionConsumer) {
 			continue
 		}
 		for _, row := range rows {
-			if row.EventTimeMs != nil && *row.EventTimeMs > state.maxEventTimeMs {
-				state.maxEventTimeMs = *row.EventTimeMs
+			if row.EventTimeMs == nil {
+				continue
 			}
+			at := *row.EventTimeMs
+			if !message.Timestamp.IsZero() {
+				at = min(at, message.Timestamp.UnixMilli())
+			}
+			state.maxEventTimeMs = max(state.maxEventTimeMs, at)
 		}
 		if state.gap != nil && state.gap.To.IsZero() {
 			if first := minEventTime(rows); first > 0 {
