@@ -36,25 +36,28 @@ func newMissedRoundsMetrics() missedRoundsMetrics {
 	metrics := missedRoundsMetrics{
 		rounds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "missed_rounds_total",
-			Help: "Rounds whose query was not answered, once each as it is accounted for, by what became of it. A round " +
-				"missed is asked for again by the first round after it that is answered, before that one is judged. " +
+			Help: "Rounds whose query was not answered, or given up with their events not written, the output away, once each " +
+				"as it is accounted for, by what became of it. A round missed is asked for again by the first round after it that " +
+				"is answered and can write, before that one is judged. " +
 				"reasked: judged on the later answer, its alerts at their own time. Every other outcome is a round " +
 				"not judged, by why: too_many, older than the rounds one round asks for (its longest trigger window, " +
 				"5 to 10); contract_expired, past what is kept of it; config_changed, of a strategy or query since " +
 				"changed; no_time, the answered round had no time left for it; busy, no permit of the query budget came " +
-				"in that time; ask_failed, the read was not answered or was refused; no_room, no memory for its answer; " +
+				"in that time; ask_failed, the read was not answered or was refused - one of several rounds refused for the samples it " +
+				"reads is sent again for the newest half of them, until it is answered; no_room, no memory for its answer; " +
 				"near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query " +
 				"several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a " +
 				"query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a " +
-				"part was answered; not_transient, it failed for a reason asking again does not answer; plan_failed, it " +
+				"part was answered, and judged alone; not_transient, it failed for a reason asking again does not answer; plan_failed, it " +
 				"could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds " +
 				"still waiting for an answered round are not here yet.",
 		}, []string{"outcome"}),
 		reads: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "missed_round_reads_total",
 			Help: "Queries sent for missed rounds, by how the read they are of came back: answered, or failed when one of " +
-				"its queries did. One read sends as many as the round does, and one read is sent for each slice of a " +
-				"round read in slices. They are queries beyond the rounds' own.",
+				"its queries did or, for that of another slice, asked for fewer rounds. One read sends as many as the round " +
+				"does, and one refused for the samples it reads again for fewer rounds; one read is sent for each slice of " +
+				"a round read in slices. They are queries beyond the rounds' own.",
 		}, []string{"result"}),
 		readSeconds: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Subsystem: metricSubsystem, Name: "missed_round_read_seconds_total",

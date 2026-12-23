@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -109,7 +110,8 @@ func TestAnAttemptHeldByAMissedRoundSaysWhatItWaitsFor(t *testing.T) {
 		got = observability.NormalizeObservation(o)
 	})}}
 	for _, step := range []string{execution.SlotNotCommittedOutputFailed, execution.SlotNotCommittedApplyFailed} {
-		held := &missedRoundHeldError{slot: 60, err: inSlotStep(step, errors.New("not now"))}
+		away := step == execution.SlotNotCommittedOutputFailed
+		held := &missedRoundHeldError{slot: 60, err: inSlotStep(step, errors.New("not now")), outputAway: away}
 		coordinator.observeQueryFailure(context.Background(), execution.OperationNormal, time.Now(), "stream_complete", held)
 		if got.ReasonCode != observability.ReasonMissedRoundsHeld {
 			t.Fatalf("%s: reason %q, want %q", step, got.ReasonCode, observability.ReasonMissedRoundsHeld)
@@ -118,36 +120,41 @@ func TestAnAttemptHeldByAMissedRoundSaysWhatItWaitsFor(t *testing.T) {
 		if counted := notCommittedReason(execution.FinalizationQueryRequired, execution.SlotExecutionResult{}, err); counted != step {
 			t.Fatalf("counted as %q, want %q", counted, step)
 		}
+		if said := execution.OutputAway(err); said != away {
+			t.Fatalf("%s: the output is said to be away: %t, want %t", step, said, away)
+		}
 	}
 }
 
 // A round whose missed ones could not be planned for a reason that passes is
 // not judged past them on its first attempt; on its second, or for a reason
-// that stays, it is, and they are given up. Each says why, once for a round
-// whose slices all come to it.
+// that stays, it is, and they are given up. The output away, its second waits
+// too. Each says why, once for a round whose slices all come to it.
 func TestARoundWaitsOnceForMissedRoundsNotPlanned(t *testing.T) {
+	answered := execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{{
+		Completeness: execution.CompletenessFull, Range: &execution.PhysicalQueryRange{Primary: true}}}}
 	for _, test := range []struct {
 		why     string
 		attempt uint32
+		away    bool
 		held    bool
 	}{
-		{execution.ReaskNotPlannedReadFailed, 1, true}, {execution.ReaskNotPlannedReadFailed, 2, false},
-		{execution.ReaskNotPlannedOwnershipChanged, 1, true}, {execution.ReaskNotPlannedOwnershipChanged, 2, false},
-		{execution.ReaskNotPlannedContractDrift, 1, false}, {execution.ReaskNotPlannedNoPlanner, 1, false},
+		{execution.ReaskNotPlannedReadFailed, 1, false, true}, {execution.ReaskNotPlannedReadFailed, 2, false, false},
+		{execution.ReaskNotPlannedReadFailed, 2, true, true}, {execution.ReaskNotPlannedContractDrift, 1, true, false},
+		{execution.ReaskNotPlannedOwnershipChanged, 1, false, true}, {execution.ReaskNotPlannedOwnershipChanged, 2, false, false},
+		{execution.ReaskNotPlannedContractDrift, 1, false, false}, {execution.ReaskNotPlannedNoPlanner, 1, false, false},
 	} {
 		var lines []observability.Observation
 		coordinator := &SlotExecutionCoordinator{ports: Ports{Observer: observability.ObserverFunc(func(_ context.Context, o observability.Observation) {
 			lines = append(lines, observability.NormalizeObservation(o))
 		})}}
-		request := execution.SlotExecutionRequest{Operation: execution.OperationNormal, AttemptNo: test.attempt,
+		request := execution.SlotExecutionRequest{Operation: execution.OperationNormal, AttemptNo: test.attempt, OutputMayBeAway: test.away,
 			Reask: &execution.Reask{First: 60, Last: 60, Total: 3, NotPlanned: test.why, PlanFailure: "i/o timeout"}}
 		stream := &streamedExecution{slotStream: &slotStream{coordinator: coordinator, request: request}}
-		answered := execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{{
-			Completeness: execution.CompletenessFull, Range: &execution.PhysicalQueryRange{Primary: true}}}}
 		for range 2 {
 			err := stream.judgeMissedRounds(context.Background(), answered)
 			var held *missedRoundHeldError
-			if errors.As(err, &held) != test.held || !test.held && err != nil {
+			if errors.As(err, &held) != test.held || !test.held && err != nil || test.held && held.outputAway != test.away {
 				t.Fatalf("%s, attempt %d: %v, want the round held %t", test.why, test.attempt, err, test.held)
 			}
 		}
@@ -160,10 +167,110 @@ func TestARoundWaitsOnceForMissedRoundsNotPlanned(t *testing.T) {
 			t.Fatalf("%s, attempt %d: lines %+v, want one of the three rounds saying why", test.why, test.attempt, lines)
 		}
 	}
+	// Each past being asked for: the round is judged, and its one line says
+	// why and that no round before it is judged any more.
+	var lines []observability.Observation
+	past := execution.SlotExecutionRequest{AttemptNo: 1, Reask: &execution.Reask{First: 60, Last: 180, Total: 3,
+		GivenUp: []execution.ReaskOutcomeCount{{Outcome: execution.ReaskTooMany, Rounds: 1}, {Outcome: execution.ReaskContractExpired, Rounds: 2}}}}
+	past.Contract.Slot.EvaluationTime = 240
+	stream := &streamedExecution{slotStream: &slotStream{request: past, coordinator: &SlotExecutionCoordinator{ports: Ports{
+		Observer: observability.ObserverFunc(func(_ context.Context, o observability.Observation) {
+			lines = append(lines, observability.NormalizeObservation(o))
+		})}}}}
+	for range 2 {
+		if err := stream.judgeMissedRounds(context.Background(), answered); err != nil {
+			t.Fatalf("missed rounds past being asked for: %v, want the round judged", err)
+		}
+	}
+	if len(lines) != 1 || lines[0].ReasonCode != observability.ReasonMissedRoundsGivenUp || !reflect.DeepEqual(lines[0].MissedRoundsRead,
+		&observability.MissedRoundsReadFacts{First: 60, Last: 180, Rounds: 3, Outcomes: []string{"too_many:1", "contract_expired:2"}}) {
+		t.Fatalf("lines %+v, want one of the three given up", lines)
+	}
 	unanswered := &streamedExecution{slotStream: &slotStream{coordinator: &SlotExecutionCoordinator{}, request: execution.SlotExecutionRequest{AttemptNo: 1,
 		Reask: &execution.Reask{First: 60, Last: 60, Total: 3, NotPlanned: execution.ReaskNotPlannedReadFailed}}}}
 	if err := unanswered.judgeMissedRounds(context.Background(), execution.QueryExecutionCompletion{}); err != nil {
 		t.Fatalf("a round not answered itself: %v, want it to leave them", err)
+	}
+}
+
+// While the output may be away, an attempt ends at a missed round that could
+// not be planned, asked for or judged for a reason that may pass, but the one
+// after an attempt that did: of the same Slot, whatever ended the ones between.
+// The slices of an attempt are told the same. Otherwise the first attempt
+// alone does.
+func TestAnAttemptEndsAtAMissedRoundThatMayBeJudgedNext(t *testing.T) {
+	type asked struct {
+		slot    execution.EvaluationTime
+		attempt uint32
+		away    bool
+	}
+	done := &missedDone{}
+	for step, test := range []struct {
+		asked
+		want bool
+	}{
+		{asked{60, 1, false}, true}, {asked{60, 1, false}, true}, {asked{60, 2, false}, false}, {asked{60, 3, false}, false},
+		{asked{120, 1, true}, true}, {asked{120, 1, true}, true}, {asked{120, 2, true}, false}, {asked{120, 2, true}, false},
+		{asked{120, 3, true}, true}, {asked{120, 4, true}, false}, {asked{120, 9, true}, true},
+		{asked{180, 1, true}, true}, {asked{240, 2, true}, true}, {asked{240, 3, true}, false},
+	} {
+		request := execution.SlotExecutionRequest{AttemptNo: test.attempt, OutputMayBeAway: test.away}
+		request.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: test.slot}
+		if got := done.tryAgain(request); got != test.want {
+			t.Errorf("step %d, %+v: tried again %t, want %t", step+1, test.asked, got, test.want)
+		}
+	}
+	other := execution.SlotExecutionRequest{AttemptNo: 3, OutputMayBeAway: true}
+	other.Contract.Slot = execution.SlotIdentity{QueryGroup: "other", EvaluationTime: 240}
+	if !done.tryAgain(other) {
+		t.Error("an attempt of one Query Group ends for what another's did")
+	}
+}
+
+// A missed round the round was judged past counts as what it was passed for,
+// though a later attempt judges it: some of its series were past it by then. So
+// it does at the Slot after, whose missed rounds it is still among; and one
+// passed with none of them planned counts as not planned. Those judged before,
+// and those missed since, count as judged.
+func TestAMissedRoundTheRoundWasJudgedPastDoesNotCountAsJudged(t *testing.T) {
+	at := func(round int) execution.EvaluationTime { return execution.EvaluationTime(1_700_000_040 + 60*round) }
+	requestOf := func(slot int) execution.SlotExecutionRequest {
+		request := execution.SlotExecutionRequest{Reask: &execution.Reask{First: at(1), Last: at(slot - 1), Total: uint64(slot - 1)}}
+		request.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: at(slot)}
+		for round := 1; round < slot; round++ {
+			one := execution.SlotExecutionRequest{}
+			one.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: at(round)}
+			request.Reask.Rounds = append(request.Reask.Rounds, one)
+		}
+		return request
+	}
+	const reasked, failed, notPlanned = execution.ReaskReasked, execution.ReaskAskFailed, execution.ReaskPlanFailed
+	judged := func(done *missedDone, slot int, slice string) []execution.ReaskOutcome {
+		outcomes := slices.Repeat([]execution.ReaskOutcome{reasked}, slot-1)
+		done.keepJudged(requestOf(slot), slice, outcomes)
+		if known, left := done.of(requestOf(slot), slice); len(left) != 0 || !reflect.DeepEqual(known, outcomes) {
+			t.Errorf("the next attempt finds %v and asks for %v, want %v and none", known, left, outcomes)
+		}
+		return outcomes
+	}
+	done := &missedDone{}
+	done.keepJudged(requestOf(4), "one", []execution.ReaskOutcome{reasked, failed, failed})
+	done.pass(requestOf(4), at(3), failed)
+	done.pass(requestOf(4), at(2), failed)
+	if _, left := done.of(requestOf(4), "one"); !reflect.DeepEqual(left, []int{1, 2}) {
+		t.Errorf("the attempt after asks for %v, want the two not judged", left)
+	}
+	if got, want := judged(done, 5, "one"), []execution.ReaskOutcome{reasked, failed, failed, reasked}; !reflect.DeepEqual(got, want) {
+		t.Errorf("the slice passed says %v, want %v", got, want)
+	}
+	done.forget("group")
+	done.pass(requestOf(3), at(2), notPlanned)
+	if got, want := judged(done, 5, "one"), []execution.ReaskOutcome{notPlanned, notPlanned, reasked, reasked}; !reflect.DeepEqual(got, want) {
+		t.Errorf("passed with none planned, the slice says %v, want %v", got, want)
+	}
+	done.forget("group")
+	if got, want := judged(done, 5, "one"), slices.Repeat([]execution.ReaskOutcome{reasked}, 4); !reflect.DeepEqual(got, want) {
+		t.Errorf("once the missed rounds were over, the slice says %v, want %v", got, want)
 	}
 }
 
@@ -222,6 +329,57 @@ func TestAMissedRoundJudgedWithoutItsHistoryIsCountedOnceByTheCommit(t *testing.
 				t.Errorf("attempt %d, %v: %v", attempt, order, err)
 			}
 		}
+	}
+}
+
+// A round answered in part asks for the one before it again with the next, where
+// a slice of that one is short still: it is accounted for then, and the ones
+// before it now. One answered whole keeps none.
+func TestARoundInPartKeepsTheOneBeforeItThatIsShortStill(t *testing.T) {
+	const first, second = execution.EvaluationTime(1_700_000_040), execution.EvaluationTime(1_700_000_100)
+	partial := []execution.ReaskOutcomeCount{{Outcome: execution.ReaskPartial, Rounds: 1}}
+	for name, test := range map[string]struct {
+		rounds      []execution.EvaluationTime
+		one, other  []execution.ReaskOutcome
+		whole       bool
+		shortBefore execution.EvaluationTime
+		summary     *execution.ReaskSummary
+	}{
+		"in part in one slice": {rounds: []execution.EvaluationTime{second}, one: []execution.ReaskOutcome{execution.ReaskReasked},
+			other: []execution.ReaskOutcome{execution.ReaskPartial}, shortBefore: second},
+		"not answered": {rounds: []execution.EvaluationTime{second}, one: []execution.ReaskOutcome{execution.ReaskAskFailed},
+			other: []execution.ReaskOutcome{execution.ReaskReasked}, shortBefore: second},
+		"both in part": {rounds: []execution.EvaluationTime{first, second}, one: []execution.ReaskOutcome{execution.ReaskPartial, execution.ReaskPartial},
+			other: []execution.ReaskOutcome{execution.ReaskPartial, execution.ReaskPartial}, shortBefore: second,
+			summary: &execution.ReaskSummary{First: first, Last: first, Outcomes: partial}},
+		"answered whole": {rounds: []execution.EvaluationTime{second}, one: []execution.ReaskOutcome{execution.ReaskReasked},
+			other:   []execution.ReaskOutcome{execution.ReaskReasked},
+			summary: &execution.ReaskSummary{First: second, Last: second, Outcomes: []execution.ReaskOutcomeCount{{Outcome: execution.ReaskReasked, Rounds: 1}}}},
+		"in part, the round itself whole": {rounds: []execution.EvaluationTime{second}, one: []execution.ReaskOutcome{execution.ReaskPartial},
+			other: []execution.ReaskOutcome{execution.ReaskReasked}, whole: true,
+			summary: &execution.ReaskSummary{First: second, Last: second, Outcomes: partial}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			request := execution.SlotExecutionRequest{Reask: &execution.Reask{First: test.rounds[0], Last: second, Total: uint64(len(test.rounds))}}
+			request.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: second + 60}
+			for _, at := range test.rounds {
+				one := execution.SlotExecutionRequest{}
+				one.Contract.Slot = execution.SlotIdentity{QueryGroup: "group", EvaluationTime: at}
+				request.Reask.Rounds = append(request.Reask.Rounds, one)
+			}
+			missed := (&SlotExecutionCoordinator{}).missedRoundsFor(context.Background(), request)
+			missed.note("one", test.one)
+			missed.note("other", test.other)
+			completeness := execution.CompletenessPartial
+			if test.whole {
+				completeness = execution.CompletenessFull
+			}
+			move := missedRoundsMove(context.WithValue(context.Background(), roundFailureKey{}, &roundFailure{short: !test.whole, partJudged: true, asked: missed}),
+				request, execution.SlotCompletion{Primary: &execution.PrimaryInputFact{Completeness: completeness}})
+			if move.ShortBefore != test.shortBefore || !reflect.DeepEqual(move.Summary, test.summary) {
+				t.Errorf("the round before kept is %d and the summary %+v, want %d and %+v", move.ShortBefore, move.Summary, test.shortBefore, test.summary)
+			}
+		})
 	}
 }
 
@@ -298,6 +456,18 @@ func TestTheRoundsOwnAnswersAreToldApart(t *testing.T) {
 		held.RouteFacts.AskAgain = again
 		if got := ownAnswersOf(execution.QueryExecutionCompletion{PhysicalQueries: []execution.PhysicalQueryCompletion{held}}); got.primary != want {
 			t.Errorf("a period to be asked for again, %s, is answered: %t, want %t", again, got.primary, want)
+		}
+	}
+}
+
+// The slices of a round are refused for the samples of as many series: the
+// next asks for the fewest rounds one before it came to, whichever said so
+// last, and one not refused says nothing.
+func TestASliceAsksForTheFewestRoundsOneBeforeItCameTo(t *testing.T) {
+	missed := &missedRounds{}
+	for _, step := range []struct{ refused, want int }{{0, 0}, {5, 5}, {0, 5}, {2, 2}, {3, 2}} {
+		if got := missed.askedAtMost(step.refused); got != step.want {
+			t.Fatalf("after a slice refused down to %d, the next asks for %d at most, want %d", step.refused, got, step.want)
 		}
 	}
 }

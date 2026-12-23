@@ -149,6 +149,9 @@ type DiagnosisRow struct {
 	// paused is the strategy's objects the degraded pool holds, each once,
 	// in no order (queryPauseOf orders them).
 	paused []Anomaly
+	// realtimeByQuery is its realtime objects judged on the query service
+	// (strategyRealtimeByQueryOf), nil with none.
+	realtimeByQuery *StrategyRealtimeByQuery
 }
 
 // ProgressFacts is one object's persisted progress, as the runtime reads it.
@@ -264,6 +267,7 @@ func diagnoseStrategyRow(id string, facts StrategyLookupFacts, ctx diagnosisCont
 		}
 	}
 	row.Tenant = soleTenant(standing.Plans)
+	row.realtimeByQuery = strategyRealtimeByQueryOf(&standing)
 	observed := 0
 	for _, plan := range standing.Plans {
 		entry := DiagnosisPlan{StrategyPlanRef: plan.StrategyPlanRef, Replica: plan.Replica, Existence: plan.Existence}

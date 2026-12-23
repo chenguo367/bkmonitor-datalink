@@ -13,12 +13,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/go-redis/redis/v8"
 
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/activecopy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/config"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -502,6 +504,42 @@ func TestTheLookbackAQueryGroupHadGoesWithItToItsNextOwner(t *testing.T) {
 		if stats.HandoverSlots[lookback.HandoverSlotRestored] != restored || stats.HandoverLate[lookback.HandoverLateRestored] != restored {
 			t.Fatalf("read at epoch %d: slots %v, series_late %v, want %d restored", epoch, stats.HandoverSlots, stats.HandoverLate, restored)
 		}
+	}
+}
+
+// How a Query Group's query is read in parts goes in its ledger, with nothing
+// else to hand over too, and to its next owner alone; a ledger of a build that
+// wrote none is read as before.
+func TestThePartsAQueryIsReadInGoWithItsQueryGroupToTheNextOwner(t *testing.T) {
+	now := func() time.Time { return time.Unix(1_788_000_000, 0) }
+	client := func() *accessuq.Client {
+		client, err := accessuq.NewClient("http://unify-query.invalid", "test", http.DefaultClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client.WithParts(nil, nil)
+	}
+	at := func(store *ledgerFakeStore, worker string, epoch uint64) (*productionHandoverLedger, *accessuq.Client) {
+		ledger, reads := newProductionHandoverLedger(store, nil, ledgerLookback(t, now), now, nil), client()
+		ledger.parts = reads
+		ledger.bind("query-group-1", ledgerSession(t, "query-group-1", worker, epoch))
+		ledger.load(context.Background(), []execution.QueryGroupIdentity{"query-group-1"})
+		return ledger, reads
+	}
+	handed := []accessuq.PartsHandover{{Revision: "revision", Dimension: "bk_host_id", WholeAt: 1_787_999_000,
+		Parts: []accessuq.PartHandover{{Ends: []string{"01234"}}, {But: [][]string{{"01234"}}}}}}
+	store := &ledgerFakeStore{values: map[execution.QueryGroupIdentity][]byte{}}
+	first, reads := at(store, "worker-a", 4)
+	reads.TakeOverParts("query-group-1", handed)
+	first.handOver(context.Background(), "query-group-1")
+	for epoch, want := range map[uint64][]accessuq.PartsHandover{5: handed, 6: nil} {
+		if _, reads := at(store, "worker-b", epoch); !reflect.DeepEqual(reads.HandOverParts("query-group-1"), want) {
+			t.Errorf("at epoch %d the parts taken over are %+v, want %+v", epoch, reads.HandOverParts("query-group-1"), want)
+		}
+	}
+	store.values["query-group-1"] = []byte(`{"version":1,"owner_epoch":4,"written_at_ms":1}`)
+	if _, reads := at(store, "worker-b", 5); len(reads.HandOverParts("query-group-1")) != 0 {
+		t.Error("a ledger without parts gives some")
 	}
 }
 

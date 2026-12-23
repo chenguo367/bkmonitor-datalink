@@ -45,7 +45,7 @@ func TestACommitSaysWhetherItsRoundIsToBeAskedForAgain(t *testing.T) {
 		})
 		// The word a request carries is of an attempt before this one: a
 		// round with an answer of its own goes by that.
-		request.QueryFailed = !test.want
+		request.AskAgain = !test.want
 		if result, err := fixture.coordinator.Execute(context.Background(), request); err != nil || !result.Completed {
 			t.Fatalf("%s: Execute() = (%+v, %v)", test.name, result, err)
 		}
@@ -88,7 +88,7 @@ func TestARoundGivenUpIsMissedByTheAttemptBefore(t *testing.T) {
 		fixture.ports.finalization.Mode = execution.FinalizationGapSkipped
 		fixture.ports.finalization.ReasonCode = execution.ReasonCode(contract.ReasonGapSkipped)
 		request := slotRequest(execution.OperationReplay)
-		request.QueryFailed = failed
+		request.AskAgain = failed
 		if result, err := fixture.coordinator.Execute(context.Background(), request); err != nil || !result.Completed {
 			t.Fatalf("Execute() = (%+v, %v)", result, err)
 		}

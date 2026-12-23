@@ -123,12 +123,12 @@ func (keeper *Keeper) recheck(ctx context.Context, window settle) (outcome strin
 	switch kept := keeper.keep(ctx, window, second); kept {
 	case SettleOK:
 		return outcome, false
-	case SettleOverBudget:
+	case SettleOverBudget, SettleStopped:
 		// What is kept of it is known not to be all.
 		if _, err := keeper.options.Store.Withdraw(ctx, window.query, times); err != nil {
 			return SettleNotStored, true
 		}
-		return kept, false
+		return SettleOverBudget, false
 	default:
 		return kept, kept == SettleNotStored
 	}

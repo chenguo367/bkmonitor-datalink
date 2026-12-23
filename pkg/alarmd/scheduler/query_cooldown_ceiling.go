@@ -152,6 +152,17 @@ func (runner *Runner) noteRunFacts(slot FrozenSlot, operation execution.Operatio
 	return false
 }
 
+// noteRunParts drops what is kept of how long the query takes once it is read
+// in other parts than it was then, or whole again: it says nothing of the reads
+// from now on, and a probe is not held to it.
+func (runner *Runner) noteRunParts(result execution.SlotExecutionResult) {
+	clock, memory := result.PrimaryQueryClock, &runner.cooldownMemory
+	if clock == nil || clock.Parts == memory.runParts {
+		return
+	}
+	memory.runParts, memory.runTimes, memory.ceiling = clock.Parts, nil, 0
+}
+
 // queryCooldownLetsOut decides an answered deciding probe against the
 // Query Group's ceiling, records the comparison on the probe, and reports
 // whether the Query Group leaves. One that stays is probed again after the

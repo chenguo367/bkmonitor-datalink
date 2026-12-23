@@ -2312,7 +2312,7 @@ func (coordinator *SlotExecutionCoordinator) commitProgress(
 	}
 	coordinator.observeCommittedProgress(ctx, request.Operation, started, observationResult, observationReason,
 		string(completion.Kind), string(completionCause.Cause), string(completionCause.Reason), completionCause.SlotCause().CarriedReason(),
-		completionScopeFacts(completionCause), completionCause.Coverage, completion.Evidence, completion.Primary, progress.MissedFrom)
+		completionScopeFacts(completionCause), completionCause.Coverage, completion.Evidence, completion.Primary)
 	committed := execution.SlotExecutionResult{Completed: true, CompletionKind: completion.Kind, Result: completion.Result, ReasonCode: completion.ReasonCode,
 		CompletionCause: completionCause.SlotCause()}
 	if completion.Kind == execution.CompletionGapSkipped || completion.Kind == execution.CompletionSnapshotUnavailable {
@@ -2569,16 +2569,12 @@ func (coordinator *SlotExecutionCoordinator) applyGap(
 // asked - with what is left, even nothing - so its admission against the lease
 // is where it was; and the line counts them as the sink used to: in the
 // batch's events, formats and kinds, and among the events without a message.
-//
-// retry is what sends the events again if they are not written
-// (observability.OutputRetriedBySlot).
 func (coordinator *SlotExecutionCoordinator) writeEvents(
 	ctx context.Context,
 	operation execution.Operation,
 	plan execution.PlanIdentity,
 	events []contract.TriggerEventV1,
 	withoutMessage []execution.EventWithoutMessage,
-	retry string,
 ) error {
 	if len(events) == 0 && len(withoutMessage) == 0 {
 		return nil
@@ -2653,9 +2649,7 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 	// The kind the sink's error says it is, by its type: which of the
 	// failures that share a reason this one was. Empty on a success.
 	failureKind := ""
-	if err == nil {
-		retry = observability.OutputRetriedBySlot
-	} else {
+	if err != nil {
 		failureKind = observability.OutputFailureKindOf(err)
 		// A refusal the sink named is the client's by what it is, whether or
 		// not its error states a kind: the fleet reads a refusal code under
@@ -2670,7 +2664,7 @@ func (coordinator *SlotExecutionCoordinator) writeEvents(
 		Operation:  observability.Operation(operation),
 		ReasonCode: observability.ReasonCode(reason), Duration: time.Since(started), DurationKnown: true,
 		Counts: observability.Counts{Events: int64(len(events) + len(withoutMessage))}, Err: err, OutputRejection: rejection,
-		OutputFailureKind: failureKind, OutputUnwritten: eventsUnwritten(events, notWritten, err), OutputRetry: retry,
+		OutputFailureKind: failureKind, OutputUnwritten: eventsUnwritten(events, notWritten, err),
 		OutputWrite: written, OutputWireFormats: formats, OutputEventKinds: kinds,
 		NoDataEmission: noDataEmissionOf(events, err),
 	})
@@ -3295,6 +3289,18 @@ func (coordinator *SlotExecutionCoordinator) observeOutputUnapplied(
 	})
 }
 
+// outputAway says a write failed for the output as a whole. An account refused
+// one topic, or the Redis only the compatible event needs, is not: it may stay
+// so, and the Query Group's other Plans, whose events are written, are not to
+// be judged late for it.
+func outputAway(err error) bool {
+	switch observability.OutputFailureKindOf(err) {
+	case observability.OutputFailureBrokerRefused, observability.OutputFailureSnapshotStore:
+		return false
+	}
+	return true
+}
+
 // outputCutShort says a batch failed with the brokers asked and no answer: it
 // may have landed.
 func outputCutShort(err error) bool {
@@ -3578,7 +3584,7 @@ func indexStatePreflight(result execution.StatePreflightResult) map[execution.St
 }
 
 // Called only after this invocation received and validated ProgressCommitted.
-func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx context.Context, operation execution.Operation, started time.Time, result observability.Result, reason observability.ReasonCode, kind, cause, causeReason string, carried *observability.CarriedReasonFacts, scope *observability.CompletionScopeFacts, coverage execution.HistoryCoverage, evidence *execution.ExecutionEvidence, primary *execution.PrimaryInputFact, missedFrom execution.EvaluationTime) {
+func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx context.Context, operation execution.Operation, started time.Time, result observability.Result, reason observability.ReasonCode, kind, cause, causeReason string, carried *observability.CarriedReasonFacts, scope *observability.CompletionScopeFacts, coverage execution.HistoryCoverage, evidence *execution.ExecutionEvidence, primary *execution.PrimaryInputFact) {
 	if reason == "" {
 		reason = observability.ReasonNone
 	}
@@ -3598,7 +3604,7 @@ func (coordinator *SlotExecutionCoordinator) observeCommittedProgress(ctx contex
 	coordinator.ports.Observer.Observe(ctx, observability.Observation{
 		Component: observability.ComponentProgress, Stage: observability.StageProgressCommitted,
 		Operation: observability.Operation(operation),
-		Result:    result, ReasonCode: reason, Duration: time.Since(started), DurationKnown: true, ProgressCompletionKind: kind, ProgressMissedFrom: int64(missedFrom),
+		Result:    result, ReasonCode: reason, Duration: time.Since(started), DurationKnown: true, ProgressCompletionKind: kind,
 		ProgressCompletionCause: cause, ProgressCompletionReason: causeReason, ProgressCompletionScope: scope,
 		CarriedReason:   carried,
 		HistoryCoverage: coverageFacts, ExecutionEvidence: executionEvidenceFacts(evidence),

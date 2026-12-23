@@ -129,8 +129,8 @@ func TestAStrategyJudgedOffItsRealtimeChannelSaysWhyAndSinceWhen(t *testing.T) {
 		"qg-a": {Reason: "closed_by_clock", SinceUnix: 1_799_999_400}, "qg-b": {Reason: "closed_by_clock", SinceUnix: 1_799_998_800},
 		"qg-c": {Reason: "coverage_gap", SinceUnix: 1_799_999_700}}})
 	want := []RealtimeByQuery{
-		{Reason: "closed_by_clock", Word: "实时项这会儿改用查询判：读取落后，到时限还没读到", Objects: 2, Since: time.Unix(1_799_998_800, 0).UTC()},
-		{Reason: "coverage_gap", Word: "实时项这会儿改用查询判：topic 里有一段已经读不到（消息过期，或读取位置丢失）", Objects: 1, Since: time.Unix(1_799_999_700, 0).UTC()}}
+		{Reason: "closed_by_clock", Word: "读取落后，到了该判定的时候还没读到", Objects: 2, Since: time.Unix(1_799_998_800, 0).UTC()},
+		{Reason: "coverage_gap", Word: "topic 里有一段数据已经读不到（消息过期，或读取位置丢失）", Objects: 1, Since: time.Unix(1_799_999_700, 0).UTC()}}
 	if got := ComposeStrategyView(StrategyViewActual{}, &off).Actual.RealtimeByQuery; !reflect.DeepEqual(got, want) {
 		t.Fatalf("the drawer says %+v, want %+v", got, want)
 	}

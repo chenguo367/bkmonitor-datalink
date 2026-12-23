@@ -9,8 +9,8 @@
 
 package uq
 
-// AwaitPartValuesForTest returns once no values are being listed for a query
-// read in parts. They are listed beside the rounds, a minute apart in
-// production and not at all in a test, whose next round would else be cut by
-// them or not as the listing happened to be back.
-func AwaitPartValuesForTest() { partListings.Wait() }
+// AwaitPartsBesideForTest returns once nothing is under way for the queries read
+// in parts beside their rounds: their values listed, how they are cut written,
+// one of them read whole. Rounds are a minute apart in production and not at all
+// in a test, whose next one would else find it done or not as it happened.
+func AwaitPartsBesideForTest() { partsBeside.Wait() }

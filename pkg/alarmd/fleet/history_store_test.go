@@ -53,3 +53,23 @@ func TestARefusedHistorysSentenceSaysWhatItsStoreIsAt(t *testing.T) {
 		t.Error("a row refused for something else carries the store")
 	}
 }
+
+// A query the Redis has no room for says whether it never had any or was
+// stopped, and since when: the points after that are the hole a comparison
+// will read later.
+func TestARefusedHistoryWithoutRoomSaysWhetherItsPointsWereKeptBefore(t *testing.T) {
+	at := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	since, last, serves := at.Add(-24*time.Hour), at.Add(-3*time.Hour), at.Add(time.Hour)
+	for name, tc := range map[string]struct {
+		facts HistoryStoreFacts
+		want  string
+	}{
+		"never":                                 {HistoryStoreFacts{LastOutcome: "over_budget"}, "没有留成：alarmd 的 Redis 没有余量，一个点也没留过，每小时再看一次"},
+		"stopped":                               {HistoryStoreFacts{Since: &since, ServesFrom: &serves, LastSettled: &last, LastOutcome: "over_budget_stopped"}, "没有留成：alarmd 的 Redis 没有余量了，2026-01-02 09:00Z 以后的点没有留，每小时再看一次"},
+		"stopped, before this process kept any": {HistoryStoreFacts{Since: &since, ServesFrom: &serves, LastOutcome: "over_budget_stopped"}, "没有留成：alarmd 的 Redis 没有余量了，停了留存，每小时再看一次"},
+	} {
+		if got := historyStoreWords(&tc.facts, at); !strings.HasSuffix(got, tc.want) {
+			t.Errorf("%s: %q, want it to end %q", name, got, tc.want)
+		}
+	}
+}

@@ -373,9 +373,6 @@ func (l *Logger) logObservation(ctx context.Context, observation Observation, ad
 	}
 	if kind := observation.OutputFailureKind; kind != "" {
 		attributes = append(attributes, slog.String("output_failure_kind", kind), slog.Int64("events_not_written", observation.OutputUnwritten))
-		if retry := observation.OutputRetry; retry != "" {
-			attributes = append(attributes, slog.String("events_retried", retry))
-		}
 	}
 	if w := observation.OutputWrite; w != nil {
 		// Both numbers, zero included: a success that handed the broker

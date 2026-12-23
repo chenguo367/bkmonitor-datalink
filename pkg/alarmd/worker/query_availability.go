@@ -63,6 +63,9 @@ type queryAvailabilityEvidence struct {
 	// and unanswered that it was not and holds what came another way; a later
 	// read may hold the rest (ProviderRouteFacts.AskAgain).
 	short, unanswered bool
+	// inPart says a primary query was answered in part
+	// (execution.PhysicalQueryCompletion.AnsweredInPart).
+	inPart bool
 }
 
 // roundMissed is whether a round whose primary was not answered is one to
@@ -115,6 +118,7 @@ func (e *queryAvailabilityEvidence) observe(binding execution.NamedInputBinding,
 	e.noteEarlyEvents(binding, physical)
 	e.short = e.short || physical.RouteFacts.AskAgain == execution.AskAgainShort
 	e.unanswered = e.unanswered || physical.RouteFacts.AskAgain == execution.AskAgainUnanswered
+	e.inPart = e.inPart || physical.AnsweredInPart()
 	e.primarySeen = true
 	if physical.Clock != nil && (e.clock == nil || physical.Clock.ElapsedMillis > e.clock.ElapsedMillis) {
 		clock := *physical.Clock

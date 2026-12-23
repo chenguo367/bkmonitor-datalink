@@ -547,7 +547,7 @@ func TestASlotsProgressLineSaysWhatItsPiecesZeroRead(t *testing.T) {
 	} {
 		observer.seen = nil
 		stream.coordinator.observeCommittedProgress(test.ctx, execution.OperationNormal, time.Now(), observability.ResultSuccess, "",
-			string(execution.CompletionFull), "", "", nil, nil, execution.HistoryCoverage{}, nil, nil, 0)
+			string(execution.CompletionFull), "", "", nil, nil, execution.HistoryCoverage{}, nil, nil)
 		if len(observer.seen) != 1 {
 			t.Fatalf("%d lines, want the progress line", len(observer.seen))
 		}

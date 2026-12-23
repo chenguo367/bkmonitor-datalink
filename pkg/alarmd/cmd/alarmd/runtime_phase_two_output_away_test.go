@@ -22,6 +22,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/fleet"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
+	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/scheduler"
 )
 
 // brokerAwayError is a write no broker acknowledged, as the Kafka sink's error
@@ -39,6 +40,12 @@ func (*brokerTooOldError) Error() string {
 }
 func (*brokerTooOldError) OutputRejectionReason() string { return contract.ReasonOutputClientRejected }
 func (*brokerTooOldError) OutputFailureKind() string     { return observability.OutputFailureBrokerTooOld }
+
+// topicRefusedError is a batch the broker refused its account's right to the
+// topic of, as the Kafka sink's error says it: another topic's are written.
+type topicRefusedError struct{ retryablePhaseTwoEventError }
+
+func (*topicRefusedError) OutputFailureKind() string { return observability.OutputFailureBrokerRefused }
 
 // slotBatch is a Slot's batch of one strategy.
 type slotBatch struct {
@@ -80,6 +87,19 @@ func (asked *sinkAsked) neverWritten() int64 {
 	return total
 }
 
+// roundsNotJudgedAgain is how many missed rounds the worker counts as never
+// judged, whatever the reason.
+func roundsNotJudgedAgain(t *testing.T, holder *workerOfTwo) int {
+	t.Helper()
+	rounds := 0.0
+	for _, outcome := range execution.ReaskOutcomes {
+		if outcome != execution.ReaskReasked {
+			rounds += counterValue(t, holder.recorder, "alarmd_missed_rounds_total", map[string]string{"outcome": string(outcome)})
+		}
+	}
+	return int(rounds)
+}
+
 // withoutSlots is the events said that are of none of the Slots.
 func withoutSlots(said []string, slots map[int64]int) []string {
 	return slices.DeleteFunc(slices.Clone(said), func(event string) bool {
@@ -104,14 +124,17 @@ func withoutCounts(said []string) []string {
 
 // Where the alerts decided while the output is away go. Back within the replay
 // window, every one of them is written, once and as it would have been: the
-// rounds waited. Away for longer, the rounds given up lose theirs, which are
-// counted, and every round after writes its own - so an alert still true is
-// sent when the output is back, once its points suffice without those of the
-// rounds given up, and one that began and ended meanwhile is not.
+// rounds waited. Away for longer, the rounds given up are judged again by the
+// round that is written next, as those the query service did not answer are:
+// every alert is still written, once and as it would have been. Away for more
+// rounds than are judged again, those before the last of them lose theirs, and
+// each such round is counted: an alert still true is sent when the output is back, and one that
+// began and ended among them is not.
 // A refusal for the brokers' version is never waited for: each round's are
-// lost at once, until the brokers are upgraded.
+// lost at once, until the brokers are upgraded, with a round that completes:
+// none is missed.
 func TestAlertsDecidedWhileTheOutputIsAway(t *testing.T) {
-	const away, end = int64(2), int64(14)
+	const away, end = int64(2), int64(22)
 	// The alert of Slot 2 ends with it; the one of Slot 4 lasts to the end.
 	burst := func(slot int64) float64 {
 		if slot == away || slot >= 4 {
@@ -121,25 +144,30 @@ func TestAlertsDecidedWhileTheOutputIsAway(t *testing.T) {
 	}
 	want, _ := outageRun{end: end}.run(t, burst)
 	for name, tc := range map[string]struct {
-		back  int64
-		err   error
-		cause string
+		back int64
+		err  error
 		// lost is the Slots whose events are never written, by how many: the
 		// alert of 1001 at each Slot over the threshold, and of 1003 from Slot 5.
 		lost map[int64]int
+		// notJudged is how many rounds were given up and not judged again,
+		// those with nothing to write among them: Slot 3 is one.
+		notJudged int
 	}{
-		"back within the replay window": {back: 4, err: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, cause: "ack_unknown"},
-		"back after it": {back: 9, err: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, cause: "ack_unknown",
-			lost: map[int64]int{2: 1, 4: 1, 5: 2, 6: 2}},
-		"brokers upgraded": {back: 6, err: &brokerTooOldError{}, cause: "broker_too_old",
+		"back within the replay window": {back: 4, err: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}},
+		"back after it":                 {back: 9, err: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}},
+		// The round that waits then is Slot 14, and the window of 1003 has it
+		// ask for the eight before it: from Slot 6 on.
+		"back after more rounds than are judged again": {back: 16, err: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}},
+			lost: map[int64]int{2: 1, 4: 1, 5: 2}, notJudged: 4},
+		"brokers upgraded": {back: 6, err: &brokerTooOldError{},
 			lost: map[int64]int{2: 1, 4: 1, 5: 2}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			asked := newSinkAsked()
 			var after []fleet.OutputUnwrittenFacts
-			var lost map[string]uint64
-			got, _ := outageRun{last: 1, end: end, away: tc.err, back: tc.back, asked: asked.note, ended: func(holder *workerOfTwo) {
-				after, lost = holder.bundle.fleetTracker.OutputUnwritten(), holder.bundle.fleetTracker.OutputLost()
+			notJudged := 0
+			got, queries := outageRun{last: 1, end: end, away: tc.err, back: tc.back, asked: asked.note, ended: func(holder *workerOfTwo) {
+				after, notJudged = holder.bundle.fleetTracker.OutputUnwritten(), roundsNotJudgedAgain(t, holder)
 				for group := range holder.holds() {
 					t.Logf("endings of %s: %v", group, holder.slotEndings(group))
 				}
@@ -147,13 +175,25 @@ func TestAlertsDecidedWhileTheOutputIsAway(t *testing.T) {
 			if len(asked.tries) == 0 {
 				t.Fatal("no batch was refused: the case tests nothing")
 			}
-			t.Logf("refused by Slot %v; never written %v; lost %v", asked.tries, asked.refused, lost)
+			t.Logf("refused by Slot %v; never written %v; %d rounds not judged again", asked.tries, asked.refused, notJudged)
+			// Away since a Slot before, a round is tried at once and every
+			// half a minute after: no more often is it asked for with the
+			// missed ones, one query of more than one Slot each time.
+			again := 0
+			for _, query := range queries {
+				if query.first != query.last {
+					again++
+				}
+			}
+			if most := 3 * int(tc.back-away+1); again > most {
+				t.Errorf("%d queries for missed rounds in %d minutes, want %d at most", again, tc.back-away+1, most)
+			}
 			events := 0
 			for _, of := range tc.lost {
 				events += of
 			}
-			if never := asked.neverWritten(); never != int64(events) || lost[tc.cause] != uint64(events) {
-				t.Errorf("the sink was left without %d events and %v are counted lost, want %d of %s", never, lost, events, tc.cause)
+			if never := asked.neverWritten(); never != int64(events) || notJudged != tc.notJudged {
+				t.Errorf("the sink was left without %d events and %d rounds are counted not judged again, want %d and %d", never, notJudged, events, tc.notJudged)
 			}
 			if len(after) != 0 {
 				t.Errorf("unwritten = %+v after the output is back, want none", after)
@@ -185,49 +225,169 @@ func TestAlertsDecidedWhileTheOutputIsAway(t *testing.T) {
 	}
 }
 
+// The Query Group moved, or its worker restarted, in the second round of an
+// outage: the rounds due before the worker took over are not given up for
+// their distance, so the first of them is tried until the outage is over and
+// is completed then. The ones it kept waiting are too far behind and are given
+// up without an attempt of their own, for the outage all the same: they are
+// judged by the round after them, and every alert is written, once.
+func TestTheRoundsHeldBehindOneThatOutlastsAnOutageAreJudged(t *testing.T) {
+	const last, back, end = int64(8), int64(9), int64(18)
+	burst := func(slot int64) float64 {
+		if slot >= outageFirst {
+			return aboveThreshold
+		}
+		return belowThreshold
+	}
+	want, _ := outageRun{end: end}.run(t, burst)
+	for name, outage := range map[string]outageRun{
+		"the output away":        {last: 1, back: back, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}},
+		"the query service down": {last: last},
+	} {
+		for how, run := range map[string]outageRun{"moved": {movedAt: 3}, "restarted": {restartedAt: 3}} {
+			t.Run(name+"/"+how, func(t *testing.T) {
+				asked := newSinkAsked()
+				run.last, run.back, run.away, run.end = outage.last, outage.back, outage.away, end
+				if run.away != nil {
+					run.asked = asked.note
+				}
+				skipped := 0
+				run.ended = func(holder *workerOfTwo) {
+					for group := range holder.holds() {
+						endings := holder.slotEndings(group)
+						for _, ending := range endings {
+							if strings.Contains(ending, string(execution.CompletionGapSkipped)) {
+								skipped++
+							}
+						}
+						t.Logf("endings of %s: %v", group, endings)
+					}
+				}
+				got, _ := run.run(t, burst)
+				if skipped == 0 || run.away != nil && len(asked.tries) == 0 {
+					t.Fatalf("%d rounds given up, %d batches refused: the case tests nothing", skipped, len(asked.tries))
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("the events:\n%s\nwant those without an outage:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+				}
+			})
+		}
+	}
+}
+
+// One strategy's topic refused to the account for good, the other's written:
+// the rounds are given up as ever and none is asked for again, which would have
+// the other judged late in every round for events that are not going to be
+// written. Nor does it wait where rounds are missed: the first refusal a write
+// not acknowledged, that round is asked for again, and what is refused of it
+// holds no round back. The other strategy is judged at every Slot, once, and
+// the first is what the replica says it cannot write.
+func TestOneTopicRefusedHoldsNoOtherStrategyBack(t *testing.T) {
+	const refusedFrom, end = int64(2), int64(20)
+	burst := func(slot int64) float64 {
+		if slot >= refusedFrom {
+			return aboveThreshold
+		}
+		return belowThreshold
+	}
+	all, _ := outageRun{end: end}.run(t, burst)
+	for name, unacknowledged := range map[string]bool{"refused throughout": false, "not acknowledged once, then refused": true} {
+		t.Run(name, func(t *testing.T) {
+			asked, givenUp := newSinkAsked(), 0.0
+			var after []fleet.OutputUnwrittenFacts
+			// back: the last Slot waits, its events refused.
+			got, queries := outageRun{last: refusedFrom - 1, end: end, back: end + 1, refuse: func(slot int64, events []contract.TriggerEventV1) error {
+				refused := events[0].PlanRef.StrategyID == "1001"
+				first := refused && len(asked.tries) == 0
+				if asked.note(slot, events, !refused); first && unacknowledged {
+					return &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}
+				} else if refused {
+					return &topicRefusedError{retryablePhaseTwoEventError{errOutageSink}}
+				}
+				return nil
+			}, ended: func(holder *workerOfTwo) {
+				after = holder.bundle.fleetTracker.OutputUnwritten()
+				for group := range holder.holds() {
+					t.Logf("endings of %s: %v", group, holder.slotEndings(group))
+				}
+				givenUp = counterValue(t, holder.recorder, "alarmd_replay_expired_total", map[string]string{"reason": string(scheduler.ReplayExpiredByDistance)})
+			}}.run(t, burst)
+			again := 0
+			for _, query := range queries {
+				if query.first != query.last {
+					again++
+				}
+			}
+			if (again > 0) != unacknowledged {
+				t.Errorf("%d queries for missed rounds, want some: %t", again, unacknowledged)
+			}
+			t.Logf("refused by Slot %v; never written %v; %v given up", asked.tries, asked.refused, givenUp)
+			if asked.neverWritten() == 0 || givenUp == 0 {
+				t.Errorf("%d events never written, %v rounds given up, want some of each", asked.neverWritten(), givenUp)
+			}
+			if len(after) != 1 || after[0].Cause != observability.OutputFailureBrokerRefused || !reflect.DeepEqual(after[0].Strategies, []fleet.StrategyRef{{StrategyID: "1001", BusinessID: "2"}}) {
+				t.Errorf("unwritten = %+v, want strategy 1001's under %s", after, observability.OutputFailureBrokerRefused)
+			}
+			// The rounds wait out the replay window of three, so the last of
+			// them may not have come: up to the last one written none is short,
+			// and that one is no further behind than the window.
+			last := int64(0)
+			for _, event := range got {
+				var slot int64
+				if _, err := fmt.Sscanf(event, "slot %d ", &slot); err != nil {
+					t.Fatal(err)
+				}
+				last = max(last, slot)
+			}
+			want := slices.DeleteFunc(slices.Clone(all), func(event string) bool {
+				var slot int64
+				_, err := fmt.Sscanf(event, "slot %d ", &slot)
+				return err != nil || slot > last || slot >= refusedFrom && !strings.Contains(event, "strategy 1003 ")
+			})
+			if last < end-3 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("the events, up to Slot %d:\n%s\nwant, to Slot %d at least:\n%s", last, strings.Join(got, "\n"), end-3, strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
 // A round the query service did not answer is judged in the round that is
 // answered next, and again in each after it while its alerts cannot be written:
 // the round it is judged in may be given up, and it is then asked for once more.
-// However often it was, what is counted lost is what the sink never took. The
-// output away to the end, only the last rounds wait: those before them are past
-// being asked for, whenever it is back.
-func TestTheAlertsOfAMissedRoundAreCountedLostOnlyWhenNothingAsksForThemAgain(t *testing.T) {
-	for back, end := range map[int64]int64{5: 20, 9: 20, 16: 20, 33: 32} {
+// However often it was, it is counted once: judged again, or not and with its
+// alerts never written.
+func TestAMissedRoundGivenUpAgainWithTheOutputAwayIsCountedOnce(t *testing.T) {
+	const end = int64(20)
+	for back, notJudged := range map[int64]int{5: 0, 9: 0, 16: 4} {
 		t.Run(fmt.Sprintf("back at Slot %d", back), func(t *testing.T) {
 			asked := newSinkAsked()
 			var after []fleet.OutputUnwrittenFacts
-			var lost map[string]uint64
+			counted := 0
 			outageRun{last: outageFirst, end: end, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, back: back, asked: asked.note,
 				ended: func(holder *workerOfTwo) {
-					after, lost = holder.bundle.fleetTracker.OutputUnwritten(), holder.bundle.fleetTracker.OutputLost()
+					after, counted = holder.bundle.fleetTracker.OutputUnwritten(), roundsNotJudgedAgain(t, holder)
 				}}.run(t, func(slot int64) float64 {
 				if slot == outageFirst || slot > outageFirst+1 {
 					return aboveThreshold
 				}
 				return belowThreshold
 			})
-			missed := 0
+			missed, slots := 0, map[int64]bool{}
 			for batch, tries := range asked.tries {
 				if batch.slot == outageFirst {
 					missed += tries
 				}
 			}
-			t.Logf("refused by Slot %v; never written %v; lost %v", asked.tries, asked.refused, lost)
+			for batch := range asked.refused {
+				slots[batch.slot] = true
+			}
+			t.Logf("refused by Slot %v; never written %v; %d rounds not judged again", asked.tries, asked.refused, counted)
 			if missed == 0 {
 				t.Fatal("no alert of the missed round was refused: the case tests nothing")
 			}
-			waits := int64(0)
-			for _, facts := range after {
-				waits += facts.Held
-			}
-			if never := asked.neverWritten(); int64(lost["ack_unknown"])+waits != never {
-				t.Errorf("%v are counted lost and %d waiting, want the %d the sink never took", lost, waits, never)
-			}
-			if back > end {
-				if lost["ack_unknown"] == 0 {
-					t.Error("none counted lost while the output is away, though the first rounds are past being asked for")
-				}
-				return
+			// Of the rounds not judged, the one after the first has no alert.
+			if counted != notJudged || len(slots) != max(notJudged-1, 0) {
+				t.Errorf("%d rounds are counted not judged again and the events of Slots %v were never written, want %d rounds, all but one with events", counted, slots, notJudged)
 			}
 			if len(after) != 0 {
 				t.Errorf("unwritten = %+v after the output is back, want none", after)
@@ -251,16 +411,16 @@ func TestAReplicaPublishesWhatItCannotWrite(t *testing.T) {
 	publisher := fleetPublisher{tracker: tracker, replica: "replica-1", now: clock.now,
 		owned: func() []execution.QueryGroupIdentity { return []execution.QueryGroupIdentity{"qg"} }}
 	snapshot := publisher.snapshot(context.Background())
-	if len(snapshot.OutputUnwritten) != 1 || snapshot.OutputUnwritten[0].Held != 2 || !snapshot.PublishesStandard {
-		t.Fatalf("snapshot: unwritten %+v, publishes standard %t; want the 2 events waiting, and yes", snapshot.OutputUnwritten, snapshot.PublishesStandard)
+	if len(snapshot.OutputUnwritten) != 1 || snapshot.OutputUnwritten[0].Objects != 1 || !snapshot.PublishesStandard {
+		t.Fatalf("snapshot: unwritten %+v, publishes standard %t; want the one object's, and yes", snapshot.OutputUnwritten, snapshot.PublishesStandard)
 	}
 }
 
-// The output still away: the replica says what waits and what is lost, since
-// when and of which strategies, and stays ready with the reason beside it - not
-// ready, no replica would hold a Query Group and none would write again.
+// The output still away: the replica says why, since when and of which
+// strategies, and stays ready with the reason beside it - not ready, no replica
+// would hold a Query Group and none would write again.
 func TestAReplicaWhoseAlertsCannotBeWrittenIsDegradedAndReady(t *testing.T) {
-	const end = int64(9)
+	const end = int64(16)
 	asked := newSinkAsked()
 	outageRun{last: 1, end: end, back: end + 1, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, asked: asked.note,
 		ended: func(holder *workerOfTwo) {
@@ -269,15 +429,12 @@ func TestAReplicaWhoseAlertsCannotBeWrittenIsDegradedAndReady(t *testing.T) {
 			if len(facts) != 1 || facts[0].Cause != "ack_unknown" || facts[0].Objects != 1 || facts[0].Text == "" {
 				t.Fatalf("unwritten = %+v, want the one object under ack_unknown with the brokers' words", facts)
 			}
-			total := asked.neverWritten()
-			if facts[0].Lost == 0 || facts[0].Held+facts[0].Lost != total {
-				t.Fatalf("%d held and %d lost, want the %d events the sink was asked to write, some lost by now (%v)",
-					facts[0].Held, facts[0].Lost, total, asked.refused)
+			if want := []fleet.StrategyRef{{StrategyID: "1001", BusinessID: "2"}, {StrategyID: "1003", BusinessID: "2"}}; !reflect.DeepEqual(facts[0].Strategies, want) {
+				t.Fatalf("strategies %+v, want %+v", facts[0].Strategies, want)
 			}
-			ofCause := map[string]string{"cause": "ack_unknown"}
-			if held, lost := counterValue(t, holder.recorder, "alarmd_output_unwritten_events", ofCause),
-				counterValue(t, holder.recorder, "alarmd_output_events_lost_total", ofCause); held != float64(facts[0].Held) || lost != float64(facts[0].Lost) {
-				t.Fatalf("the metrics read %v waiting and %v lost, want %d and %d", held, lost, facts[0].Held, facts[0].Lost)
+			// Away since Slot 2, fourteen rounds of a minute ago.
+			if seconds := counterValue(t, holder.recorder, "alarmd_output_unwritten_seconds", map[string]string{"cause": "ack_unknown"}); seconds < 13*60 || seconds > 15*60 {
+				t.Fatalf("the metric says %v seconds, want about 14 minutes", seconds)
 			}
 			if bundle.askOutputAgain == nil {
 				t.Fatal("nothing asks the output again for its brokers' version")
@@ -287,7 +444,12 @@ func TestAReplicaWhoseAlertsCannotBeWrittenIsDegradedAndReady(t *testing.T) {
 			if !health.Ready || health.State != observability.HealthDegraded || !slices.Contains(health.Reasons, phaseTwoOutputSinkReason) {
 				t.Fatalf("health = %+v, want ready and degraded for %s", health, phaseTwoOutputSinkReason)
 			}
-		}}.run(t, abnormalAt(2, 3, 4, 5, 6, 7, 8, 9))
+		}}.run(t, func(slot int64) float64 {
+		if slot >= 2 {
+			return aboveThreshold
+		}
+		return belowThreshold
+	})
 }
 
 // The readiness reason names what is to be looked at: the brokers' version, the
@@ -308,5 +470,212 @@ func TestTheReasonAlertsAreNotWrittenFor(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("reasons = %v, want %v", got, want)
+	}
+}
+
+// The output away for longer than the replay window, and some of the reads of
+// the rounds given up are not answered. The alert of 1004, which compares with
+// the week before, is of one of those rounds alone; 1001 has one to write in
+// every round, so each round after it is tried again and again. A round is not
+// judged past the missed ones for one read not answered: 1004 has nothing to
+// write in the round itself, waits for nothing, and would be past them. Both
+// attempts of a round and it is: a read that is never answered is not to hold up
+// the alerts there are now. What is lost then is counted, as rounds not judged.
+func TestAMissedReadNotAnsweredWhileTheOutputIsAway(t *testing.T) {
+	const away, back, end = int64(2), int64(9), int64(16)
+	burst := func(slot int64) float64 {
+		if slot >= away {
+			return aboveThreshold
+		}
+		return belowThreshold
+	}
+	type unanswered struct {
+		name   string
+		read   func(read int, last int64) bool
+		misses bool
+	}
+	reads := []unanswered{{name: "every read answered", read: func(int, int64) bool { return false }}}
+	for _, one := range []int{1, 2, 3, 5} {
+		reads = append(reads, unanswered{name: fmt.Sprintf("read %d", one), read: func(read int, _ int64) bool { return read == one }})
+	}
+	reads = append(reads,
+		unanswered{name: "every other read", read: func(read int, _ int64) bool { return read%2 == 1 }},
+		unanswered{name: "the last of one round and the first of the next", read: func(read int, _ int64) bool { return read == 2 || read == 3 }},
+		unanswered{name: "both of a round", read: func(_ int, last int64) bool { return last == 4 }, misses: true},
+		unanswered{name: "no read", read: func(int, int64) bool { return true }, misses: true})
+	for _, only := range []int64{2, 3, 5} {
+		weekBack := func(slot int64) float64 {
+			if slot == only {
+				return 1
+			}
+			return 10 * aboveThreshold
+		}
+		all, _ := outageRun{end: end, weekBack: weekBack}.run(t, burst)
+		for _, tc := range reads {
+			t.Run(fmt.Sprintf("alert at Slot %d, %s", only, tc.name), func(t *testing.T) {
+				asked, read := newSinkAsked(), 0
+				outcomes := map[execution.ReaskOutcome]int{}
+				got, _ := outageRun{last: 1, end: end, weekBack: weekBack, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, back: back, asked: asked.note,
+					unanswered: func(query outageQuery) bool {
+						if query.first == query.last || query.first < 0 {
+							return false
+						}
+						read++
+						return tc.read(read, query.last)
+					},
+					ended: func(holder *workerOfTwo) {
+						for _, outcome := range execution.ReaskOutcomes {
+							if rounds := counterValue(t, holder.recorder, "alarmd_missed_rounds_total", map[string]string{"outcome": string(outcome)}); rounds > 0 {
+								outcomes[outcome] = int(rounds)
+							}
+						}
+					}}.run(t, burst)
+				want, missing := withoutCounts(all), map[int64]int{}
+				got = withoutCounts(got)
+				for index, event := range got {
+					if index > 0 && got[index-1] == event {
+						t.Errorf("written twice: %s", event)
+					}
+				}
+				for _, event := range want {
+					if !slices.Contains(got, event) {
+						missing[slotOfEvent(t, event)]++
+					}
+				}
+				given := 0
+				for outcome, rounds := range outcomes {
+					if outcome != execution.ReaskReasked {
+						given += rounds
+					}
+				}
+				t.Logf("%d reads; Slots without some of their events %v; missed rounds %v", read, missing, outcomes)
+				if read < 3 {
+					t.Fatalf("%d reads of more than one missed round: the case tests nothing", read)
+				}
+				if !tc.misses && (len(missing) != 0 || given != 0 || outcomes[execution.ReaskReasked] == 0) {
+					t.Errorf("Slots without some of their events %v and missed rounds %v, want every event written and every round judged", missing, outcomes)
+				}
+				if len(missing) > given {
+					t.Errorf("Slots %v are without some of their events, and %d missed rounds are counted not judged: %v", missing, given, outcomes)
+				}
+				if tc.misses && given == 0 {
+					t.Error("no missed round is counted not judged, though the round was judged past them")
+				}
+				for slot := range missing {
+					if slot >= back-1 {
+						t.Errorf("the events of Slot %d are not all written, though the output is back by then", slot)
+					}
+				}
+			})
+		}
+	}
+}
+
+// slotOfEvent is the Slot event is of, as saidEvents says it.
+func slotOfEvent(t *testing.T, event string) int64 {
+	t.Helper()
+	var slot int64
+	if _, err := fmt.Sscanf(event, "slot %d ", &slot); err != nil {
+		t.Fatal(err)
+	}
+	return slot
+}
+
+// eventsMissing is the events of want that got has not, by what they are of,
+// and how many got has more than once.
+func eventsMissing(want, got []string) (missing []string, twice int) {
+	want, got = withoutCounts(want), withoutCounts(got)
+	for index, event := range got {
+		if index > 0 && got[index-1] == event {
+			twice++
+		}
+	}
+	for _, event := range want {
+		if !slices.Contains(got, event) {
+			missing = append(missing, event)
+		}
+	}
+	return missing, twice
+}
+
+// Review: the output away for longer than the replay window. The alert of 1004,
+// which compares with the week before, is of one of the rounds given up alone;
+// 1001 has one to write in every round, so each round after it is tried again
+// and again. One of those attempts is not answered as it asks for the missed
+// rounds, and the ones after it are.
+func TestReviewAMissedReadNotAnsweredOnceWhileTheOutputIsAway(t *testing.T) {
+	const away, back, end = int64(2), int64(9), int64(16)
+	burst := func(slot int64) float64 {
+		if slot >= away {
+			return aboveThreshold
+		}
+		return belowThreshold
+	}
+	for _, only := range []int64{2, 3, 4, 5} {
+		weekBack := func(slot int64) float64 {
+			if slot == only {
+				return 1
+			}
+			return 10 * aboveThreshold
+		}
+		want, _ := outageRun{end: end, weekBack: weekBack}.run(t, burst)
+		for _, failsAt := range []int{0, 1, 3, 5} {
+			t.Run(fmt.Sprintf("alert at Slot %d, missed read %d not answered", only, failsAt), func(t *testing.T) {
+				asked, reads := newSinkAsked(), 0
+				notJudged := 0
+				got, _ := outageRun{last: 1, end: end, weekBack: weekBack, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, back: back, asked: asked.note,
+					unanswered: func(query outageQuery) bool {
+						if query.first == query.last || query.first < 0 {
+							return false
+						}
+						reads++
+						return reads == failsAt
+					},
+					ended: func(holder *workerOfTwo) { notJudged = roundsNotJudgedAgain(t, holder) }}.run(t, burst)
+				missing, twice := eventsMissing(want, got)
+				if len(missing) != 0 || twice != 0 {
+					t.Errorf("SUMMARY only=%d fails=%d of %d reads: %d never written, %d rounds counted not judged again, %d twice:\n%s", only, failsAt, reads, len(missing), notJudged, twice, strings.Join(missing, "\n"))
+				}
+			})
+		}
+	}
+}
+
+// Review: the Query Group moved, or its worker restarted, at each minute of the
+// time the output is away and of the ones after it. The new holder does not
+// give up by distance the rounds due before it took over, so the first round
+// not written is tried until the output is back, and the ones behind it are
+// given up by distance without an attempt of their own.
+func TestReviewAMoveOrARestartWhileTheOutputIsAway(t *testing.T) {
+	const away, back, end = int64(2), int64(9), int64(18)
+	burst := func(slot int64) float64 {
+		if slot >= away {
+			return aboveThreshold
+		}
+		return belowThreshold
+	}
+	want, _ := outageRun{end: end}.run(t, burst)
+	for at := away + 1; at <= back+3; at++ {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("restarted %t at Slot %d", restart, at), func(t *testing.T) {
+				asked := newSinkAsked()
+				notJudged := 0
+				run := outageRun{last: 1, end: end, away: &brokerAwayError{retryablePhaseTwoEventError{errOutageSink}}, back: back, asked: asked.note,
+					ended: func(holder *workerOfTwo) { notJudged = roundsNotJudgedAgain(t, holder) }}
+				if restart {
+					run.restartedAt = at
+				} else {
+					run.movedAt = at
+				}
+				got, _ := run.run(t, burst)
+				if len(asked.tries) == 0 {
+					t.Fatal("no batch was refused: the case tests nothing")
+				}
+				missing, twice := eventsMissing(want, got)
+				if len(missing) != 0 || twice != 0 {
+					t.Errorf("SUMMARY restart=%t at=%d: %d never written, %d rounds counted not judged again, %d twice:\n%s", restart, at, len(missing), notJudged, twice, strings.Join(missing, "\n"))
+				}
+			})
+		}
 	}
 }

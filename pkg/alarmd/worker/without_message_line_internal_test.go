@@ -69,7 +69,7 @@ func ackedLine(t *testing.T, events []contract.TriggerEventV1, dropped []executi
 		}),
 	}}
 	plan := execution.PlanIdentity{StrategyID: "4101", BusinessID: "2"}
-	_ = coordinator.writeEvents(context.Background(), execution.OperationNormal, plan, events, dropped, observability.OutputRetriedBySlot)
+	_ = coordinator.writeEvents(context.Background(), execution.OperationNormal, plan, events, dropped)
 	if acked == nil {
 		t.Fatal("no event_acked line")
 	}

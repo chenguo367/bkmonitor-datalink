@@ -47,8 +47,9 @@ func newHistoryStoreCollector() *historyStoreCollector {
 				"partial, a part of one; unreadable, one with a point outside the window's times or a value that is no "+
 				"number; late, not read, the group's data last arriving later than that; arrival_unmeasured, not read, "+
 				"nobody having measured when it arrives; missed, no query permit free before the storage would refuse "+
-				"it; over_budget, read and not kept, the runtime Redis having no room; not_stored, read and the write "+
-				"failed, each time in those ten minutes more.", []string{"outcome"}, nil),
+				"it; over_budget, read and not kept, the runtime Redis having no room for a query none of whose points "+
+				"was; over_budget_stopped, the same of one whose points were kept before: those until there is room, "+
+				"asked for every hour, are a hole; not_stored, read and the write failed, each time in those ten minutes more.", []string{"outcome"}, nil),
 		points: prometheus.NewDesc(name("history_store_points_total"),
 			"Points the comparisons of a refused history read were for, by what the store held (017): served, held "+
 				"and, where every one of the read's was, judged with; "+

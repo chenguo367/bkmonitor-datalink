@@ -8,18 +8,17 @@ package metric
 import (
 	"fmt"
 	"testing"
-	"time"
 )
 
-// Every tenant is counted by its state, and the default tenant and those that
-// cannot be decided on have series of their own before the rest.
+// The default tenant and those that cannot be decided on have a series of their
+// own before the rest.
 func TestCMDBTenantsReadTheirIndexesAtScrape(t *testing.T) {
 	recorder := NewRecorder(BuildInfo{})
-	readings := []CMDBTenantReading{{Tenant: "default", State: CMDBIndexUsable, Hosts: 9}}
+	readings := []CMDBTenantReading{{Tenant: "default"}}
 	for index := 0; index < MaxCMDBTenantSeries; index++ {
-		readings = append(readings, CMDBTenantReading{Tenant: fmt.Sprintf("t%d", index), State: CMDBIndexUsable, Hosts: 1})
+		readings = append(readings, CMDBTenantReading{Tenant: fmt.Sprintf("t%d", index)})
 	}
-	readings = append(readings, CMDBTenantReading{Tenant: "down", State: "index_stale", Hosts: 4, PublishedAge: time.Hour})
+	readings = append(readings, CMDBTenantReading{Tenant: "down", Degraded: true})
 	recorder.SetCMDBTenantSource(func() []CMDBTenantReading { return readings })
 	read := func(family string) map[string]float64 {
 		values := map[string]float64{}
@@ -28,15 +27,8 @@ func TestCMDBTenantsReadTheirIndexesAtScrape(t *testing.T) {
 		}
 		return values
 	}
-	if states := read("alarmd_cmdb_tenant_indexes"); len(states) != len(CMDBTenantIndexStates) ||
-		states[CMDBIndexUsable] != MaxCMDBTenantSeries+1 || states["index_stale"] != 1 {
-		t.Fatalf("states = %v", states)
-	}
-	degraded, hosts := read("alarmd_cmdb_tenant_index_degraded"), read("alarmd_cmdb_tenant_index_hosts")
+	degraded := read("alarmd_cmdb_tenant_index_degraded")
 	if zero, listed := degraded["default"]; len(degraded) != MaxCMDBTenantSeries || !listed || zero != 0 || degraded["down"] != 1 {
 		t.Fatalf("degraded = %v, want 100 with the default at 0 and down at 1", degraded)
-	}
-	if hosts["default"] != 9 || hosts["down"] != 4 || read("alarmd_cmdb_tenant_index_published_age_seconds")["down"] != 3600 {
-		t.Fatalf("hosts = %v", hosts)
 	}
 }

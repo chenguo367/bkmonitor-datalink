@@ -657,8 +657,7 @@ func backendDidNotAnswer(routes execution.ProviderRouteFacts) bool {
 		default:
 			return false
 		}
-		timing := attempt.Timing
-		return timing.ElapsedMillis-timing.LocalMillis > timing.StartLateMillis+timing.LocalMillis
+		return !attempt.Timing.SentLate()
 	}
 	return false
 }
@@ -682,8 +681,7 @@ func timedOutSentLate(routes execution.ProviderRouteFacts) bool {
 		default:
 			return false
 		}
-		timing := attempt.Timing
-		return timing.ElapsedMillis-timing.LocalMillis <= timing.StartLateMillis+timing.LocalMillis
+		return attempt.Timing.SentLate()
 	}
 	return false
 }

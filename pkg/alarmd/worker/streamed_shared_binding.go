@@ -87,7 +87,7 @@ func sameSharedBinding(left, right *execution.NamedInputBinding) bool {
 		left.Completeness != right.Completeness || left.DataState != right.DataState ||
 		left.Disposition != right.Disposition || left.ReasonCode != right.ReasonCode ||
 		left.ImpactScope != right.ImpactScope || left.Provenance != right.Provenance ||
-		left.UnavailableAttribution != right.UnavailableAttribution {
+		left.UnavailableAttribution != right.UnavailableAttribution || left.AnsweredInPart != right.AnsweredInPart {
 		return false
 	}
 	if (left.PartialEvidence == nil) != (right.PartialEvidence == nil) ||

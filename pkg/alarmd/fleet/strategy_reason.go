@@ -280,6 +280,8 @@ func factSentence(check Check, row Anomaly, at time.Time) (string, *ReasonFacts,
 		partial := *row.PartialRead
 		return fmt.Sprintf("上一轮只读到一部分：分 %d 片查询，%d 片没有读全，没读到的序列没有判定，其余照常判定；由 alarmd 维护方查明是查询服务慢还是切得不够细",
 			partial.Slices, partial.ShortSlices), &ReasonFacts{PartialRead: &partial}, true
+	case check == CheckBackendNotAnswering && queryPartsWords(row.QueryParts) != "":
+		return checkSentence(check) + queryPartsWords(row.QueryParts), &ReasonFacts{QueryParts: row.QueryParts}, true
 	case windowChecks[check] && row.Coverage != nil && row.Coverage.Short > 0:
 		window := &WindowReason{WorstValid: row.Coverage.WorstValid, WorstRequired: row.Coverage.WorstRequired}
 		return checkSentence(check) + fmt.Sprintf("（最差的窗口只有 %d 个有效点，要 %d 个）", window.WorstValid, window.WorstRequired),

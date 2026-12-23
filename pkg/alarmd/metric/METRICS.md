@@ -79,7 +79,7 @@ Physical queries that did not answer, by what their last failed attempt says: ti
 
 Labels: `outcome`
 
-Queries for the highest series read a part of them at a time, the storage having refused one for its samples (VM_SAMPLE_LIMIT), by what they came to: answered, every part and one answer made of them; failed, a part not answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the query in as many parts as one is read in, which no later read changes.
+Queries for the highest series read a part of them at a time, the storage having refused one for its samples (VM_SAMPLE_LIMIT) or not answered it in the time it had, by what they came to: answered, every part and one answer made of them; failed, a part not answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the query in as many parts as one is read in, which no later read changes.
 
 ## alarmd_access_query_parts_total
 
@@ -502,24 +502,6 @@ Service instances in the in-memory CMDB index the target filter decides on; zero
 Labels: `bk_tenant_id`
 
 1 while a tenant's CMDB host index cannot be decided on, 0 while it can, by tenant: the default tenant's is also cmdb_host_index_degraded, by reason. At most 100 tenants, the default first, then those that cannot be decided on.
-
-## alarmd_cmdb_tenant_index_hosts
-
-Labels: `bk_tenant_id`
-
-Hosts in a tenant's in-memory CMDB index, by tenant; the tenants of cmdb_tenant_index_degraded.
-
-## alarmd_cmdb_tenant_index_published_age_seconds
-
-Labels: `bk_tenant_id`
-
-Since the writer published what is held of a tenant's CMDB index, by tenant; 0 where the writer does not say. The tenants of cmdb_tenant_index_degraded.
-
-## alarmd_cmdb_tenant_indexes
-
-Labels: `state`
-
-Tenants whose CMDB host index this process holds, by its state: usable, never_loaded, index_stale (past its bound) or index_empty. A tenant without hosts is index_empty and harms nothing while nothing asks for one; an index something needed - a target over hosts, a record that names a host, the hosts a no-data Plan tracks - is the CMDB_INDEX_UNUSABLE degradation, also when CMDB holds no host of that tenant while its data names some: an index that lost its hosts looks the same.
 
 ## alarmd_config_unknown_keys
 
@@ -1147,7 +1129,7 @@ Settled windows by what a second read, eighteen minutes after they ended, found 
 
 Labels: `outcome`
 
-Windows of queries whose storage refuses to read their history back, by what became of them ten minutes after they ended (017): ok, read again and their points kept; backfilled, the same for a window from before this process had the query; held, such a window whose points were kept already; refused, the storage refused this read too; failed, no answer in the ten minutes more it was tried again each minute; partial, a part of one; unreadable, one with a point outside the window's times or a value that is no number; late, not read, the group's data last arriving later than that; arrival_unmeasured, not read, nobody having measured when it arrives; missed, no query permit free before the storage would refuse it; over_budget, read and not kept, the runtime Redis having no room; not_stored, read and the write failed, each time in those ten minutes more.
+Windows of queries whose storage refuses to read their history back, by what became of them ten minutes after they ended (017): ok, read again and their points kept; backfilled, the same for a window from before this process had the query; held, such a window whose points were kept already; refused, the storage refused this read too; failed, no answer in the ten minutes more it was tried again each minute; partial, a part of one; unreadable, one with a point outside the window's times or a value that is no number; late, not read, the group's data last arriving later than that; arrival_unmeasured, not read, nobody having measured when it arrives; missed, no query permit free before the storage would refuse it; over_budget, read and not kept, the runtime Redis having no room for a query none of whose points was; over_budget_stopped, the same of one whose points were kept before: those until there is room, asked for every hour, are a hole; not_stored, read and the write failed, each time in those ten minutes more.
 
 ## alarmd_host_disable_monitor_states
 
@@ -1553,7 +1535,7 @@ Seconds the reads of missed rounds took, by part: waiting for a permit, and read
 
 Labels: `result`
 
-Queries sent for missed rounds, by how the read they are of came back: answered, or failed when one of its queries did. One read sends as many as the round does, and one read is sent for each slice of a round read in slices. They are queries beyond the rounds' own.
+Queries sent for missed rounds, by how the read they are of came back: answered, or failed when one of its queries did or, for that of another slice, asked for fewer rounds. One read sends as many as the round does, and one refused for the samples it reads again for fewer rounds; one read is sent for each slice of a round read in slices. They are queries beyond the rounds' own.
 
 ## alarmd_missed_rounds_record_lost_total
 
@@ -1563,7 +1545,7 @@ Times the missed rounds of a Query Group were lost with the process that held th
 
 Labels: `outcome`
 
-Rounds whose query was not answered, once each as it is accounted for, by what became of it. A round missed is asked for again by the first round after it that is answered, before that one is judged. reasked: judged on the later answer, its alerts at their own time. Every other outcome is a round not judged, by why: too_many, older than the rounds one round asks for (its longest trigger window, 5 to 10); contract_expired, past what is kept of it; config_changed, of a strategy or query since changed; no_time, the answered round had no time left for it; busy, no permit of the query budget came in that time; ask_failed, the read was not answered or was refused; no_room, no memory for its answer; near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a part was answered; not_transient, it failed for a reason asking again does not answer; plan_failed, it could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds still waiting for an answered round are not here yet.
+Rounds whose query was not answered, or given up with their events not written, the output away, once each as it is accounted for, by what became of it. A round missed is asked for again by the first round after it that is answered and can write, before that one is judged. reasked: judged on the later answer, its alerts at their own time. Every other outcome is a round not judged, by why: too_many, older than the rounds one round asks for (its longest trigger window, 5 to 10); contract_expired, past what is kept of it; config_changed, of a strategy or query since changed; no_time, the answered round had no time left for it; busy, no permit of the query budget came in that time; ask_failed, the read was not answered or was refused - one of several rounds refused for the samples it reads is sent again for the newest half of them, until it is answered; no_room, no memory for its answer; near_group_cap, the log store's group limit too near to ask for several at once; not_combinable, a query several rounds of which cannot be asked for at once, the newest asked for alone; reads_query_time, a query of the time it is received; salt_switchover, a table's switchover lies between; partial, only a part was answered, and judged alone; not_transient, it failed for a reason asking again does not answer; plan_failed, it could not be planned; supplement_failed, judging it failed or what it decided was refused. Rounds still waiting for an answered round are not here yet.
 
 ## alarmd_missed_rounds_without_input_total
 
@@ -1741,12 +1723,6 @@ Labels: `format`
 
 Events handed to the output sink, by the wire format they were published as: python_compatible is the event the Python alert builder reads, standard_raw_event the raw event the alert pipeline consumes, _other an event whose word this build does not name or that carried none. Counted on every event_acked, the refused batches included -- a batch the broker would not take still was what it was -- so read it beside event_acked's result for what actually landed. Every format is created at startup: a standard_raw_event that reads zero is a deployment where no event went the standard way, and it reads zero rather than not at all. The leader's catalog_plans_by_wire_format says how many Plans would publish each way; this says how many events did.
 
-## alarmd_output_events_lost_total
-
-Labels: `cause`
-
-Alert events not known to be written that nothing tries again, their round over before the output was back, by the failure's cause. An alert still true is decided and written again by a later round; one that began and ended meanwhile is not. Rounds given up without being run, while an earlier one waited to be written, decided nothing and are not counted here: replay_expired_total has them. Neither is what waited on a replica that restarted or handed the object over, unless its next owner writes it.
-
 ## alarmd_output_events_rejected_all_total
 
 Events refused on their way to the wire, all rules and strategies: output_events_rejected_total without its labels, counted at the same place.
@@ -1773,17 +1749,11 @@ Labels: `refusal`
 
 Slots that sent their events and stopped with their State not written: Progress does not move, and the next owner redoes the Slot from Progress and sends the same events again (same event identities). By why: the ownership store's refusal of the State write, the broker having acknowledged the events; or SLOT_CANCELLED, a Slot cancelled from above - a stop's drain deadline, its Query Group leaving - after the acknowledgement or while the events were on their way, when whether they landed is not known. Counted where the Slot holds both facts, once per Slot; the ends of series that stopped arriving are sent apart, one not acknowledged stays due, and none is counted here. A planned handover or stop that waits for the Slot keeps this at zero; what is left is a Slot that outlived its lease - a crash, a hung Slot, a drain deadline - and a lease lost to the store. ownership_refusals_total{site="state_apply"} counts every refused State write, with or without events before it; the refusals here are the subset that sent something. Every value has a series at startup. What a process counts while it stops comes after its last scrape: its stop record has the total (alarmd-cli lifecycle.get, output_unapplied), but for the Slots that had not returned when it was written (drain.unreturned). Reader: the release acceptance, from /metrics and the stop records after each deploy.
 
-## alarmd_output_unwritten_events
-
-Labels: `cause`
-
-Alert events decided, not known to be written and still to be tried, by the latest failure's cause. ack_unknown: a broker was asked and did not say it took them, one down among them, so some may have arrived; broker_refused: it answered no, an account without the right to the topic; broker_too_old: no broker protocol for the standard event, lost at once but for the ends alarmd keeps until they are taken and the rounds it judges late, their query having failed; snapshot_store: the Redis the compatible event needs; sink_not_open: no broker reached yet; unknown: none of these, a batch put off because the lease had too little left among them. They are written if the output is back while their round is tried. An event refused for what is in it is counted by output_events_rejected_total instead.
-
 ## alarmd_output_unwritten_seconds
 
 Labels: `cause`
 
-How long this replica has had events it cannot write, by the latest failure's cause; 0 when it has none. Alert on this above 180, from another monitoring system: alarmd's own alert about it would not be written either. It stays up while an object goes on without events and nobody's are written, since nothing says the output is back.
+How long this replica has had alert events it cannot write, by the latest failure's cause; 0 when it has none. ack_unknown: a broker was asked and did not say it took them, one down among them, so some may have arrived; broker_refused: it answered no, an account without the right to the topic; broker_too_old: no broker protocol for the standard event; snapshot_store: the Redis the compatible event needs; sink_not_open: no broker reached yet; unknown: none of these, a batch put off because the lease had too little left among them. An event refused for what is in it is counted by output_events_rejected_total instead. Alert on this above 180, from another monitoring system: alarmd's own alert about it would not be written either. It stays up while an object goes on without events and nobody's are written, since nothing says the output is back. What became of the rounds whose events were not written is in missed_rounds_total: judged again once the output is back, or not and why. An account refused holds back one topic and not the output, and its rounds are not asked for again: given up, they are in replay_expired_total alone. Nor are the events brokers too old for them refuse, which are lost with their round completed.
 
 ## alarmd_ownership_assignment_sweep_scan_pages_total
 

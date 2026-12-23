@@ -14,10 +14,11 @@ import (
 )
 
 // MissedRounds is what a Query Group's Progress keeps of the rounds whose
-// data the provider did not answer and that the next round it answers is to
-// ask for again before it is judged (018): every scheduled round from From up
-// to the cursor. A round that ended without a query - the cooldown's, a skipped
-// one - between a failed one and the cursor is among them, asked for in the
+// data the provider did not answer, or that were given up with their events
+// not written, the output away, and that the next round it answers is to ask
+// for again before it is judged (018): every scheduled round from From up to
+// the cursor. A round that ended without a query - the cooldown's, a skipped
+// one - between one of those and the cursor is among them, asked for in the
 // same range.
 type MissedRounds struct {
 	From EvaluationTime `json:"from"`
@@ -78,7 +79,8 @@ type ReaskOutcomeCount struct {
 
 // ReaskSummary is the last run of missed rounds the Query Group accounted
 // for, for the strategy page: from First to Last, both missed, by outcome in
-// ReaskOutcomes' order.
+// ReaskOutcomes' order. More than one round with Last at First is a run whose
+// latest is not known (Reask.Last).
 type ReaskSummary struct {
 	First    EvaluationTime      `json:"first"`
 	Last     EvaluationTime      `json:"last"`
@@ -171,6 +173,11 @@ type MissedRoundsMove struct {
 	// answered round does, and is one to ask for again itself, a part of it
 	// judged.
 	Short bool
+	// ShortBefore is, for a round that is Short, the one right before it when
+	// that was asked for again and is short still: both are asked for with
+	// the next round, as the platform's access reads the last two periods
+	// anew. Zero for none; what was short before those two is given up.
+	ShortBefore EvaluationTime
 	// Unanswered says the round's own primary was not answered though it
 	// holds what came another way (AskAgainUnanswered): the round is missed,
 	// Transient beside it, and ends none of the rounds missed before it.
@@ -199,10 +206,13 @@ func (move MissedRoundsMove) answers(primary *PrimaryInputFact) bool {
 // reason starts them at itself when there are none; every other end - a
 // failure a retry does not answer, a round given up without a query - starts
 // none and joins the ones there are. One answered short ends the ones before
-// it and starts them at itself.
+// it and starts them at itself, or at the one before it (ShortBefore).
 func MovedMissedRounds(current *MissedRounds, slot EvaluationTime, primary *PrimaryInputFact, move MissedRoundsMove) *MissedRounds {
 	if move.answers(primary) {
-		if move.Short {
+		switch {
+		case move.Short && move.ShortBefore > 0:
+			return &MissedRounds{From: move.ShortBefore, Rounds: 2, PartJudged: true}
+		case move.Short:
 			return &MissedRounds{From: slot, Rounds: 1, PartJudged: true}
 		}
 		return nil
@@ -223,14 +233,6 @@ func MovedMissedRounds(current *MissedRounds, slot EvaluationTime, primary *Prim
 // rounds (MovedMissedRounds).
 func EndsMissedRounds(primary *PrimaryInputFact, move MissedRoundsMove) bool {
 	return move.answers(primary)
-}
-
-// Start is the first of the missed rounds, zero for none.
-func (missed *MissedRounds) Start() EvaluationTime {
-	if missed == nil {
-		return 0
-	}
-	return missed.From
 }
 
 // givenUp is the missed rounds less the rounds before before, nil when none

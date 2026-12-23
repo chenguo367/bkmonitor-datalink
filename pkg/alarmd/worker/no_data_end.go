@@ -205,7 +205,51 @@ func (stream *streamedExecution) loadNoDataEnds(ctx context.Context) error {
 	stream.carryNoDataEnds(ctx, index)
 	stream.carryPieceNoDataEnds(ctx, index)
 	stream.absenceHeld = staleCloseAlerts(stream.header.DuePlans, stream.noDataEnds)
+	stream.noteNoDataEndKeys()
 	return nil
+}
+
+// noteNoDataEndKeys keeps the keys of the entries read, taken up ones among
+// them, for keepNoDataEnds to tell the updates of theirs by.
+func (stream *streamedExecution) noteNoDataEndKeys() {
+	stream.noDataEndKeys = make(map[execution.PlanIdentity]map[execution.NoDataEndEntryKey]struct{}, len(stream.noDataEnds))
+	for plan, read := range stream.noDataEnds {
+		held := make(map[execution.NoDataEndEntryKey]struct{}, len(read.Entries))
+		for _, entry := range read.Entries {
+			held[entry.Key()] = struct{}{}
+		}
+		stream.noDataEndKeys[plan] = held
+	}
+}
+
+// keepNoDataEnds leaves of one series' updates what the index is decided by
+// (decideNoDataEnds). One of an entry the index holds, or that a record of the
+// round puts there, stays whole. Any other changes no entry, and says only
+// that a series of its alert was seen, and when: a series under its threshold
+// makes one a round, and the Slot holds them all to its end, whatever it is
+// read in. The keys read are shared by the slices consumed side by side, and
+// are not written.
+func (stream *streamedExecution) keepNoDataEnds(evaluated execution.EvaluationResult) {
+	for _, plan := range evaluated.Plans {
+		held, read := stream.noDataEndKeys[plan.Plan]
+		if !read {
+			continue
+		}
+		opened := map[execution.NoDataEndEntryKey]struct{}{}
+		for _, update := range plan.NoDataEnds {
+			if update.Open && update.Judged {
+				opened[update.Entry.Key()] = struct{}{}
+			}
+		}
+		for index, update := range plan.NoDataEnds {
+			key := update.Entry.Key()
+			_, found := held[key]
+			if _, put := opened[key]; !found && !put {
+				plan.NoDataEnds[index] = execution.NoDataEndUpdate{Entry: execution.NoDataEndEntry{
+					Fingerprint: update.Entry.Fingerprint, LastRealPoint: update.Entry.LastRealPoint}}
+			}
+		}
+	}
 }
 
 // sourceLiveness is the coordinator's source liveness judge, nil without one.
@@ -216,10 +260,19 @@ func (stream *streamedExecution) sourceLiveness() sourceliveness.Judge {
 	return stream.coordinator.ports.SourceLiveness
 }
 
+// notAnswered is whether binding's query was not answered to its Plan, in part
+// counting as answered.
+func notAnswered(binding execution.NamedInputBinding) bool {
+	return binding.Completeness != execution.CompletenessFull
+}
+
 // noDataEndRound is what the commit's absent walk decides on, per Plan whose
-// index was read: complete when every primary binding of the Plan answered
-// whole, the answer was not cut short, and no read gap of the Plan is open -
-// anything less is a round that cannot say a group is absent.
+// index was read: complete when every primary binding of the Plan was answered,
+// the answer was not cut short, and no read gap of the Plan is open - anything
+// less is a round that cannot say a group is absent. Answered in part counts:
+// an alert whose series is gone would otherwise stay open for as long as the
+// storage answers so. Raising no data waits for a whole answer
+// (noDataCompleteness): it would alert on every group the storage left out.
 func (stream *streamedExecution) noDataEndRound() noDataEndRound {
 	if len(stream.noDataEnds) == 0 {
 		return nil
@@ -233,7 +286,7 @@ func (stream *streamedExecution) noDataEndRound() noDataEndRound {
 		gap, found := stream.gaps.Find(due.GapIdentity())
 		gapOpen := found && gap.Status == execution.GapFound && len(gap.Scopes) > 0
 		plan := noDataEndPlan{loaded: loaded, present: map[execution.SeriesIdentityDigest]struct{}{},
-			complete: stream.noDataCompleteness(due) == execution.CompletenessFull && !stream.answerTruncated[due.Identity] &&
+			complete: !slices.ContainsFunc(planBindings(stream.bindings, due.Identity), notAnswered) && !stream.answerTruncated[due.Identity] &&
 				stream.noDataWithheld[due.Identity] == "" && !gapOpen}
 		// The series the Slot decided a Level of, which the summary kept
 		// for this Plan because its index was read. A Slot's summary names
@@ -516,8 +569,9 @@ func decideNoDataEnds(due execution.DuePlan, plan noDataEndPlan, updates []execu
 		presentAlerts[update.Entry.Fingerprint] = max(presentAlerts[update.Entry.Fingerprint], update.Entry.LastRealPoint)
 		key := update.Entry.Key()
 		previous, found := held[key]
-		if found && due.CompiledPlan.AbsenceTracking(key.LevelID) == strategy.AbsenceStaleClose {
-			// A round judging a period again never times it from earlier.
+		if found {
+			// A round judging a period again, or late, never times it from
+			// earlier.
 			update.Entry.LastRealPoint = max(update.Entry.LastRealPoint, previous.LastRealPoint)
 		}
 		switch {
@@ -969,8 +1023,7 @@ func (coordinator *SlotExecutionCoordinator) sendNoDataEnds(ctx context.Context,
 	write := func(event *contract.TriggerEventV1, err error) bool {
 		if err == nil {
 			// Its entry stays in the index until it is taken.
-			err = coordinator.writeEvents(ctx, request.Operation, due.Identity, []contract.TriggerEventV1{*event}, nil,
-				observability.OutputRetriedLater)
+			err = coordinator.writeEvents(ctx, request.Operation, due.Identity, []contract.TriggerEventV1{*event}, nil)
 		}
 		if err != nil {
 			sends.failed++

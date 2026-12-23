@@ -200,6 +200,7 @@ func (c *PlanCompiler) compileUncached(ctx context.Context, request CompileReque
 		realtime:            cloneRealtimeItem(request.Plan.Realtime),
 		noData:              request.Plan.NoData,
 		globalBusiness:      request.Plan.GlobalBusiness,
+		wholeAnswersOnly:    request.Plan.WholeAnswersOnly,
 	}
 	compiled.effectiveRules, err = compileEffectiveRules(request.Plan.EffectiveTimeSnapshot, request.Plan.StrategyRef.TenantID)
 	if err != nil {

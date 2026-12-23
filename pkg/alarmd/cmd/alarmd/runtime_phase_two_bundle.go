@@ -325,7 +325,7 @@ func openProductionPhaseTwoBundleAssembly(
 	fleetTracker := fleet.NewTracker(baseObserver, cfg.PhaseTwo.Worker.ID, external.Now)
 	recorder.SetFleetTrackerSource(fleetTracker.Dropped)
 	recorder.SetSlotDivertingSource(fleetTracker.SlotsDiverting)
-	recorder.SetOutputUnwrittenSource(fleetTracker.OutputUnwritten, fleetTracker.OutputLost, external.Now)
+	recorder.SetOutputUnwrittenSource(fleetTracker.OutputUnwritten, external.Now)
 	// How long a Query Group may wait for this Worker's view to carry it
 	// before the wait is listed: the old Leader's lease running out, a
 	// candidate taking the lead (and publishing) on a refresh tick, the
@@ -605,8 +605,9 @@ func openProductionPhaseTwoBundleAssembly(
 	if err != nil {
 		return nil, err
 	}
-	// A query for the highest series that the storage refuses for its samples
-	// is read in parts, beside the first on permits nobody is waiting for.
+	// A query for the highest series that the storage refuses for its samples,
+	// or does not answer in the time it has, is read in parts, beside the first
+	// on permits nobody is waiting for.
 	queryClient.WithParts(func() (accessuq.PartPermit, bool) {
 		permit, _ := flights.TryAcquireLookbackPermit()
 		return permit, permit != nil
@@ -888,10 +889,11 @@ func openProductionPhaseTwoBundleAssembly(
 	// What own holds and what the lookback had go with each Query Group this
 	// process lets go of, to its next owner (014 B4 H5, H1), own's record by
 	// Redis (019) and for this version in the ledger too; the link's copy is
-	// the link's.
+	// the link's. So does how its queries are read in parts.
 	handoverLedger := newProductionHandoverLedger(ownershipStore, ownOpens, lookbackEngine, external.Now, recorder.RecordHandoverLedger)
 	var holdLookbackHandover func(execution.QueryGroupIdentity, *lookback.Handover)
 	if handoverLedger != nil {
+		handoverLedger.parts = queryClient
 		holdLookbackHandover = handoverLedger.holdLookback
 	}
 	episodeWriter, err := newEpisodeWriter(cfg, linkdManage, redisForCaller(runtimeClient, redisfailure.CallerLinkd), external.Now, recorder)

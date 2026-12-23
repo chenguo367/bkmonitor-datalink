@@ -10,7 +10,6 @@
 package metric
 
 import (
-	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -19,9 +18,9 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
-// What a replica cannot write is read as it stands at the scrape: how many
-// events wait, for how long, and how many were lost, each by its cause; every
-// other cause reads nought, and all do in a process with no account of it.
+// For how long a replica cannot write is read as it stands at the scrape, by its
+// cause; every other cause reads nought, and all do in a process with no account
+// of it.
 func TestWhatCannotBeWrittenIsReadByItsCause(t *testing.T) {
 	read := func(recorder *Recorder) map[string]float64 {
 		t.Helper()
@@ -31,20 +30,18 @@ func TestWhatCannotBeWrittenIsReadByItsCause(t *testing.T) {
 		}
 		values, series := map[string]float64{}, 0
 		for _, family := range families {
-			var name string
-			if _, err := fmt.Sscanf(family.GetName(), metricSubsystem+"_output_%s", &name); err != nil ||
-				name != "unwritten_events" && name != "unwritten_seconds" && name != "events_lost_total" {
+			if family.GetName() != metricSubsystem+"_output_unwritten_seconds" {
 				continue
 			}
 			for _, one := range family.GetMetric() {
 				series++
-				if value := one.GetGauge().GetValue() + one.GetCounter().GetValue(); value != 0 {
-					values[name+" "+one.GetLabel()[0].GetValue()] = value
+				if value := one.GetGauge().GetValue(); value != 0 {
+					values[one.GetLabel()[0].GetValue()] = value
 				}
 			}
 		}
-		if series != 3*len(fleet.OutputUnwrittenCauses) {
-			t.Fatalf("%d series, want each of the three for each of the %d causes", series, len(fleet.OutputUnwrittenCauses))
+		if series != len(fleet.OutputUnwrittenCauses) {
+			t.Fatalf("%d series, want one for each of the %d causes", series, len(fleet.OutputUnwrittenCauses))
 		}
 		return values
 	}
@@ -55,16 +52,11 @@ func TestWhatCannotBeWrittenIsReadByItsCause(t *testing.T) {
 	at := time.Unix(1_700_000_000, 0)
 	recorder.SetOutputUnwrittenSource(func() []fleet.OutputUnwrittenFacts {
 		return []fleet.OutputUnwrittenFacts{
-			{Cause: observability.OutputFailureAckUnknown, Held: 7, Since: at.Add(-200 * time.Second)},
-			{Cause: observability.OutputFailureBrokerTooOld, Lost: 4, Since: at.Add(-20 * time.Second)},
+			{Cause: observability.OutputFailureAckUnknown, Since: at.Add(-200 * time.Second)},
+			{Cause: observability.OutputFailureBrokerTooOld, Since: at.Add(-20 * time.Second)},
 		}
-	}, func() map[string]uint64 { return map[string]uint64{observability.OutputFailureBrokerTooOld: 9} }, func() time.Time { return at })
-	want := map[string]float64{
-		"unwritten_events ack_unknown":     7,
-		"unwritten_seconds ack_unknown":    200,
-		"unwritten_seconds broker_too_old": 20,
-		"events_lost_total broker_too_old": 9,
-	}
+	}, func() time.Time { return at })
+	want := map[string]float64{"ack_unknown": 200, "broker_too_old": 20}
 	if values := read(recorder); !reflect.DeepEqual(values, want) {
 		t.Fatalf("read %v, want %v", values, want)
 	}

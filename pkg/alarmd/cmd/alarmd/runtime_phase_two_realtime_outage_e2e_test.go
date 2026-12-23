@@ -249,29 +249,32 @@ func TestARealtimeItemWhoseReaderDoesNotOpenIsJudgedThrough(t *testing.T) {
 }
 
 // A Worker started again without the item's Kafka cluster in its configuration judges the periods it has the item for
-// on the query service; the Leader's next round has the item polled, by the name of what lacks.
+// on the query service, and goes on so while the Leader's rounds pass: the Leader leaves the item as it is. Configured
+// with it again, it reads the topic.
 func TestARealtimeItemOnAClusterItsWorkerLostIsJudgedThrough(t *testing.T) {
 	full := openRealtimeSwitchFull(t, false)
 	full.warmPolled(full.onlyGroup())
 	full.polled.Store(float64(90))
 	group, boundary := full.toRealtime()
 	full.realtimeSlot(group, boundary, 90)
-	id := full.worker.dependencies.Config.PhaseTwo.Worker.ID
-	full.kill()
-	full.lapseIdentity(ownership.WorkerSessionIdentity(id), "session")
-	clusters := full.cfg.PhaseTwo.RealtimeInput.Clusters
-	clusters["kafka-other"] = clusters[switchCluster]
-	delete(clusters, switchCluster)
-	full.openWorker(id)
-	full.await("the Worker takes its Query Group back", func() bool {
-		full.lapse(group)
-		if err := full.worker.refreshAndReconcile(context.Background(), true); err != nil {
-			t.Fatal(err)
-		}
-		full.worker.mu.RLock()
-		defer full.worker.mu.RUnlock()
-		return full.worker.runners[group] != nil
-	})
+	id, clusters := full.worker.dependencies.Config.PhaseTwo.Worker.ID, full.cfg.PhaseTwo.RealtimeInput.Clusters
+	startAgainWith := func(has, lacks string) {
+		full.kill()
+		full.lapseIdentity(ownership.WorkerSessionIdentity(id), "session")
+		clusters[has] = clusters[lacks]
+		delete(clusters, lacks)
+		full.openWorker(id)
+		full.await("the Worker takes its Query Group back", func() bool {
+			full.lapse(group)
+			if err := full.worker.refreshAndReconcile(context.Background(), true); err != nil {
+				t.Fatal(err)
+			}
+			full.worker.mu.RLock()
+			defer full.worker.mu.RUnlock()
+			return full.worker.runners[group] != nil
+		})
+	}
+	startAgainWith("kafka-other", switchCluster)
 	full.runUnread(group, boundary+60, unreadPeriod)
 	full.runUnread(group, boundary+120, unreadNext)
 	full.judgedOnce(group, boundary+60, boundary+180)
@@ -282,9 +285,20 @@ func TestARealtimeItemOnAClusterItsWorkerLostIsJudgedThrough(t *testing.T) {
 	for range 3 {
 		full.rounds()
 	}
-	if noted := full.noted(); !slices.Equal(noted, []string{controlplane.ReasonRealtimeClusterUnconfigured}) {
+	if noted := full.noted(); len(noted) != 0 || full.onlyGroup() != group {
 		full.diagnose()
-		t.Fatalf("the Leader noted the item %v, want it polled for a cluster its worker has no configuration of", noted)
+		t.Fatalf("the Leader noted the item %v on Query Group %s, want it left as it was on %s", noted, full.onlyGroup(), group)
+	}
+	full.runUnread(group, boundary+180, unreadNext)
+	startAgainWith(switchCluster, "kafka-other")
+	// The period it opened its reader within may have begun before it was read from.
+	full.runUnread(group, boundary+240, unreadPeriod)
+	full.realtimeSlot(group, boundary+300, 90)
+	read := full.vmReadsWhole()
+	full.realtimeSlot(group, boundary+360, 90)
+	full.judgedOnce(group, boundary+60, boundary+420)
+	if reads := full.vmReadsWhole(); !maps.Equal(reads, read) {
+		t.Fatalf("the query service was read for %v once the cluster was configured again, want no more than %v", reads, read)
 	}
 }
 

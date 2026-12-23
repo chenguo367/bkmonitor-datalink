@@ -151,6 +151,9 @@ type slicedSource struct {
 	plans        []execution.DuePlan
 	requirements []execution.DataRequirement
 	completeness func(read, held int) execution.Completeness
+	// inPart has a PARTIAL answer say nothing of what it left out, as the
+	// storage's own word does.
+	inPart bool
 	// completenessOf, when set, answers each read that reaches its completion
 	// by the series it delivered, in place of completeness: a slice's answer
 	// that follows what it holds, not when it was read.
@@ -439,7 +442,7 @@ func (source *slicedSource) answer(ctx context.Context, request execution.QueryE
 		}
 		source.mu.Unlock()
 	}
-	if completeness == execution.CompletenessPartial {
+	if completeness == execution.CompletenessPartial && !source.inPart {
 		// A polled slice's evidence: no Level registered to prove from it.
 		physical.PartialEvidence = &execution.PartialEvidence{Kind: execution.PartialEvidenceOmissionStable, Version: unregisteredEvidenceVersion,
 			EvidenceDigest: strings.Repeat("d", 64), OmissionOnly: true, ReturnedRecordsStable: true}
@@ -1507,6 +1510,38 @@ func TestAnEmptySliceAnsweredPartialStillGuardsThePlan(t *testing.T) {
 	}
 	if primary := fixture.ports.lastProgress.Completion.Primary; primary == nil || primary.Completeness != execution.CompletenessPartial {
 		t.Fatalf("the completion's PRIMARY fact is %+v, want the round PARTIAL", primary)
+	}
+}
+
+// The same slice answered in part by the storage, which says nothing of what
+// it left out, guards nothing: the Plan is judged on what came in the others,
+// and the round is one answered in part.
+func TestAnEmptySliceAnsweredInPartDegradesThePlanWithoutAMarker(t *testing.T) {
+	fixture := newSlicedFixture(t, slicedHosts(24, 45<<10), sliceableFacts(), 200)
+	fixture.ports.gapMissing = true
+	gaps := &markerStore{t: t, ports: fixture.ports}
+	fixture.coordinator = fixture.build(t, worker.Ports{Activation: fixture.ports, State: fixture.state, GapGuard: gaps, Events: fixture.ports}, 200)
+	partialRead := 0
+	fixture.source.inPart = true
+	fixture.source.completeness = func(read, held int) execution.Completeness {
+		if held == 0 && read > 1 && (partialRead == 0 || partialRead == read) {
+			partialRead = read
+			return execution.CompletenessPartial
+		}
+		return execution.CompletenessFull
+	}
+	result, err := fixture.coordinator.Execute(context.Background(), windowedRequest())
+	if err != nil || !result.Completed || partialRead == 0 {
+		t.Fatalf("Execute() result=%+v err=%v, the PARTIAL read is the %d", result, err, partialRead)
+	}
+	if gaps.marker.gapped() {
+		t.Fatalf("marker %+v, want none: it would keep the rounds after from being judged", gaps.marker)
+	}
+	completion := fixture.ports.lastProgress.Completion
+	if completion.Kind != execution.CompletionPartialGap || completion.Result != observability.ResultDegraded ||
+		completion.ReasonCode != execution.ReasonAnsweredInPart || completion.Primary == nil ||
+		completion.Primary.Completeness != execution.CompletenessPartial {
+		t.Fatalf("completion=%+v, want the round DEGRADED for QUERY_PARTIAL", completion)
 	}
 }
 

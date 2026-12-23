@@ -302,6 +302,8 @@ type slotStream struct {
 	noDataAbsenceStarts noDataAbsenceStarts
 	// noDataEnds is each Plan's no-data end index as this Slot read it.
 	noDataEnds map[execution.PlanIdentity]execution.NoDataEndLoaded
+	// noDataEndKeys is the keys of each one's entries (keepNoDataEnds).
+	noDataEndKeys map[execution.PlanIdentity]map[execution.NoDataEndEntryKey]struct{}
 	// noDataEndCarries is the entries each Plan's index took this Slot from
 	// the generation its activation carries it from.
 	noDataEndCarries map[execution.PlanIdentity]noDataEndCarry
@@ -978,6 +980,19 @@ type preparedNamedInputIndex struct {
 		consumer    execution.ConsumerRef
 		requirement execution.RequirementID
 	}]strategy.SeriesFoldPolicy
+	// wholeOnly is the Plans judged on whole answers only
+	// (strategy.CompiledPlan.WholeAnswersOnly).
+	wholeOnly map[execution.PlanIdentity]struct{}
+}
+
+// judged is binding as its Plan judges it: a primary answered in part as the
+// records that came (execution.NamedInputBinding.JudgedInPart), unless the Plan
+// is judged on whole answers only.
+func (prepared *preparedNamedInputIndex) judged(binding execution.NamedInputBinding) execution.NamedInputBinding {
+	if _, whole := prepared.wholeOnly[binding.Consumer.Plan]; whole {
+		return binding
+	}
+	return binding.JudgedInPart()
 }
 
 func (stream *streamedExecution) Begin(ctx context.Context, header execution.InternalExecutionHeader) error {
@@ -1493,6 +1508,12 @@ func prepareNamedInputIndex(header execution.InternalExecutionHeader) (preparedN
 		}]strategy.SeriesFoldPolicy),
 	}
 	for _, due := range header.DuePlans {
+		if due.CompiledPlan.WholeAnswersOnly() {
+			if prepared.wholeOnly == nil {
+				prepared.wholeOnly = make(map[execution.PlanIdentity]struct{})
+			}
+			prepared.wholeOnly[due.Identity] = struct{}{}
+		}
 		for _, level := range due.CompiledPlan.Levels().All() {
 			consumer := execution.ConsumerRef{Plan: due.Identity, LevelID: level.Definition().LevelID, HasLevel: true}
 			prepared.consumersByPlan[due.Identity] = append(prepared.consumersByPlan[due.Identity], consumer)
@@ -1945,6 +1966,9 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	if bindingsErr != nil {
 		return bindingsErr
 	}
+	for key, binding := range completionBindings {
+		completionBindings[key] = stream.prepared.judged(binding)
+	}
 	// Each series' binding is settled by its query's completion. What that
 	// changes is the same for every series of the query, so the settled
 	// shared binding is made once per shared binding and kept shared.
@@ -1983,6 +2007,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 					changed.Disposition = execution.AccessDegraded
 					changed.ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
 					changed.PartialEvidence = item.PartialEvidence
+					changed = stream.prepared.judged(changed)
 				} else {
 					changed.Completeness = execution.CompletenessUnavailable
 					changed.DataState = execution.DataStateUnknown
@@ -2058,7 +2083,7 @@ func (stream *streamedExecution) complete(ctx context.Context, completion execut
 	stream.discardDependenciesWithoutPrimary()
 	kept := make([]execution.NamedInputBinding, 0, len(completion.CompletionBindings))
 	for _, binding := range completion.CompletionBindings {
-		kept = append(kept, compactNamedInputBinding(binding))
+		kept = append(kept, compactNamedInputBinding(stream.prepared.judged(binding)))
 	}
 	// The order is taken; from here on a Plan's series are only counted.
 	// What this slice bound and kept is the ledger's, and what the stream
@@ -3006,6 +3031,7 @@ func (reader seriesInputReader) completedBinding(
 		binding.View, _ = execution.NewDatasetView(binding.Dataset, nil)
 		binding.Disposition = execution.AccessDegraded
 		binding.ReasonCode = execution.ReasonCode(contract.ReasonQueryPartial)
+		binding = reader.prepared.judged(binding)
 	case execution.CompletenessUnavailable:
 		binding.DataState = execution.DataStateUnknown
 		binding.Disposition = execution.AccessUnavailable
@@ -3421,6 +3447,7 @@ func (stream *streamedExecution) mergeEvaluatedSeries(
 	items []execution.StatePreflightItem,
 ) error {
 	defer stream.enter(slotPhaseMerge)()
+	stream.keepNoDataEnds(evaluated)
 	// A safe point: windows landed since give their bytes back before the
 	// window check reads what the Slot holds (windowed_pipeline.go).
 	if err := stream.takeLandings(ctx); err != nil {
@@ -3972,7 +3999,7 @@ func oneBindingARequirement(bindings []execution.NamedInputBinding, keep func(ex
 		if !seen {
 			order = append(order, binding.RequirementID)
 		}
-		if !seen || bindings[earlier].Completeness == execution.CompletenessFull && binding.Completeness != execution.CompletenessFull {
+		if !seen || !bindings[earlier].ShortOfWhole() && binding.ShortOfWhole() {
 			chosen[binding.RequirementID] = index
 		}
 	}
@@ -4064,6 +4091,9 @@ func (stream *streamedExecution) completionOnlyAlgorithmBindingFacts(
 func completionOnlyAlgorithmInputResult(
 	binding execution.NamedInputBinding,
 ) (observability.AlgorithmInputResult, observability.ReasonCode, bool) {
+	if binding.AnsweredInPart {
+		return observability.AlgorithmInputResultPartial, execution.ReasonAnsweredInPart, true
+	}
 	switch binding.Completeness {
 	case execution.CompletenessFull:
 		if binding.DataState == execution.DataStateEmpty && binding.Disposition == execution.AccessAvailable {

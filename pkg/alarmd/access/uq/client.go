@@ -122,7 +122,7 @@ type Client struct {
 	// step before the window's and why not (WithRequestEndObserver); nil
 	// hears nothing.
 	observeEnd func(string)
-	// parts has a query refused for its samples read in parts (WithParts);
+	// parts has a query too large for its storage read in parts (WithParts);
 	// nil reads every query whole.
 	parts *partsReading
 }
@@ -368,10 +368,16 @@ func (client *Client) execute(callerCtx, ctx context.Context, attempt queryIdent
 			return client.executeInParts(callerCtx, ctx, attempt, cut, sink)
 		}
 	}
+	sent := client.now()
 	completion, err := client.executeRequest(callerCtx, ctx, attempt, sink, scanned)
-	if err == nil && refusedForSamples(completion) && client.learn(attempt) {
-		completion.RouteFacts.Attempts[0].AskedOtherwise = true
+	if err == nil && refusedForSamples(completion) {
+		if client.learn(attempt) {
+			completion.RouteFacts.Attempts[0].AskedOtherwise = true
+		}
+		return completion, err
 	}
+	client.noteWhole(attempt, err == nil && completion.Completeness != execution.CompletenessUnavailable,
+		waitedOut(completion, err, attempt.Budget, sent, client.now()))
 	return completion, err
 }
 

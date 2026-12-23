@@ -555,7 +555,7 @@ func populateAllCustomLabelCombinations(recorder *Recorder) {
 	recorder.SetCMDBTenantSource(func() []CMDBTenantReading {
 		readings := make([]CMDBTenantReading, 0, MaxCMDBTenantSeries+20)
 		for index := range cap(readings) {
-			readings = append(readings, CMDBTenantReading{Tenant: fmt.Sprintf("tenant-%d", index), State: CMDBTenantIndexStates[index%len(CMDBTenantIndexStates)]})
+			readings = append(readings, CMDBTenantReading{Tenant: fmt.Sprintf("tenant-%d", index), Degraded: index%4 != 0})
 		}
 		return readings
 	})
@@ -735,29 +735,26 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("unmapped_severity_total"): 65,
 		fqName("cmdb_host_index_hosts"):   1,
 		// A bound source of more tenants than have series of their own.
-		fqName("cmdb_tenant_indexes"):                     len(CMDBTenantIndexStates),
-		fqName("cmdb_tenant_index_degraded"):              MaxCMDBTenantSeries,
-		fqName("cmdb_tenant_index_hosts"):                 MaxCMDBTenantSeries,
-		fqName("cmdb_tenant_index_published_age_seconds"): MaxCMDBTenantSeries,
-		fqName("cmdb_service_instance_index_instances"):   1,
-		fqName("cmdb_index_business_mappings"):            len(CMDBBusinessMappings) * len(CMDBBusinessMappingStates),
-		fqName("cmdb_index_records_refused"):              len(CMDBRefusedRecords),
-		fqName("fleet_snapshot_bytes"):                    1,
-		fqName("fleet_view_snapshot_loads_total"):         1,
-		fqName("fleet_view_snapshot_bytes_total"):         1,
-		fqName("fleet_summary_bytes"):                     1,
-		fqName("fleet_view_summary_loads_total"):          1,
-		fqName("fleet_view_summary_bytes_total"):          1,
-		fqName("fleet_view_owned_loads_total"):            1,
-		fqName("fleet_view_owned_bytes_total"):            1,
-		fqName("retained_peak_census_groups"):             1,
-		fqName("retained_peak_census_overflow"):           1,
-		fqName("host_disable_monitor_states"):             1,
-		fqName("cmdb_host_index_age_seconds"):             3,
-		fqName("cmdb_host_index_publish_seconds"):         2,
-		fqName("cmdb_host_index_degraded"):                len(cmdbIndexReasons),
-		fqName("cmdb_host_index_reads_total"):             len(cmdbIndexReadResults),
-		fqName("cmdb_host_index_read_reasons_total"):      len(cmdbIndexReadReasons),
+		fqName("cmdb_tenant_index_degraded"):            MaxCMDBTenantSeries,
+		fqName("cmdb_service_instance_index_instances"): 1,
+		fqName("cmdb_index_business_mappings"):          len(CMDBBusinessMappings) * len(CMDBBusinessMappingStates),
+		fqName("cmdb_index_records_refused"):            len(CMDBRefusedRecords),
+		fqName("fleet_snapshot_bytes"):                  1,
+		fqName("fleet_view_snapshot_loads_total"):       1,
+		fqName("fleet_view_snapshot_bytes_total"):       1,
+		fqName("fleet_summary_bytes"):                   1,
+		fqName("fleet_view_summary_loads_total"):        1,
+		fqName("fleet_view_summary_bytes_total"):        1,
+		fqName("fleet_view_owned_loads_total"):          1,
+		fqName("fleet_view_owned_bytes_total"):          1,
+		fqName("retained_peak_census_groups"):           1,
+		fqName("retained_peak_census_overflow"):         1,
+		fqName("host_disable_monitor_states"):           1,
+		fqName("cmdb_host_index_age_seconds"):           3,
+		fqName("cmdb_host_index_publish_seconds"):       2,
+		fqName("cmdb_host_index_degraded"):              len(cmdbIndexReasons),
+		fqName("cmdb_host_index_reads_total"):           len(cmdbIndexReadResults),
+		fqName("cmdb_host_index_read_reasons_total"):    len(cmdbIndexReadReasons),
 		// Every combination is created at construction, so these are exact rather
 		// than an upper bound: a series that has never happened still publishes a
 		// zero, which is what lets "no violations" be told apart from "not wired".
@@ -1036,9 +1033,7 @@ func customMetricFamilySeriesUpperBounds() map[string]int {
 		fqName("activation_body_bytes"):                   1,
 		fqName("live_query_reserve_seconds"):              1,
 		fqName("slot_diverting_query_groups"):             1,
-		fqName("output_unwritten_events"):                 len(fleet.OutputUnwrittenCauses),
 		fqName("output_unwritten_seconds"):                len(fleet.OutputUnwrittenCauses),
-		fqName("output_events_lost_total"):                len(fleet.OutputUnwrittenCauses),
 		fqName("fleet_round_memory_objects"):              len(fleet.RoundMemoryBuckets),
 		fqName("fleet_round_memory_rounds"):               1,
 		fqName("fleet_round_memory_bytes"):                1,

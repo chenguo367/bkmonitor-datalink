@@ -304,7 +304,12 @@ func (world *restartWorld) startProcess(workerID string, drain time.Duration) *r
 		PrepareEvents: preparedEvents(func(enginekafka.DecisionSinkConfig) (productionPhaseTwoEventSink, error) {
 			return events, nil
 		}),
+		// Only what a cell asks about is kept: it asks every few milliseconds, and
+		// going through everything a process observes was most of a cell.
 		AdditionalObserver: observability.ObserverFunc(func(_ context.Context, observation observability.Observation) {
+			if observation.Stage != observability.StageSlotCompleted && observation.Stage != observability.StageShutdownDrainBegan {
+				return
+			}
 			mu.Lock()
 			defer mu.Unlock()
 			observations = append(observations, observation)
@@ -345,7 +350,7 @@ func (world *restartWorld) startProcess(workerID string, drain time.Duration) *r
 	return process
 }
 
-// said is whether the process observed stage.
+// said is whether the process observed stage, one of those startProcess keeps.
 func (process *runningProcess) said(stage string) bool {
 	return slices.ContainsFunc(process.observed(), func(observation observability.Observation) bool {
 		return string(observation.Stage) == stage
@@ -1100,12 +1105,11 @@ func restartSliced(t *testing.T) *restartWorld {
 	return world
 }
 
-// Chosen by what a round of them is read in: 26 slices, its State written in
-// some 85 batches. 400 series are 17 slices and one batch; 1,000 are read in
-// up to 123 slices and 1,100 refused, a tree having 128 at most
-// (inputslice.MaxLeaves).
+// Chosen by what a round of them is read in: 44 to 48 slices, its State
+// written in 80 to 180 batches. 1250 series are 30 slices and one batch, and
+// 3000 more than such a pool takes.
 const (
-	restartFillers    = 1250
+	restartFillers    = 2500
 	restartSlicedPool = 2 << 20
 )
 

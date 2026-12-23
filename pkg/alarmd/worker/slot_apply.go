@@ -50,6 +50,9 @@ type slotApply struct {
 	forced execution.PlanActivationResult
 
 	retryPendingReason execution.ReasonCode
+	// outputAway is that a Plan's events were not written for the output's
+	// sake (SlotExecutionResult.OutputAway).
+	outputAway bool
 	// earlyWritten is the ABNORMAL events each Plan whose output was
 	// written wrote, by record id (noteWrittenAbnormal).
 	earlyWritten map[execution.PlanIdentity]map[string]string
@@ -602,7 +605,7 @@ func (apply *slotApply) applyPlanState(
 	eventsByState = coordinator.withoutManuallyClosed(planCtx, request.Operation, plan, landing, eventsByState)
 	events, withoutMessage := outputsOf(landing, eventsByState, withoutMessageByState)
 	sortTriggerEvents(events)
-	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage, observability.OutputRetriedBySlot); err != nil {
+	if err := coordinator.writeEvents(ctx, request.Operation, plan, events, withoutMessage); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The sink wrote the batch but for some events it would
 			// not represent, and withheld the other events of their
@@ -632,6 +635,7 @@ func (apply *slotApply) applyPlanState(
 			if apply.retryPendingReason == "" {
 				apply.retryPendingReason = reason
 			}
+			apply.outputAway = true
 			apply.withheldNoData[plan] = struct{}{}
 			apply.frozenRenewals.RecordNotWritten(observability.StateNotWrittenOutputWithheld, len(accepted)+len(leaving))
 			held.release()
@@ -662,6 +666,7 @@ func (apply *slotApply) applyPlanState(
 			if apply.retryPendingReason == "" {
 				apply.retryPendingReason = execution.ReasonCode(contract.ReasonOutputACKUnknown)
 			}
+			apply.outputAway = apply.outputAway || outputAway(err)
 			// Event acknowledgement is Plan-local. Keep the Slot retryable and
 			// continue healthy sibling Plans, but do not apply this Plan's State
 			// or advance Progress until the stable event identity is replayed.
@@ -850,7 +855,7 @@ func (apply *slotApply) complete(
 	coordinator.observeSourceHeldUnindexed(ctx, request, header)
 	if apply.retryPendingReason != "" {
 		return execution.SlotExecutionResult{
-			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason,
+			Completed: false, Result: observability.ResultRetrying, ReasonCode: apply.retryPendingReason, OutputAway: apply.outputAway,
 		}, nil
 	}
 	apply.reportEarlyMismatches(query)
@@ -886,6 +891,10 @@ func (apply *slotApply) complete(
 		}
 		completion.Result = evaluatedResult
 		completion.ReasonCode = evaluatedReason
+		if completion.Kind == execution.CompletionPartialGap && evaluatedResult == observability.ResultSuccess {
+			// What came of an answer in part was judged as a whole one is.
+			completion.Result, completion.ReasonCode = observability.ResultDegraded, execution.ReasonAnsweredInPart
+		}
 	}
 	// What the Slot says of its Plans' sources goes with whichever completion
 	// commits: the Plans that consumed theirs did whatever became of the

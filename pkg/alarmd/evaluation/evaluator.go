@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/admission"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -624,7 +625,9 @@ func (e *Evaluator) evaluateRecordWith(ctx context.Context, request execution.Ev
 		folded, proposed := execution.RoundGuardReasonForLevel(inputs(), due.Identity, levelID)
 		return string(folded), proposed
 	}
+	notJudgedFrom, notJudgedThrough := notJudgedAbsent(request.Inputs, due, record)
 	tr, err := trigger.EvaluateV2(trigger.EvaluationRequestV2{TenantID: due.Identity.TenantID, BusinessID: due.Identity.BusinessID, Plan: due.CompiledPlan, Record: trigger.DetectionRecord{RecordID: record.RecordID(), SourceTime: record.SourceTime(), ProjectedValues: tvalues, LevelFacts: tfacts}, RecordRef: contract.TriggerRecordRefV1{RecordID: record.RecordID(), SourceTime: record.SourceTime(), DimensionIdentityDigest: string(series), Dimensions: alertDimensions(record.Dimensions(), request.HostOverlay)}, Observed: contract.TriggerObservedV1{Values: observedValues(due.CompiledPlan, inputs(), record)}, Histories: histories, EffectiveTimeFacts: effective, EvaluationTime: int64(request.Header.Contract.Slot.EvaluationTime), DecisionTime: request.Header.DecisionTime, ReadHoldMillis: request.Header.Contract.ReadHoldMillis, ReadEnd: primaryReadEnd(request.Header, due.Identity), SeriesSeenBefore: !fresh, ExecutionID: request.Header.ExecutionID, Limits: e.limits.Trigger, OpenAlerts: request.OpenAlerts, HoldRecovery: holdRecovery, NamedOutputs: request.NamedOutputs,
+		NotJudgedFrom: notJudgedFrom, NotJudgedThrough: notJudgedThrough,
 		ZeroCountIsNoObservation: zeroCountIsNoObservation(request.Header.Requirements, due.Identity),
 		NoDataEndSource:          e.noDataEndSource(request.Header, due.Identity, series, record.SourceTime())})
 	if err != nil {
@@ -1179,8 +1182,8 @@ func (e *Evaluator) evaluateSeriesWith(
 			}
 		}
 		// A PARTIAL round is decided degraded for its input even when every
-		// Level proved ABNORMAL.
-		if partial && result.Disposition == execution.PlanDecided {
+		// Level proved ABNORMAL, and so is one judged on a part.
+		if (partial || answeredInPart(ordered)) && result.Disposition == execution.PlanDecided {
 			result.Disposition, result.ReasonCode = execution.PlanDecidedDegraded, execution.ReasonCode(contract.ReasonQueryPartial)
 		}
 	}
@@ -1264,6 +1267,30 @@ func constrainedOutcomes(
 		})
 	}
 	return outcomes
+}
+
+// answeredInPart is whether a PRIMARY of the series was answered in part
+// (execution.NamedInputBinding.AnsweredInPart).
+func answeredInPart(inputs []execution.SeriesEvaluationInputRequest) bool {
+	return slices.ContainsFunc(inputs, func(input execution.SeriesEvaluationInputRequest) bool {
+		return slices.ContainsFunc(input.Inputs, func(binding execution.NamedInputBinding) bool { return binding.AnsweredInPart })
+	})
+}
+
+// notJudgedAbsent is, for a group with no data at this round, the source times
+// of the rounds it has had none for. Each of those that judged the group wrote
+// it a point, so one without a point is a round that could not say whether it
+// reported: answered in part, which leaves no marker, or cut short. Zero for
+// any other record.
+func notJudgedAbsent(inputs []execution.SeriesEvaluationInputRequest, due execution.DuePlan, record execution.RecordView) (from, through int64) {
+	if len(inputs) == 0 || inputs[0].Kind != execution.SeriesKindNoData {
+		return 0, 0
+	}
+	periods, err := strconv.ParseInt(string(record.Values()[contract.NoDataPeriodFactField]), 10, 64)
+	if err != nil || periods <= 0 {
+		return 0, 0
+	}
+	return max(record.SourceTime()-(periods-1)*due.ScheduleSpec.EvaluationIntervalSeconds, 1), record.SourceTime()
 }
 
 // commonPrimaryRecords is the one record set every Level's PRIMARY view

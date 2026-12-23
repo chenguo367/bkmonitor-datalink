@@ -43,6 +43,8 @@ type rankedWorld struct {
 	// restarts has another worker take the Query Group over, new to it, at
 	// that Slot.
 	restarts int64
+	// silent has the storage not answer in time what it would refuse.
+	silent bool
 }
 
 // rankedQuery is one query of the strategy as the storage was asked it: for
@@ -110,6 +112,10 @@ func (world rankedWorld) serve(t *testing.T, origin *atomic.Int64) (string, func
 			asked = append(asked, query)
 			mu.Unlock()
 		}
+		if query.refused && world.silent {
+			writer.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
 		if query.refused {
 			writer.WriteHeader(http.StatusBadRequest)
 			_, _ = io.WriteString(writer, `{"error":"cannot select more than -search.maxSamplesPerQuery=1000000000 samples; possible solutions: to reduce time range"}`)
@@ -173,7 +179,7 @@ func (world rankedWorld) run(t *testing.T) (said []string, endings map[int64]str
 		endings[slot] = fixture.runMinute(holder, group, execution.EvaluationTime(fixture.base+slot*60))
 		// A query refused has its values listed beside the rounds, a minute
 		// apart in production and not at all here.
-		accessuq.AwaitPartValuesForTest()
+		accessuq.AwaitPartsBesideForTest()
 	}
 	var events []contract.TriggerEventV1
 	for _, worker := range []*workerOfTwo{fixture.a, fixture.b} {
@@ -201,7 +207,10 @@ func rankedHosts(count int, name func(int) string, bursts map[int]func(int64) fl
 // A strategy of the three highest hosts, of more than its storage reads in one
 // query, is judged as one whose storage reads any number: from its second
 // round on, the first being judged late by it, and so after another worker
-// takes it over. The storage is asked for all the hosts once by each worker.
+// takes it over, which reads it in parts from its own first round. The storage
+// is asked for all the hosts once. One that does not answer in time rather than
+// refuse is asked for them twice, and once more beside the first round read in
+// parts, to know that it was not slow in those two alone.
 func TestTheHighestOfMoreThanTheStorageReadsAreJudgedInParts(t *testing.T) {
 	hosts := rankedHosts(40, func(index int) string { return fmt.Sprintf("host-%02d", index) },
 		map[int]func(int64) float64{7: abnormalAt(1, 2, 6), 31: abnormalAt(5, 6, 9)})
@@ -213,10 +222,19 @@ func TestTheHighestOfMoreThanTheStorageReadsAreJudgedInParts(t *testing.T) {
 	}
 	for name, test := range map[string]struct {
 		restarts int64
-		refused  []int64
-	}{"one worker": {0, []int64{1}}, "taken over at the fifth round": {5, []int64{1, 5}}} {
+		silent   bool
+		// refused is the Slots every host is asked for in, the first judged in
+		// parts among them (beside it), and lost those of them not judged.
+		refused, lost []int64
+	}{
+		"one worker":                    {refused: []int64{1, 2}, lost: []int64{1}},
+		"taken over at the fifth round": {restarts: 5, refused: []int64{1, 2}, lost: []int64{1}},
+		"not answered":                  {silent: true, refused: []int64{1, 2, 3}, lost: []int64{1, 2}},
+		"not answered, taken over at the fifth round":    {restarts: 5, silent: true, refused: []int64{1, 2, 3}, lost: []int64{1, 2}},
+		"not answered, taken over before it is in parts": {restarts: 2, silent: true, refused: []int64{1, 2, 3, 4}, lost: []int64{1, 2, 3}},
+	} {
 		t.Run(name, func(t *testing.T) {
-			said, endings, asked := rankedWorld{hosts: hosts, most: func(int64) int { return 15 }, end: end, restarts: test.restarts}.run(t)
+			said, endings, asked := rankedWorld{hosts: hosts, most: func(int64) int { return 15 }, end: end, restarts: test.restarts, silent: test.silent}.run(t)
 			if !reflect.DeepEqual(said, want) {
 				t.Errorf("read in parts:\n%s\nwant what one read of them all says:\n%s", strings.Join(said, "\n"), strings.Join(want, "\n"))
 			}
@@ -230,7 +248,7 @@ func TestTheHighestOfMoreThanTheStorageReadsAreJudgedInParts(t *testing.T) {
 				t.Errorf("the storage was asked for every host, or refused a query, in the Slots %v, want %v; endings %v", refused, test.refused, endings)
 			}
 			for slot := int64(1); slot <= end; slot++ {
-				if lost := slices.Contains(test.refused, slot); (endings[slot] == fullEnding) == lost {
+				if lost := slices.Contains(test.lost, slot); (endings[slot] == fullEnding) == lost {
 					t.Errorf("Slot %d ended %q, refused %t", slot, endings[slot], lost)
 				}
 			}
@@ -261,9 +279,9 @@ func TestTheHighestOfHostsNamedAlikeAreJudgedByTheThirdRound(t *testing.T) {
 }
 
 // A Query Group in the cooldown its refused rounds put it in, on a worker
-// that has not read it before: its first probe is refused, and the next one
-// is judged.
-func TestTheHighestAreJudgedByTheSecondProbeOfACooldown(t *testing.T) {
+// that has not read it before: its first probe is read in the parts the last
+// worker kept, and judged.
+func TestTheHighestAreJudgedByTheFirstProbeOfACooldown(t *testing.T) {
 	const back, end = 8, 14
 	hosts := rankedHosts(40, func(index int) string { return fmt.Sprintf("host-%02d", index) }, nil)
 	_, endings, _ := rankedWorld{hosts: hosts, end: end, restarts: back, most: func(slot int64) int {
@@ -282,7 +300,7 @@ func TestTheHighestAreJudgedByTheSecondProbeOfACooldown(t *testing.T) {
 			probes = append(probes, endings[slot])
 		}
 	}
-	if held == 0 || len(probes) < 2 || probes[0] == fullEnding || slices.ContainsFunc(probes[1:], func(ending string) bool { return ending != fullEnding }) {
-		t.Errorf("Slots held %d, and those that ran from the takeover on ended %v; want some held, the first of these refused and all after it judged", held, probes)
+	if held == 0 || len(probes) < 2 || slices.ContainsFunc(probes, func(ending string) bool { return ending != fullEnding }) {
+		t.Errorf("Slots held %d, and those that ran from the takeover on ended %v; want some held and all of these judged", held, probes)
 	}
 }

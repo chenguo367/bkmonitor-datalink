@@ -47,6 +47,10 @@ type rankingStore struct {
 	weigh func(name string) int
 	// listAfter is waited for before the values are listed, and by no round.
 	listAfter chan struct{}
+	// listings is how many times they were asked for, and listingAsked, when it
+	// is not nil, is told of each as it comes.
+	listings     int
+	listingAsked chan struct{}
 
 	mu                  sync.Mutex
 	bodies              []string
@@ -63,8 +67,18 @@ func (store *rankingStore) serve(t *testing.T) *Client {
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		body, _ := io.ReadAll(request.Body)
 		if request.URL.Path == tagValuesPath {
+			store.mu.Lock()
+			store.listings++
+			store.mu.Unlock()
+			if store.listingAsked != nil {
+				store.listingAsked <- struct{}{}
+			}
 			if store.listAfter != nil {
-				<-store.listAfter
+				select {
+				case <-store.listAfter:
+				case <-request.Context().Done():
+					return
+				}
 			}
 			if store.listless {
 				writer.WriteHeader(http.StatusInternalServerError)
@@ -249,7 +263,7 @@ func (store *rankingStore) round(t *testing.T, client *Client, change func(*exec
 		t.Fatal(err)
 	}
 	if store.listAfter == nil {
-		AwaitPartValuesForTest()
+		AwaitPartsBesideForTest()
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -283,8 +297,10 @@ func TestAQueryRefusedForItsSamplesIsAnsweredInPartsByTheNextRound(t *testing.T)
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("listless %t: read in parts\n got %v\nwant %v", listless, got, want)
 		}
+		// The first round it is answered in is followed by the query whole, once.
+		asked = slices.DeleteFunc(asked, func(body string) bool { return conditionsOf(t, body) == "" })
 		if len(asked) != 11 || store.mostAtOnce > partsSideBySide {
-			t.Errorf("asked %d times, %d at once; want eleven and at most four", len(asked), store.mostAtOnce)
+			t.Errorf("asked for %d parts, %d at once; want eleven and at most four", len(asked), store.mostAtOnce)
 		}
 		if parts := completion.RouteFacts.Parts; parts == nil || parts.Of != 11 || parts.Read != 11 || parts.Failed != "" {
 			t.Errorf("the completion says %+v of its parts, want all eleven read", parts)
@@ -416,7 +432,7 @@ func TestAQueryIsCutByItsValuesHoweverLateTheyAreListed(t *testing.T) {
 			before: func(store *rankingStore, _ *Client) { store.listAfter = make(chan struct{}) },
 			after: func(store *rankingStore, client *Client) {
 				close(store.listAfter)
-				AwaitPartValuesForTest()
+				AwaitPartsBesideForTest()
 			},
 		},
 		"refused the first two times": {
@@ -623,7 +639,7 @@ func TestAPartNotAnsweredIsReadOnceMoreOrLeavesTheQueryUnanswered(t *testing.T) 
 	}{
 		"one timeout":    {times: 1, status: http.StatusGatewayTimeout},
 		"one 502":        {times: 1, status: http.StatusBadGateway},
-		"two timeouts":   {times: 2, status: http.StatusGatewayTimeout, reason: contract.ReasonQueryTimeout, asked: 5},
+		"two timeouts":   {times: 2, status: http.StatusGatewayTimeout, reason: contract.ReasonQueryTimeout, asked: 12},
 		"two 502s":       {times: 2, status: http.StatusBadGateway, reason: contract.ReasonQueryUnavailable, asked: 5},
 		"a refusal":      {times: 1, status: http.StatusBadRequest, body: `{"error":"1:41: parse error"}`, reason: contract.ReasonQueryRejected, asked: 4},
 		"a sample limit": {times: 1, status: http.StatusBadRequest, body: samplesRefused, reason: contract.ReasonQueryRejected, asked: 11},
@@ -671,6 +687,7 @@ func TestPartsTakeOnlyPermitsNobodyWaitsFor(t *testing.T) {
 		permits := permitsOf(free)
 		client := store.serve(t).WithParts(permits.take, nil)
 		store.round(t, client, nil)
+		store.round(t, client, nil)
 		store.refuse = func(string) (int, string, time.Duration) { return 0, "", 5 * time.Millisecond }
 		_, completion, asked := store.round(t, client, nil)
 		if want := min(free+1, partsSideBySide); store.mostAtOnce != want || len(asked) != 11 || len(permits.free) != free ||
@@ -700,6 +717,50 @@ func TestPartsTakeOnlyPermitsNobodyWaitsFor(t *testing.T) {
 	}
 }
 
+// The values a query is cut by are listed on a permit nobody waits for: with
+// none free they are not, and the query is read in parts all the same; they are
+// once one is and a part is refused again. A query that waits is given it back.
+func TestTheValuesAreListedOnAPermitNobodyWaitsFor(t *testing.T) {
+	values := map[string]func(int64) (int, bool){}
+	for index := range 1000 {
+		values[fmt.Sprintf("%04d", index)] = func(int64) (int, bool) { return index % 97, true }
+	}
+	whole := &rankingStore{values: values, samples: 1 << 30}
+	want, _, _ := whole.round(t, whole.serve(t), nil)
+	store := &rankingStore{values: values, samples: 150 * (earlierPointsPerSpec + 1)}
+	permits := permitsOf(0)
+	client := store.serve(t).WithParts(func() (PartPermit, bool) { return permits.take() }, nil)
+	listed := func() int {
+		AwaitPartsBesideForTest()
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.listings
+	}
+	store.round(t, client, nil)
+	if got, _, _ := store.round(t, client, nil); listed() != 0 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("with no permit free the values were listed %d times, and it read\n got %v\nwant %v", store.listings, got, want)
+	}
+
+	// One is free, and a part takes more than it may.
+	permits = permitsOf(1)
+	store.weigh = heavier("3", 4)
+	store.listAfter, store.listingAsked = make(chan struct{}), make(chan struct{}, 1)
+	store.round(t, client, nil)
+	select {
+	case <-store.listingAsked:
+	case <-time.After(10 * time.Second): // fixed-wait: how long a listing that never comes is waited for before the case fails
+		t.Fatal("with a permit free the values are not listed")
+	}
+	if len(permits.free) != 0 {
+		t.Fatal("the values are being listed on no permit")
+	}
+	// A query waits.
+	close(permits.yields)
+	if listed() != 1 || len(permits.free) != 1 {
+		t.Errorf("with a query waiting the values were listed %d times and %d permits are back, want 1 and 1", store.listings, len(permits.free))
+	}
+}
+
 // Ten queries read in parts at once, each on its own permit and one more free
 // for them all, are all answered, with no more requests out than permits.
 func TestQueriesInPartsAtOnceStayWithinThePermits(t *testing.T) {
@@ -707,6 +768,7 @@ func TestQueriesInPartsAtOnceStayWithinThePermits(t *testing.T) {
 	store := &rankingStore{values: flows(400), samples: 400}
 	permits := permitsOf(1)
 	client := store.serve(t).WithParts(permits.take, nil)
+	store.round(t, client, nil)
 	store.round(t, client, nil)
 	store.mu.Lock()
 	store.bodies, store.mostAtOnce = nil, 0

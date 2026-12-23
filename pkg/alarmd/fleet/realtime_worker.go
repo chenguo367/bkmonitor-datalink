@@ -121,7 +121,7 @@ const RealtimeOffChannelListed = 500
 
 // RealtimeOffChannel is a realtime Query Group whose periods are judged on the query service for its channel not being
 // read: why the latest was (realtimeperiod.VMReadTriggers) and the start of the first of them on end, in Unix seconds.
-// Unknown is a group its worker's list was cut before.
+// Unknown is a group its worker's list was cut before, or one no single worker read owns.
 type RealtimeOffChannel struct {
 	Unknown   bool   `json:"unknown,omitempty"`
 	Reason    string `json:"reason,omitempty"`
@@ -130,13 +130,13 @@ type RealtimeOffChannel struct {
 
 // realtimeOffChannelWords is what each reason a group is judged off its channel for says.
 var realtimeOffChannelWords = map[string]string{
-	"phase_not_ok":    "实时通道的记录写着它不可用",
+	"phase_not_ok":    "实时通道的状态是不可用",
 	"topic_silent":    "topic 里没有新消息",
-	"closed_by_clock": "读取落后，到时限还没读到",
-	"coverage_gap":    "topic 里有一段已经读不到（消息过期，或读取位置丢失）",
+	"closed_by_clock": "读取落后，到了该判定的时候还没读到",
+	"coverage_gap":    "topic 里有一段数据已经读不到（消息过期，或读取位置丢失）",
 	"decode_failed":   "有消息解析不出来",
-	"not_held":        "读取还没连上 topic",
-	"unconfigured":    "worker 的部署配置里没有这个 Kafka 集群",
+	"not_held":        "还没连上 topic",
+	"unconfigured":    "alarmd 的部署配置里缺这个 Kafka 集群",
 }
 
 // RealtimeOffChannelWord is why a group is judged off its channel, in words.
@@ -147,14 +147,57 @@ func RealtimeOffChannelWord(reason string) string {
 	return "实时通道读不到（" + reason + "）"
 }
 
-// realtimeOffChannelOf is queryGroup as its worker last judged it: nil for one judged in process, one two workers claim
-// while it changes hands, or one whose worker says nothing of it - one before this contract - and unknown where the list
-// was cut before it.
-func (view *View) realtimeOffChannelOf(queryGroup string) *RealtimeOffChannel {
-	if reading, listed := view.realtimeOffChannel[queryGroup]; listed {
-		return &reading
+// realtimeOffChannelReading is what the workers read say of the groups judged off their channels, by Query Group: owned
+// as the one worker that owns each says, unsettled one a worker lists that two claim, as while it changes hands, or that
+// none read claims. A worker that listed a group another owns by now is not heard on it. cut is the replicas whose list
+// was cut, and more how many groups they count past their lists.
+type realtimeOffChannelReading struct {
+	owned, unsettled map[string]RealtimeOffChannel
+	cut              map[string]bool
+	more             int
+}
+
+// realtimeOffChannelReadingOf reads the counted snapshots once who owns what is known of all of them.
+func realtimeOffChannelReadingOf(counted []Snapshot, ownerOf map[string]string, ambiguous map[string]bool) *realtimeOffChannelReading {
+	var reading *realtimeOffChannelReading
+	for _, snapshot := range counted {
+		worker := snapshot.RealtimeWorker
+		if worker == nil {
+			continue
+		}
+		if reading == nil {
+			reading = &realtimeOffChannelReading{owned: map[string]RealtimeOffChannel{}, unsettled: map[string]RealtimeOffChannel{}, cut: map[string]bool{}}
+		}
+		if past := worker.OffChannelCount - len(worker.OffChannel); past > 0 {
+			reading.cut[snapshot.Replica] = true
+			reading.more += past
+		}
+		for queryGroup, off := range worker.OffChannel {
+			owner, claimed := ownerOf[queryGroup]
+			switch {
+			case !claimed || ambiguous[queryGroup]:
+				reading.unsettled[queryGroup] = off
+			case owner == snapshot.Replica:
+				reading.owned[queryGroup] = off
+			}
+		}
 	}
-	if replica, owned := view.ownerOf[queryGroup]; owned && view.realtimeOffChannelCut[replica] {
+	return reading
+}
+
+// realtimeOffChannelOf is queryGroup as its worker last judged it: nil for one judged in process or one whose worker
+// says nothing of it - one before this contract - and unknown where the list was cut before it, or where a worker lists
+// it and no one worker read owns it.
+func (view *View) realtimeOffChannelOf(queryGroup string) *RealtimeOffChannel {
+	reading := view.realtimeOffChannel
+	if reading == nil {
+		return nil
+	}
+	if off, listed := reading.owned[queryGroup]; listed {
+		return &off
+	}
+	_, unsettled := reading.unsettled[queryGroup]
+	if replica, owned := view.ownerOf[queryGroup]; unsettled || owned && reading.cut[replica] {
 		return &RealtimeOffChannel{Unknown: true}
 	}
 	return nil

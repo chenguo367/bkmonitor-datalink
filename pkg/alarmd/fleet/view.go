@@ -2997,8 +2997,8 @@ const (
 	// DegradationOutputUnwritten: the output is open and events this replica
 	// decided have not been written for OutputUnwrittenStanding, whatever the
 	// cause - a broker down, an account or a topic refused, a disk full. Each
-	// object's row says its own round failed; this says how many alerts are
-	// not going out, since when, and how many are lost.
+	// object's row says its own round failed; this says that alerts are not
+	// going out, since when, and whose.
 	DegradationOutputUnwritten DegradationKind = "OUTPUT_UNWRITTEN"
 	// DegradationOutputBrokerTooOld: strategies are to be published as the
 	// standard raw event and the brokers cannot carry it: every alert of
@@ -3599,11 +3599,9 @@ type View struct {
 	// readHoldOf tells "holds nothing" from "not known" by.
 	readHoldsWhole    map[string]bool
 	readHoldAmbiguous map[string]bool
-	// realtimeOffChannel is the realtime Query Groups their workers judge off
-	// their channels, and realtimeOffChannelCut the replicas whose list was
-	// cut (realtimeOffChannelOf).
-	realtimeOffChannel    map[string]RealtimeOffChannel
-	realtimeOffChannelCut map[string]bool
+	// realtimeOffChannel is what the workers read say of the realtime Query
+	// Groups judged off their channels, nil where none has a realtime input.
+	realtimeOffChannel *realtimeOffChannelReading
 	// PublishedVersion is the Activation record revision the control plane
 	// published, the version the replicas' acked_version columns are read
 	// against; absent when it could not be read.
@@ -3787,7 +3785,6 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 				}
 				view.ownerOf[object] = replica
 				delete(view.readHolds, object)
-				delete(view.realtimeOffChannel, object)
 			}
 		}
 		view.Determined += snapshot.Determined
@@ -3803,17 +3800,6 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 					view.readHolds = make(map[string]ReadHoldFacts)
 				}
 				view.readHolds[qg] = reading
-			}
-		}
-		if worker := snapshot.RealtimeWorker; worker != nil && worker.OffChannelCount > 0 {
-			if view.realtimeOffChannel == nil {
-				view.realtimeOffChannel, view.realtimeOffChannelCut = map[string]RealtimeOffChannel{}, map[string]bool{}
-			}
-			view.realtimeOffChannelCut[replica] = worker.OffChannelCount > len(worker.OffChannel)
-			for qg, reading := range worker.OffChannel {
-				if view.ownerOf[qg] == replica && !readHoldAmbiguous[qg] {
-					view.realtimeOffChannel[qg] = reading
-				}
 			}
 		}
 		view.AwaitingFirstRound = view.AwaitingFirstRound.add(snapshot)
@@ -4022,6 +4008,7 @@ func aggregate(expectation Expectation, snapshots []Snapshot, expectedReplicas [
 		}
 		view.PerReplica = append(view.PerReplica, perReplica)
 	}
+	view.realtimeOffChannel = realtimeOffChannelReadingOf(counted, view.ownerOf, readHoldAmbiguous)
 	// Determined is what the replicas can speak for, and every object they can
 	// speak for is in exactly one of the four. Subtracting rather than counting
 	// healthy objects directly is deliberate: a healthy count built by its own

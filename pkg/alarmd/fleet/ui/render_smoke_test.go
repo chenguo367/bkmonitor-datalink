@@ -418,11 +418,11 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 		{Kind: fleet.DegradationOutputNotReady, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-fghij", Stage: "output",
 			Text: "kafka: dial tcp 192.0.2.1:9092: i/o timeout", AgeSeconds: ptrFloat(300), Attempts: ptrInt(12)},
 		// Two replicas that decide events and cannot write them: each has its
-		// own objects' events, so each one's count is said.
+		// own objects' events, so what each cannot write is said.
 		{Kind: fleet.DegradationOutputUnwritten, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-abcde", Stage: "output",
-			Text: "ack_unknown (bkm.raw_event.v1): 2 events waiting to be written and 7 lost", AgeSeconds: ptrFloat(400)},
+			Text: "ack_unknown (bkm.raw_event.v1): alerts of 2 query groups not written", AgeSeconds: ptrFloat(400)},
 		{Kind: fleet.DegradationOutputUnwritten, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-fghij", Stage: "output",
-			Text: "ack_unknown (bkm.raw_event.v1): 5 events waiting to be written and 0 lost", AgeSeconds: ptrFloat(340)},
+			Text: "ack_unknown (bkm.raw_event.v1): alerts of 5 query groups not written", AgeSeconds: ptrFloat(340)},
 		// The blocked source, last, as Aggregate appends it after the replica
 		// loop: one fact about the deployment, decided on the newest round.
 		{Kind: fleet.DegradationSourceBlocked, Replica: "bk-monitor-alarmd-trigger-5bdb679ddf-abcde", Stage: "catalog",
@@ -1184,8 +1184,8 @@ func TestTheRenderFunctionsRunWithoutThrowing(t *testing.T) {
 		// The failure's own words stay on the expanded group; the first
 		// screen says which replica, for how long and how many tries.
 		{"GROUPS DEGRADED ::", "OUTPUT_NOT_READY（副本连不上告警输出：进程活着但不就绪，不接检测任务，由其余副本顶着——少一个副本的容量——最近一次失败于 output：kafka: dial tcp 192.0.2.1:9092: i/o timeout），副本 fghij，没有可列的对象"},
-		{"GROUPS DEGRADED ::", "——副本 abcde：ack_unknown (bkm.raw_event.v1): 2 events waiting to be written and 7 lost；" +
-			"副本 fghij：ack_unknown (bkm.raw_event.v1): 5 events waiting to be written and 0 lost），副本 abcde、fghij，没有可列的对象"},
+		{"GROUPS DEGRADED ::", "——副本 abcde：ack_unknown (bkm.raw_event.v1): alerts of 2 query groups not written；" +
+			"副本 fghij：ack_unknown (bkm.raw_event.v1): alerts of 5 query groups not written），副本 abcde、fghij，没有可列的对象"},
 	} {
 		if line := lineStarting(text, want.line); !strings.Contains(line, want.says) {
 			t.Errorf("%s does not say %q:\n%s", want.line, want.says, line)

@@ -627,7 +627,9 @@ type CompiledPlan struct {
 	// end (AbsenceTracking).
 	noDataView     bool
 	globalBusiness bool
-	strategyFacts  *contract.StrategyFactsV2
+	// wholeAnswersOnly is contract.EvaluationPlanV2.WholeAnswersOnly.
+	wholeAnswersOnly bool
+	strategyFacts    *contract.StrategyFactsV2
 }
 
 // StrategyFacts is the Plan's frozen strategy facts
@@ -778,6 +780,12 @@ func (p *CompiledPlan) TargetPlan() *contract.TargetPlanV1 {
 // whose events name the business each one is about beside the Plan's own.
 func (p *CompiledPlan) GlobalBusiness() bool {
 	return p != nil && p.globalBusiness
+}
+
+// WholeAnswersOnly reports whether the Plan is judged only on rounds its
+// storage answered whole (contract.EvaluationPlanV2.WholeAnswersOnly).
+func (p *CompiledPlan) WholeAnswersOnly() bool {
+	return p != nil && p.wholeAnswersOnly
 }
 
 func (p *CompiledPlan) StrategyRef() contract.StrategyRefV2 {

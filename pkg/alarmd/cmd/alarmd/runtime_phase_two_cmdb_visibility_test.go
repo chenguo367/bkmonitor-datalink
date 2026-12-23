@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -335,17 +336,14 @@ func TestATenantsScopeGroupsThatFailAreNamedOnTheCMDBCache(t *testing.T) {
 func TestTheTenantStatesAreTheCachesWords(t *testing.T) {
 	minutes := func(count int) time.Time { return time.Unix(100_000, 0).Add(-time.Duration(count) * time.Minute) }
 	for _, state := range []string{cmdbcache.IndexNeverLoaded, cmdbcache.IndexStale, cmdbcache.IndexEmpty} {
-		evidence := tenantIndexEvidence([]cmdbcache.TenantHealth{{Tenant: "quiet"}, {Tenant: "a", Health: cmdbcache.Health{
-			Degraded: true, DegradedReason: state, DegradedSince: minutes(10), UnansweredAt: minutes(1)}}}, time.Unix(100_000, 0))
+		healths := []cmdbcache.TenantHealth{{Tenant: "quiet"}, {Tenant: "a", Health: cmdbcache.Health{
+			Degraded: true, DegradedReason: state, DegradedSince: minutes(10), UnansweredAt: minutes(1)}}}
+		evidence := tenantIndexEvidence(healths, time.Unix(100_000, 0))
 		if evidence[0].TenantID != "a" || !evidence[0].Down() || evidence[1].Down() {
 			t.Errorf("%s: %+v, want a down and first", state, evidence)
 		}
-		found := false
-		for _, word := range metric.CMDBTenantIndexStates {
-			found = found || word == state
-		}
-		if !found {
-			t.Errorf("%s is not a state the tenants' series count", state)
+		if want := []metric.CMDBTenantReading{{Tenant: "quiet"}, {Tenant: "a", Degraded: true}}; !slices.Equal(cmdbTenantReadings(healths), want) {
+			t.Errorf("%s: the metric reads %+v, want %+v", state, cmdbTenantReadings(healths), want)
 		}
 	}
 }

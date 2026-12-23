@@ -40,9 +40,14 @@ var historyNotKept = map[string]string{
 	"late":               "这个指标的数据在窗口结束十分钟以后还在到",
 	"arrival_unmeasured": "还没有量到这个指标的数据多久到齐",
 	"missed":             "一直没有空闲的查询名额",
-	"over_budget":        "alarmd 的 Redis 没有余量",
+	"over_budget":        "alarmd 的 Redis 没有余量，一个点也没留过，每小时再看一次",
+	historyStopped:       "alarmd 的 Redis 没有余量了，停了留存，每小时再看一次",
 	"not_stored":         "写 alarmd 的 Redis 失败",
 }
+
+// historyStopped is the outcome of a query whose points were kept until the
+// Redis had no room for more.
+const historyStopped = "over_budget_stopped"
 
 // AttachHistoryStore puts facts, by query group, on the rows whose query the
 // storage refused for its samples.
@@ -61,6 +66,9 @@ func historyStoreWords(facts *HistoryStoreFacts, at time.Time) string {
 		return ""
 	}
 	if why, not := historyNotKept[facts.LastOutcome]; not {
+		if facts.LastOutcome == historyStopped && facts.LastSettled != nil {
+			why = fmt.Sprintf("alarmd 的 Redis 没有余量了，%s 以后的点没有留，每小时再看一次", facts.LastSettled.UTC().Format("2006-01-02 15:04Z"))
+		}
 		return "。被拒的是同比、环比要读的历史数据，alarmd 会自己留存历史点代替，但现在没有留成：" + why
 	}
 	if facts.Since == nil || facts.ServesFrom == nil {

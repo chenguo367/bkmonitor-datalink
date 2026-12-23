@@ -175,9 +175,9 @@ type ExpiredRangeRequest struct {
 	// the sealed projection already carries -- it is not a second sealed
 	// field, so proofs sealed before this existed still verify.
 	ContentScope string
-	// QueryFailed is SlotExecutionRequest.QueryFailed of the range's first
-	// round, the one an attempt was made at.
-	QueryFailed bool
+	// AskAgain is SlotExecutionRequest.AskAgain of the range's first round,
+	// the one an attempt was made at.
+	AskAgain bool
 }
 
 func (r ExpiredRangeRequest) Validate() error {
@@ -191,8 +191,6 @@ type ExpiredRangeResult struct {
 	Status           ProgressCommitStatus
 	ReasonCode       ReasonCode
 	AlreadyCommitted bool
-	// MissedFrom is as ProgressCommitResult's.
-	MissedFrom EvaluationTime
 	// Conflict is what refused the range, set only when Status is
 	// ProgressConflict (ProgressConflicts).
 	Conflict ProgressSkipRefusal

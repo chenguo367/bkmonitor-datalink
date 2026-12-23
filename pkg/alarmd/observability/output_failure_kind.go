@@ -45,18 +45,6 @@ const (
 	OutputFailureUnknown = "unknown"
 )
 
-// What sends the events of a failed batch again (Observation.OutputRetry).
-const (
-	// OutputRetriedBySlot: the Slot's next attempt, which decides them again.
-	// They are lost once the Slot is over.
-	OutputRetriedBySlot = ""
-	// OutputRetriedLater: a later round, from a record that keeps them past
-	// their Slot, however it ends.
-	OutputRetriedLater = "later_round"
-	// OutputRetriedNever: nothing. They are lost with the write.
-	OutputRetriedNever = "never"
-)
-
 // OutputFailureKinds is every word OutputFailureKindOf can return.
 var OutputFailureKinds = []string{OutputFailureAckUnknown, OutputFailureBrokerRefused, OutputFailureClientRejected,
 	OutputFailureBrokerTooOld, OutputFailureSnapshotStore, OutputFailureSinkNotOpen, OutputFailureUnknown}

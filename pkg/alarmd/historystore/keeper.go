@@ -58,6 +58,13 @@ const (
 	// refusedRest is how long after its last refused history a query is
 	// still settled: one that is read again, or gone, is no longer.
 	refusedRest = 2 * time.Hour
+	// roomLasts is how long what the runtime Redis said of its room is gone
+	// by, room or none. It says what is used, by every query and process, and
+	// nothing of what others were told there is room for and have not written:
+	// no more than this long of their writes goes past the share. Told there
+	// is none a query waits as long, so that a use about the share stops and
+	// begins it a few times a day and not at every window, each a hole.
+	roomLasts = time.Hour
 )
 
 // Settle outcomes, closed: what became of a window due to be settled.
@@ -73,12 +80,14 @@ const (
 	SettleUnmeasured = "arrival_unmeasured"
 	SettleMissed     = "missed"
 	SettleOverBudget = "over_budget"
-	SettleNotStored  = "not_stored"
+	// SettleStopped is over budget too, of a query points were kept of before.
+	SettleStopped   = "over_budget_stopped"
+	SettleNotStored = "not_stored"
 )
 
 // SettleOutcomes is every settle outcome.
 var SettleOutcomes = []string{SettleOK, SettleBackfilled, SettleHeld, SettleRefused, SettleFailed, SettlePartial, SettleUnreadable, SettleLate, SettleUnmeasured,
-	SettleMissed, SettleOverBudget, SettleNotStored}
+	SettleMissed, SettleOverBudget, SettleStopped, SettleNotStored}
 
 // Point outcomes, closed: what a refused history read found of each point
 // its comparisons read.
@@ -191,13 +200,14 @@ type kept struct {
 	refusedAt   time.Time
 	since       time.Time // when the first point was kept, zero before one is
 	arrival     Arrival
-	aboutRead   bool   // whether what the store has of both was read
-	windowEnd   int64  // the last window scheduled
-	roomFor     int64  // the last day room was found for
-	roomPoint   uint64 // and how many bytes a point it was found for
-	day         int64  // the day of the last point kept
-	dayPoints   uint64 // that day's points this process kept,
-	dayRosters  uint64 // and the bytes of the rosters they were first to have
+	aboutRead   bool      // whether what the store has of both was read
+	windowEnd   int64     // the last window scheduled
+	roomAsked   time.Time // when room was last asked for, zero before it was,
+	room        bool      // whether there was,
+	roomPoint   uint64    // and how many bytes a point it was asked for
+	day         int64     // the day of the last point kept
+	dayPoints   uint64    // that day's points this process kept,
+	dayRosters  uint64    // and the bytes of the rosters they were first to have
 	lastOutcome string
 	lastSettled int64
 	// failing is why the last window tried was left for later - no answer, or
@@ -602,7 +612,7 @@ func (keeper *Keeper) note(window settle, outcome string) {
 	if state, known := keeper.queries[window.query]; known {
 		state.lastOutcome = outcome
 		switch outcome {
-		case SettleOK, SettleBackfilled, SettleRefused, SettlePartial, SettleUnreadable, SettleOverBudget:
+		case SettleOK, SettleBackfilled, SettleRefused, SettlePartial, SettleUnreadable, SettleOverBudget, SettleStopped:
 			// The storage answered, and the Redis when it was asked.
 			state.failing, state.again = "", time.Time{}
 		}
@@ -721,10 +731,10 @@ func (keeper *Keeper) readPoints(ctx context.Context, window settle) (points *po
 	return sink, "", false
 }
 
-// keep writes the points a settling read collected, once there is room for
-// what the query will come to hold: asked for once a day, and again when a
-// point has come to take a quarter more than room was found for, by its series
-// or by how they come and go.
+// keep writes the points a settling read collected, while there is room for
+// what the query will come to hold: asked for every roomLasts, and once there
+// was some again when a point has come to take a quarter more than it was asked
+// for, by its series or by how they come and go.
 func (keeper *Keeper) keep(ctx context.Context, window settle, sink *pointSink) string {
 	keeper.mu.Lock()
 	state, known := keeper.queries[window.query]
@@ -741,29 +751,35 @@ func (keeper *Keeper) keep(ctx context.Context, window settle, sink *pointSink) 
 	if once := uint64(sink.series) * seriesBytes; state.dayRosters > once {
 		perPoint += (state.dayRosters - once) / max(state.dayPoints, churnPoints)
 	}
-	furthest, roomFor, roomPoint, held := state.furthest, state.roomFor, state.roomPoint, time.Duration(0)
+	now, noRoom := keeper.options.Now(), SettleOverBudget
+	furthest, room, held := state.furthest, state.room, time.Duration(0)
 	if !state.since.IsZero() {
-		held = keeper.options.Now().Sub(state.since)
+		held, noRoom = now.Sub(state.since), SettleStopped
 	}
+	ask := state.roomAsked.IsZero() || now.Sub(state.roomAsked) >= roomLasts || room && 4*perPoint > 5*state.roomPoint
 	keeper.mu.Unlock()
-	if day != roomFor || 4*perPoint > 5*roomPoint {
+	if ask {
 		// The days held already are in what the Redis uses; what is not yet
 		// is a day at the least, the one being written.
-		room, err := keeper.options.Room(ctx, bytesFor(window.spec, perPoint, uint64(sink.series)*seriesBytes, max(furthest+expiryMargin-held, 24*time.Hour)))
-		if err != nil {
+		var err error
+		if room, err = keeper.options.Room(ctx, bytesFor(window.spec, perPoint, uint64(sink.series)*seriesBytes, max(furthest+expiryMargin-held, 24*time.Hour))); err != nil {
 			return SettleNotStored
 		}
-		if !room {
-			return SettleOverBudget
-		}
-		// Read again once a day: it is kept as long as the points are read.
-		since, err := keeper.options.Store.Since(ctx, window.query, keeper.options.Now(), furthest)
-		if err != nil {
-			return SettleNotStored
+		var since time.Time
+		if room {
+			// Read again each time: it is kept as long as the points are read.
+			if since, err = keeper.options.Store.Since(ctx, window.query, now, furthest); err != nil {
+				return SettleNotStored
+			}
 		}
 		keeper.mu.Lock()
-		state.roomFor, state.roomPoint, state.since = day, perPoint, since
+		if state.roomAsked, state.room, state.roomPoint = now, room, perPoint; room {
+			state.since = since
+		}
 		keeper.mu.Unlock()
+	}
+	if !room {
+		return noRoom
 	}
 	rosterBytes, err := keeper.options.Store.Write(ctx, window.query, furthest, sink.points)
 	if err != nil {

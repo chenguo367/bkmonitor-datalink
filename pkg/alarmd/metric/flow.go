@@ -203,7 +203,7 @@ func newFlowMetrics(work *prometheus.CounterVec) flowMetrics {
 	}
 	m.queriesInParts = prometheus.NewCounterVec(prometheus.CounterOpts{Subsystem: metricSubsystem, Name: "access_query_in_parts_total",
 		Help: "Queries for the highest series read a part of them at a time, the storage having refused one for its samples " +
-			"(VM_SAMPLE_LIMIT), by what they came to: answered, every part and one answer made of them; failed, a part not " +
+			"(VM_SAMPLE_LIMIT) or not answered it in the time it had, by what they came to: answered, every part and one answer made of them; failed, a part not " +
 			"answered twice or refused, which leaves the query unanswered; at_most, a part refused for its samples with the " +
 			"query in as many parts as one is read in, which no later read changes."}, []string{"outcome"})
 	for _, outcome := range queryInPartsOutcomes {

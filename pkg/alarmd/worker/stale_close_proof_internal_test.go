@@ -396,6 +396,7 @@ func TestARoundCarriesWhatItIsNotSureOfToItsCloses(t *testing.T) {
 type seriesState struct {
 	execution.StateStore
 	last  map[execution.SeriesIdentityDigest]int64
+	real  map[execution.SeriesIdentityDigest]int64
 	dark  map[execution.SeriesIdentityDigest]bool
 	err   error
 	asked []execution.StatePreflightRequest
@@ -415,7 +416,7 @@ func (state *seriesState) LoadRuntime(_ context.Context, request execution.State
 			view.Status, view.BlobRevision, view.PersistedMutationDigest, view.PersistedApplyVersion = execution.StateFoundReady, 1, "digest", item.ApplyVersion
 			view.LastProcessedEventTime = last
 			view.Levels = []execution.RuntimeLevelStateView{{LevelID: 5, LevelStateCompatibility: "level", WarmupRequirementRef: "warm",
-				HistoryCompleteness: execution.HistoryFull}}
+				HistoryCompleteness: execution.HistoryFull, LastRealPointTime: state.real[item.Identity.SeriesIdentityDigest]}}
 		}
 		result.Items = append(result.Items, view)
 	}
@@ -523,6 +524,57 @@ func TestAStaleCloseAsksItsSeriesStateFirst(t *testing.T) {
 				if !asked.Unwitnessed || slices.ContainsFunc(asked.Items, func(item execution.StatePreflightItem) bool { return !item.Sharded }) {
 					t.Fatalf("asked %+v, want the store itself read, remembered for no write", asked)
 				}
+			}
+		})
+	}
+}
+
+// So is it asked before an alert is ended on no data, which is timed from the last real point of the series' own Level:
+// a point later than the index has it, as a missed round judged late leaves, keeps the alert and sets the entry right.
+// A later record with no real point in it does not.
+func TestAnEndOnNoDataAsksItsSeriesStateFirst(t *testing.T) {
+	gone := noDataEndEntryFor("a", strings.Repeat("fa", 16), staleNow-600)
+	// The period judged is the one before staleNow.
+	threePeriods, fourPeriods := staleNow-60-180, staleNow-60-240
+	at := func(point int64) map[execution.SeriesIdentityDigest]int64 {
+		return map[execution.SeriesIdentityDigest]int64{gone.Series: point}
+	}
+	for _, test := range []struct {
+		name    string
+		state   seriesState
+		ends    bool
+		counted string
+	}{
+		{"no State", seriesState{}, true, ""},
+		{"a real point no later", seriesState{last: at(staleNow - 600), real: at(staleNow - 600)}, true, ""},
+		{"a later record, no real point in it", seriesState{last: at(staleNow - 60), real: at(staleNow - 600)}, true, ""},
+		{"a later real point, four periods ago", seriesState{last: at(fourPeriods), real: at(fourPeriods)}, true, ""},
+		{"a later real point, three periods ago", seriesState{last: at(threePeriods), real: at(threePeriods)}, false, observability.NoDataEndSeenSince},
+		{"unreadable", seriesState{dark: map[execution.SeriesIdentityDigest]bool{gone.Series: true}}, false, observability.NoDataEndStateUnread},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			state := test.state
+			apply := newStaleApply(t, &state)
+			apply.due.CompiledPlan = internalCompiledPlanAtSnapshot(t, "301", 1, 60,
+				json.RawMessage(`{"enabled":true,"consecutive_windows":2,"missing_data":"evaluate_as_zero"}`), 7)
+			apply.run(t, apply.round(gone), nil)
+			if ends := apply.sink.calls == 1; ends != test.ends {
+				t.Fatalf("ends sent %d, want ended %t; counted %v", apply.sink.calls, test.ends, apply.counted)
+			}
+			if test.counted != "" && apply.counted[test.counted] != 1 {
+				t.Fatalf("counted %v, want one %s", apply.counted, test.counted)
+			}
+			var put []int64
+			for _, write := range apply.index.writes {
+				for _, entry := range write.Puts {
+					put = append(put, entry.LastRealPoint)
+				}
+				if !test.ends && len(write.Deletes) != 0 {
+					t.Fatalf("removed %v, want the entry kept", write.Deletes)
+				}
+			}
+			if want := test.counted == observability.NoDataEndSeenSince; want != (len(put) == 1) || want && put[0] != threePeriods {
+				t.Fatalf("the entry was set to %v, want it set right only by a later point", put)
 			}
 		})
 	}

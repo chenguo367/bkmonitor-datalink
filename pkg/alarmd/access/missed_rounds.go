@@ -112,6 +112,10 @@ func (read *missedReading) run(ctx context.Context) {
 		round.index = index
 		read.rounds = append(read.rounds, round)
 	}
+	if most := read.request.AtMost; most > 0 && len(read.rounds) > most {
+		read.keepNewest(most, execution.ReaskAskFailed)
+		read.facts.Failure = QueryFailureSampleLimit
+	}
 	if len(read.rounds) == 0 {
 		return
 	}
@@ -426,11 +430,7 @@ func (read *missedReading) ask(ctx context.Context) {
 	var running sync.WaitGroup
 	for index, query := range read.combined() {
 		if index > 0 {
-			took := read.request.AnsweredMillis
-			if query.primary {
-				took = read.request.PrimaryMillis
-			}
-			if release, err = read.permit(ctx, limit.Add(-query.taking(took, query.rounds[0].at))); err != nil {
+			if release, err = read.permit(ctx, limit.Add(-query.taking(read.ownMillis(query), query.rounds[0].at))); err != nil {
 				if query.primary {
 					read.drop(read.rounds, execution.ReaskBusy)
 					cancel()
@@ -440,8 +440,6 @@ func (read *missedReading) ask(ctx context.Context) {
 				break
 			}
 		}
-		attempt, sink := read.attempt(query, limit)
-		read.facts.Queries++
 		running.Add(1)
 		if query.primary {
 			read.primaries.Add(1)
@@ -453,7 +451,8 @@ func (read *missedReading) ask(ctx context.Context) {
 			if query.primary {
 				defer read.primaries.Done()
 			}
-			read.send(ctx, attempt, sink, release)
+			defer release()
+			read.send(ctx, query, limit)
 		}(release)
 	}
 	running.Wait()
@@ -469,13 +468,26 @@ func (read *missedReading) permit(ctx context.Context, until time.Time) (func(),
 	return release, err
 }
 
+// ownMillis is how long the round answered just took for its own query, or for
+// the slowest of them where query is not the primary.
+func (read *missedReading) ownMillis(query *missedQuery) uint64 {
+	if query.primary {
+		return read.request.PrimaryMillis
+	}
+	return read.request.AnsweredMillis
+}
+
 // attempt is the query sent for its rounds, and what takes its answer.
 func (read *missedReading) attempt(query *missedQuery, limit time.Time) (execution.QueryAttempt, *missedSink) {
 	sink := &missedSink{read: read, rounds: query.rounds, primary: query.primary}
 	read.mu.Lock()
 	defer read.mu.Unlock()
+	read.facts.Queries++
 	for index, round := range query.rounds {
 		share := &missedShare{}
+		if before := round.shares[query.specs[index].Spec.Digest]; before != nil {
+			read.give(before.bytes)
+		}
 		round.shares[query.specs[index].Spec.Digest] = share
 		sink.shares = append(sink.shares, share)
 	}
@@ -493,12 +505,50 @@ func (read *missedReading) attempt(query *missedQuery, limit time.Time) (executi
 	return attempt, sink
 }
 
-func (read *missedReading) send(ctx context.Context, attempt execution.QueryAttempt, sink *missedSink, release func()) {
+// send asks query for its rounds. Refused for the samples it reads, over a
+// longer range than the round answered just asked for, it is asked again for
+// half as many of them, the newest, until it is answered or refused for one: of
+// the ten rounds there are at most, four times in all. The permit it was sent
+// with is its for all of them: the queries beside a primary hold theirs until
+// the primary has its answer, and it would wait for one of those.
+func (read *missedReading) send(ctx context.Context, query *missedQuery, limit time.Time) {
+	for query != nil {
+		attempt, sink := read.attempt(query, limit)
+		if !read.sendOnce(ctx, attempt, sink) {
+			return
+		}
+		query = read.fewer(query, limit)
+	}
+}
+
+// fewer is query for the newest half of the rounds it was refused for, or for
+// fewer where there is no time for as many; nil for none. Those before them are
+// given up where it is their primary, and are without it where it is not.
+func (read *missedReading) fewer(query *missedQuery, limit time.Time) *missedQuery {
+	left := len(query.rounds) - len(query.rounds)/2
+	for now := read.source.now(); left < len(query.rounds); left++ {
+		if !now.Add(query.taking(read.ownMillis(query), query.rounds[left].at)).After(limit) {
+			break
+		}
+	}
+	if query.primary {
+		read.drop(query.rounds[:left], execution.ReaskAskFailed)
+		read.mu.Lock()
+		read.facts.AtMost = max(len(query.rounds)/2, 1)
+		read.mu.Unlock()
+	}
+	if left == len(query.rounds) {
+		return nil
+	}
+	return &missedQuery{primary: query.primary, rounds: query.rounds[left:], specs: query.specs[left:]}
+}
+
+// sendOnce sends attempt and keeps what it is answered with, and is whether it
+// was refused for the samples it reads.
+func (read *missedReading) sendOnce(ctx context.Context, attempt execution.QueryAttempt, sink *missedSink) bool {
 	completion, err := execution.ProviderCompletion{}, attempt.Validate()
-	if err != nil {
-		release()
-	} else {
-		completion, err = read.source.executeWithPermit(ctx, attempt, sink, missedPermit{release: release})
+	if err == nil {
+		completion, err = read.source.executeWithPermit(ctx, attempt, sink, missedPermit{})
 	}
 	if err == nil && !trustedProviderCompletion(attempt.Spec.Digest, completion) {
 		err = errors.New("alarmd access: provider returned an untrusted completion of a missed round")
@@ -519,17 +569,19 @@ func (read *missedReading) send(ctx context.Context, attempt execution.QueryAtte
 			read.facts.TraceID = facts.TraceID
 		}
 	}
-	if failure := queryFailureOf(completion, err); failure != "" && read.facts.Failure == "" &&
-		!errors.Is(err, errMissedNoRoom) && !errors.Is(err, context.Canceled) {
+	failure := queryFailureOf(completion, err)
+	if failure != "" && read.facts.Failure == "" && !errors.Is(err, errMissedNoRoom) && !errors.Is(err, context.Canceled) {
 		read.facts.Failure = failure
 	}
+	return failure == QueryFailureSampleLimit
 }
 
-// missedPermit is a missed read's permit as a query's: no recovery's.
-type missedPermit struct{ release func() }
+// missedPermit is a missed read's permit as a query's: no recovery's, and let
+// go once the query is not sent again (missedReading.ask).
+type missedPermit struct{}
 
 func (missedPermit) RecoveryPermit() *execution.RecoveryPermit { return nil }
-func (permit missedPermit) Release()                           { permit.release() }
+func (missedPermit) Release()                                  {}
 
 // drop gives up rounds not given up yet.
 func (read *missedReading) drop(rounds []*missedRound, outcome execution.ReaskOutcome) {
@@ -773,8 +825,8 @@ func (read *missedReading) ownRef(digest execution.PhysicalQueryDigest) executio
 }
 
 // result is what became of each round. One is read when its primary was
-// answered whole; another input of its that was not is unavailable to it, as
-// it is to a round whose own read of it failed.
+// answered, whole or in part; another input of its that was not answered whole
+// is unavailable to it, as it is to a round whose own read of it failed.
 func (read *missedReading) result() execution.MissedRead {
 	read.mu.Lock()
 	defer read.mu.Unlock()
@@ -795,8 +847,6 @@ func (read *missedReading) result() execution.MissedRead {
 				read.unansweredLocked(round, query.Spec.Digest)
 			case share == nil || !share.completed || share.completion.Completeness == execution.CompletenessUnavailable:
 				outcome = execution.ReaskAskFailed
-			default:
-				outcome = execution.ReaskPartial
 			}
 		}
 		if outcome != "" {

@@ -531,6 +531,10 @@ var AlwaysReportedNoted = []string{
 	// "No strategy here pays a one-off Redis cost for a no-data group bound
 	// above the default."
 	ReasonNoDataGroupBoundAboveDefault,
+	// "No strategy here sets how far back access reads, which is not read."
+	ReasonAccessLookbackIgnored,
+	// "Every strategy here is judged on the part its storage answers."
+	ReasonWholeAnswersOnly,
 	// "No strategy here ends its alerts other than as it wrote."
 	ReasonRecoveryStatusSetterDefaulted,
 	// "No strategy here keeps its alerts open past recovery: every one
@@ -550,7 +554,6 @@ var AlwaysReportedNoted = []string{
 	ReasonRealtimeIntervalUnsupported,
 	ReasonRealtimeAlgorithmUnsupported,
 	ReasonRealtimeInputHeld,
-	ReasonRealtimeClusterUnconfigured,
 	ReasonRealtimeDecodeFailing,
 	ReasonRealtimeFieldUnsupported,
 	ReasonRealtimeRuleRefused,

@@ -56,3 +56,11 @@ func TransientFailure(err error) bool {
 	}
 	return false
 }
+
+// OutputAway is whether an attempt that ended in an error ended with events
+// not written, the output away: SlotExecutionResult.OutputAway of one that
+// returned no result.
+func OutputAway(err error) bool {
+	var said interface{ OutputAway() bool }
+	return errors.As(err, &said) && said.OutputAway()
+}

@@ -65,21 +65,24 @@ func TestAnAlertIsNotEndedByRoundsJudgedWithoutTheWeekBefore(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		refused func(outageQuery) bool
-		// ends is the first round with the week before, asked is whether the
-		// lost rounds' week before is.
-		ends  int64
-		asked bool
+		// ends is the first round with the week before, without how many of
+		// the lost rounds are judged without it, and asked whether the lost
+		// rounds' week before is asked for.
+		ends    int64
+		without float64
+		asked   bool
 	}{
 		// The round that asks for the lost ones has no answer to its own.
 		{"nor has the round asking it", func(query outageQuery) bool {
 			return history(query) && query.last >= outageFirst-weekOfSlots && query.last <= last+1-weekOfSlots
-		}, last + 2, false},
-		// It has, and the range of all of them together is refused.
-		{"which the round asking has", func(query outageQuery) bool { return history(query) && query.first != query.last }, last + 1, true},
+		}, last + 2, 3, false},
+		// It has, and the range of all of them together is refused: the newest
+		// of them has it alone.
+		{"which the round asking has", func(query outageQuery) bool { return history(query) && query.first != query.last }, last, 2, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, queries := outageRun{last: last, end: end, recovers: true, weekBack: weekBack, refused: tc.refused, ended: func(holder *workerOfTwo) {
-				for family, want := range map[string]float64{"alarmd_missed_rounds_without_input_total": 3, "alarmd_dependency_failed_rounds_total": 0} {
+				for family, want := range map[string]float64{"alarmd_missed_rounds_without_input_total": tc.without, "alarmd_dependency_failed_rounds_total": 0} {
 					if got := counterValue(t, holder.recorder, family, nil); got != want {
 						t.Errorf("%s is %v, want %v", family, got, want)
 					}

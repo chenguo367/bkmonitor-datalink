@@ -475,7 +475,8 @@ func guardsAsOfSlot(header execution.InternalExecutionHeader, loaded execution.G
 }
 
 // finalizeSupplement writes, Plan by Plan, what the supplement decided: the
-// events first and the State after them, as a Slot writes them. What it does
+// events first and the State after them, as a Slot writes them, and between
+// them the no-data end index (keepSupplementedEnds). What it does
 // not write is by name: a Plan whose activation moved since the Slot, or whose
 // side effects are no longer admitted, is config_drift; a series whose State
 // write would not be the next one is crossed_t; a series that ended with
@@ -610,13 +611,7 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	held.settle(acceptedBytes)
 	events, withoutMessage := outputsOf(accepted, eventsByState, withoutMessageByState)
 	sortTriggerEvents(events)
-	// A missed round's are waited for by the attempts of the round it is judged
-	// in (missedRounds.supplement); nothing supplements a late series twice.
-	retry := observability.OutputRetriedNever
-	if execution.CommitsBeside(ctx) {
-		retry = observability.OutputRetriedBySlot
-	}
-	if err := coordinator.writeEvents(ctx, request.Operation, due.Identity, events, withoutMessage, retry); err != nil {
+	if err := coordinator.writeEvents(ctx, request.Operation, due.Identity, events, withoutMessage); err != nil {
 		if notWritten, partial := outputNotWritten(err); partial {
 			// The series whose events the sink would not represent keep the
 			// State they had, as on the Slot path; the rest go on.
@@ -643,7 +638,7 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 			// round it is of a missed one for (missedRounds.supplement).
 			run.facts.Withheld += len(accepted)
 			run.facts.Refused += len(accepted)
-			if !refused {
+			if !refused && outputAway(err) {
 				run.facts.Unsent += len(accepted)
 			}
 			return nil
@@ -651,6 +646,9 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 	}
 	if len(accepted) == 0 {
 		return nil
+	}
+	if err := coordinator.keepSupplementedEnds(planCtx, request, stream, due, planResult.NoDataEnds, accepted); err != nil {
+		return err
 	}
 	rejectedApply, err := coordinator.applyState(ctx, request.Operation, request.Contract, request.OwnerFence,
 		request.ContentScope, retention, horizon, accepted, acceptedBytes)
@@ -664,6 +662,73 @@ func (coordinator *SlotExecutionCoordinator) writeSupplementedPlan(
 		}
 		run.facts.Admitted++
 		run.facts.Points += evaluated[mutation.Identity.SeriesIdentityDigest]
+	}
+	return nil
+}
+
+// keepSupplementedEnds puts in the Plan's no-data end index what the
+// supplement says of the alerts of the series it writes: an alert it opened
+// whose series does not come again has no later round to put it there, and
+// would never end. It only puts entries and moves them on; which leave the
+// index is for the rounds after to decide.
+//
+// The events are out and the State is not written yet, so a write that fails
+// is an error as the State's is: a series whose State is not at the Slot is
+// decided again, one whose State is there never is.
+func (coordinator *SlotExecutionCoordinator) keepSupplementedEnds(ctx context.Context, request execution.SlotExecutionRequest,
+	stream *streamedExecution, due execution.DuePlan, said []execution.NoDataEndUpdate, written []execution.StateMutation) error {
+	loaded, read := stream.noDataEnds[due.Identity]
+	if !read || loaded.Unavailable {
+		return nil
+	}
+	series := make(map[execution.SeriesIdentityDigest]struct{}, len(written))
+	for _, mutation := range written {
+		series[mutation.Identity.SeriesIdentityDigest] = struct{}{}
+	}
+	var updates []execution.NoDataEndUpdate
+	for _, update := range said {
+		if _, found := series[update.Entry.Series]; found {
+			updates = append(updates, update)
+		}
+	}
+	decision := decideNoDataEnds(due, noDataEndPlan{loaded: loaded}, updates, nil, 0, MaxNoDataEndEntriesPerPlan)
+	if decision.overflow > 0 {
+		coordinator.observeNoDataEnds(ctx, request, due.Identity, observability.NoDataEndOverflow, decision.overflow)
+	}
+	if len(decision.write.Puts) == 0 {
+		return nil
+	}
+	if piecesNoDataEnds(due) && len(loaded.Entries) == 0 {
+		// A Plan takes up its sources' entries while its own index holds
+		// none (carryPieceNoDataEnds): until it has, one put here would lose
+		// it all of theirs.
+		consumed, err := stream.consumedOnce(ctx)
+		if err != nil {
+			return fmt.Errorf("alarmd worker: supplement no-data end index: %w", err)
+		}
+		if at, done := consumed[due.Key()]; !done || at < due.ShardSources.From {
+			return nil
+		}
+	}
+	write := execution.NoDataEndWrite{Key: loaded.Key, Puts: decision.write.Puts, TTL: noDataEndTTL(due)}
+	carry, carried := stream.noDataEndCarries[due.Identity]
+	if carried {
+		write = withCarriedEnds(write, carry)
+	}
+	cleared, err := coordinator.beforeWrite(ctx, true)
+	if err != nil {
+		return err
+	}
+	if err := execution.EnterCommit(cleared, execution.SlotStageState); err != nil {
+		return err
+	}
+	if err := coordinator.ports.NoDataEnds.ApplyNoDataEnds(cleared, write); err != nil {
+		return fmt.Errorf("alarmd worker: supplement no-data end index: %w", err)
+	}
+	if carried && !carry.shared {
+		if err := coordinator.ports.NoDataEnds.ApplyNoDataEnds(cleared, clearCarriedEnds(carry, write)); err != nil {
+			coordinator.observeNoDataCarry(ctx, request.Operation, NoDataCarryEndsPreviousNotCleared, 1)
+		}
 	}
 	return nil
 }

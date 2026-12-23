@@ -43,6 +43,8 @@ type missedRounds struct {
 	// slices is the outcomes by the slice asked for, known of it for good
 	// once the round is committed (missedDone.commit).
 	slices map[string][]execution.ReaskOutcome
+	// atMost is how many rounds a slice asks for at most (askedAtMost).
+	atMost int
 	// longest is the longest a supplement of this attempt took.
 	longest time.Duration
 	// asking is how many slices ask for the rounds and judge them now, since
@@ -114,6 +116,19 @@ func (missed *missedRounds) in(slice string) []execution.ReaskOutcome {
 	return missed.slices[slice]
 }
 
+// askedAtMost is how many rounds a slice asks for at most, zero for all: the
+// fewest a slice before it came to, refused for the samples of more. Its series
+// are as many, and it would be refused the same. refused is what a slice came
+// to, zero for none refused.
+func (missed *missedRounds) askedAtMost(refused int) int {
+	missed.mu.Lock()
+	defer missed.mu.Unlock()
+	if refused > 0 && (missed.atMost == 0 || refused < missed.atMost) {
+		missed.atMost = refused
+	}
+	return missed.atMost
+}
+
 // roundTime is how long judging one of the rounds takes: as the Query
 // Group's rounds take after their query, until one was judged here - written
 // whole, which a round is not when its series are steady - and as
@@ -143,8 +158,9 @@ func (missed *missedRounds) roundTime() time.Duration {
 //
 // What could not be asked for or judged is given up, by why, and the round is
 // judged as it is without them - but for a missed round whose events did not
-// go out (missedRoundHeldError): judged past it, the round would lose them, and
-// the attempt ends as it does for its own.
+// go out, or, the output away, one not judged for a reason the next attempt
+// need not meet (missedRoundHeldError): judged past it, the round would lose
+// its events, and the attempt ends as it does for its own.
 func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completion execution.QueryExecutionCompletion) error {
 	stream.missedEnded = time.Time{}
 	own := ownAnswersOf(completion)
@@ -152,7 +168,11 @@ func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completi
 		return nil
 	}
 	slice, missed := stream.slice.leaf.Slice, stream.missed
-	roundFailureFrom(ctx).noteJudged(slice.Digest())
+	if !own.inPart {
+		// Of one answered in part some series are not judged: were the round
+		// missed for its other slices, this one is asked for again too.
+		roundFailureFrom(ctx).noteJudged(slice.Digest())
+	}
 	if missed == nil {
 		return stream.unplannedMissedRounds(ctx)
 	}
@@ -171,15 +191,16 @@ func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completi
 	missed.begin()
 	err := step.run(stepCtx, slice, own)
 	missed.end()
-	// The next attempt asks again for whatever this one did not judge: until
-	// the round is committed the slice may be short of it, and what kept
-	// them from being judged now need not then.
-	done.keepJudged(missed.request, slice.Digest(), step.outcomes)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		return err
+	}
+	for index, outcome := range step.outcomes {
+		if !judgedLate(outcome) {
+			done.pass(missed.request, missed.request.Reask.Rounds[index].Contract.Slot.EvaluationTime, outcome)
+		}
 	}
 	missed.note(slice.Digest(), step.outcomes)
 	// What the round takes after its query is measured from here.
@@ -188,27 +209,39 @@ func (stream *streamedExecution) judgeMissedRounds(ctx context.Context, completi
 	return nil
 }
 
-// unplannedMissedRounds is judgeMissedRounds of a round whose missed ones could
-// not be planned. For a reason the next attempt need not meet - a read of the
-// schedule that failed - its first attempt ends there, as it does for one that
-// could not be judged; any other, or once more, and they are given up.
+// unplannedMissedRounds is judgeMissedRounds of a round that asks for none of
+// its missed ones: each given up as past being asked for, or none planned. For
+// a reason the next attempt need not meet - a read of the
+// schedule that failed - the attempt ends there, as it does for one that
+// could not be judged (missedDone.tryAgain); any other, and they are given up.
 func (stream *streamedExecution) unplannedMissedRounds(ctx context.Context) error {
 	request := stream.request
 	reask := request.Reask
-	if reask == nil || reask.NotPlanned == "" {
+	if reask == nil {
 		return nil
+	}
+	facts := &observability.MissedRoundsReadFacts{First: int64(reask.First), Last: int64(reask.Last), Rounds: int(reask.Total)}
+	if reask.NotPlanned != "" {
+		facts.Outcomes = []string{fmt.Sprintf("%s:%d", execution.ReaskPlanFailed, reask.Total)}
+		facts.Failure = strings.TrimSuffix(reask.NotPlanned+": "+reask.PlanFailure, ": ")
+	} else {
+		for _, given := range reask.GivenUp {
+			facts.Outcomes = append(facts.Outcomes, fmt.Sprintf("%s:%d", given.Outcome, given.Rounds))
+		}
 	}
 	result, reason := observability.Result(observability.ResultDegraded), observability.ReasonMissedRoundsGivenUp
 	var held error
-	if reask.PlanAgain() && request.AttemptNo <= 1 {
+	if done := &stream.coordinator.missedDone; reask.PlanAgain() && done.tryAgain(request) {
 		result, reason = observability.ResultRetrying, observability.ReasonMissedRoundsHeld
-		held = &missedRoundHeldError{slot: reask.First, err: fmt.Errorf("not planned, %s: %s", reask.NotPlanned, reask.PlanFailure)}
+		held = &missedRoundHeldError{slot: reask.First, outputAway: request.OutputMayBeAway,
+			err: fmt.Errorf("not planned, %s: %s", reask.NotPlanned, reask.PlanFailure)}
+	} else if reask.NotPlanned != "" {
+		done.pass(request, reask.Last, execution.ReaskPlanFailed)
 	}
 	stream.unplanned.Do(func() {
 		stream.coordinator.emitObservation(withSlotTrace(ctx, request), observability.Observation{Component: observability.ComponentAccess,
 			Stage: observability.StageMissedRoundsRead, Result: result, ReasonCode: reason, Operation: observability.Operation(request.Operation),
-			MissedRoundsRead: &observability.MissedRoundsReadFacts{First: int64(reask.First), Last: int64(reask.Last), Rounds: int(reask.Total),
-				Outcomes: []string{fmt.Sprintf("%s:%d", execution.ReaskPlanFailed, reask.Total)}, Failure: strings.TrimSuffix(reask.NotPlanned+": "+reask.PlanFailure, ": ")}})
+			MissedRoundsRead: facts})
 	})
 	return held
 }
@@ -244,6 +277,9 @@ type ownAnswers struct {
 	// (HistoryStoreFact). How long one took is no measure of an answer.
 	unanswered []execution.PhysicalQueryCompletion
 	without    bool
+	// inPart is whether its primary was answered in part
+	// (execution.PhysicalQueryCompletion.AnsweredInPart).
+	inPart bool
 }
 
 func ownAnswersOf(completion execution.QueryExecutionCompletion) ownAnswers {
@@ -255,6 +291,7 @@ func ownAnswersOf(completion execution.QueryExecutionCompletion) ownAnswers {
 		}
 		if query.Range != nil && query.Range.Primary {
 			own.primary, own.primaryMillis = true, max(own.primaryMillis, query.Stats.QueryMillis)
+			own.inPart = own.inPart || query.AnsweredInPart()
 			own.primarySeries = max(own.primarySeries, query.Stats.Series)
 		}
 		own.slowest, own.series = max(own.slowest, query.Stats.QueryMillis), max(own.series, query.Stats.Series)
@@ -305,6 +342,9 @@ type missedStep struct {
 	// what became of every one.
 	left     []int
 	outcomes []execution.ReaskOutcome
+	// tooLong is how many of the oldest asked for were let go for the samples
+	// of so long a range: asked again they are refused again.
+	tooLong int
 }
 
 func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, own ownAnswers) error {
@@ -319,13 +359,20 @@ func (step *missedStep) run(ctx context.Context, slice execution.InputSlice, own
 		read = ports.MissedRounds.ReadMissedRounds(ctx, execution.MissedReadRequest{Contract: missed.request.Contract,
 			AttemptNo: missed.request.AttemptNo, Slice: slice, Rounds: rounds, PrimaryMillis: own.primaryMillis,
 			PrimarySeries: own.primarySeries, AnsweredMillis: own.slowest, AnsweredSeries: own.series, Unanswered: own.unanswered,
-			Until: step.until, RoundTime: missed.roundTime(), Room: step.room})
+			Until: step.until, RoundTime: missed.roundTime(), Room: step.room, AtMost: missed.askedAtMost(0)})
+		if most := missed.askedAtMost(read.AtMost); most > 0 {
+			step.tooLong = max(len(rounds)-most, 0)
+		}
 	}
 	if len(read.Rounds) != len(rounds) {
 		read.Rounds = make([]execution.MissedRoundRead, len(rounds))
 	}
 	began := time.Now()
 	err := step.judge(ctx, read.Rounds)
+	// The next attempt asks again for whatever this one did not judge: until
+	// the round is committed the slice may be short of it, and what kept
+	// them from being judged now need not then.
+	missed.coordinator.missedDone.keepJudged(missed.request, slice.Digest(), step.outcomes)
 	step.observe(ctx, slice, read, time.Since(began), err != nil)
 	return err
 }
@@ -344,30 +391,49 @@ func (step *missedStep) judge(ctx context.Context, reads []execution.MissedRound
 		}
 	}
 	for at, read := range reads {
-		index := step.left[at]
-		step.outcomes[index] = read.Outcome
-		if read.Read == nil {
-			if read.Outcome == "" {
-				step.outcomes[index] = execution.ReaskPlanFailed
-			}
-			continue
+		round, outcome := missed.request.Reask.Rounds[step.left[at]], read.Outcome
+		switch {
+		case read.Read == nil && outcome == "":
+			outcome = execution.ReaskPlanFailed
+		case read.Read == nil:
+		case held != nil:
+			outcome = execution.ReaskSupplementFailed
+		case missed.coordinator.now().Add(time.Duration(left) * missed.roundTime()).After(step.until):
+			// The rounds after it are to be judged in the time left too: short
+			// of it, the oldest is the one given up.
+			outcome = execution.ReaskNoTime
+		default:
+			outcome, held = missed.supplement(ctx, round, read.Read)
 		}
-		if held != nil {
-			step.outcomes[index] = execution.ReaskSupplementFailed
+		if read.Read != nil {
 			read.Release()
-			continue
+			left--
 		}
-		// The rounds after it are to be judged in the time left too: short of
-		// it, the oldest is the one given up.
-		if missed.coordinator.now().Add(time.Duration(left) * missed.roundTime()).After(step.until) {
-			step.outcomes[index] = execution.ReaskNoTime
-		} else {
-			step.outcomes[index], held = missed.supplement(ctx, missed.request.Reask.Rounds[index], read.Read)
+		if held == nil && step.waitsFor(at, outcome) {
+			held = &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, outputAway: true, err: fmt.Errorf("the output is away, and it was not asked for whole: %s", outcome)}
 		}
-		read.Release()
-		left--
+		step.outcomes[step.left[at]] = outcome
 	}
 	return held
+}
+
+// waitsFor is whether the attempt ends at a missed round, the one at of those
+// asked for, that came to outcome: while the output is away one that may be
+// judged at the next attempt is not judged past. A Plan with no events in
+// the round itself waits for nothing, and its State would be past the missed
+// round, whose events are then never decided.
+func (step *missedStep) waitsFor(at int, outcome execution.ReaskOutcome) bool {
+	switch outcome {
+	case execution.ReaskAskFailed:
+		if at < step.tooLong {
+			return false
+		}
+	case execution.ReaskNoTime, execution.ReaskBusy, execution.ReaskPartial, execution.ReaskNoRoom:
+	default:
+		return false
+	}
+	request := step.missed.request
+	return request.OutputMayBeAway && step.missed.coordinator.missedDone.tryAgain(request)
 }
 
 // missedRoundHeldError ends an attempt whose missed round could not be judged
@@ -376,6 +442,9 @@ func (step *missedStep) judge(ctx context.Context, reads []execution.MissedRound
 type missedRoundHeldError struct {
 	slot execution.EvaluationTime
 	err  error
+	// outputAway is that the output is what it is held for: its events were not
+	// written, or it was not judged with the output away.
+	outputAway bool
 }
 
 func (held *missedRoundHeldError) Error() string {
@@ -383,16 +452,21 @@ func (held *missedRoundHeldError) Error() string {
 }
 func (held *missedRoundHeldError) Unwrap() error { return held.err }
 
+// OutputAway is what execution.OutputAway reads.
+func (held *missedRoundHeldError) OutputAway() bool { return held.outputAway }
+
 // supplement judges one missed round on what was read of it, and is what
 // became of it. Its writes enter the commit boundary beside the round's own,
 // and leave it as they are done: the round hung after is found.
 //
-// The error is one the round is not to be judged past. Events the sink did
-// not take are waited for as the round's own are, by its attempts until it is
-// given up: the round may have none, and would be committed with those lost
-// while the sink is away. Any other failure - of a store the round is about
+// The error is one the round is not to be judged past. Events not written for
+// the output being away are waited for as the round's own are, by its attempts
+// until it is given up: the round may have none, and would be committed with
+// those lost while the output is away. Those of one topic refused are not
+// waited for: the other Plans would be judged late, for good. Any other failure - of a store the round is about
 // to need itself, or of the evaluation, which would fail again - is tried
-// once more and then given up, so that it does not hold the round.
+// once more and then given up, so that it does not hold the round
+// (missedDone.tryAgain).
 func (missed *missedRounds) supplement(ctx context.Context, round execution.SlotExecutionRequest, read execution.KeptRead) (execution.ReaskOutcome, error) {
 	coordinator := missed.coordinator
 	// By the clock the time left is told by.
@@ -409,16 +483,21 @@ func (missed *missedRounds) supplement(ctx context.Context, round execution.Slot
 	case errors.As(err, &exceeded):
 		return execution.ReaskNoRoom, nil
 	case err != nil:
-		if missed.request.AttemptNo > 1 {
+		if !coordinator.missedDone.tryAgain(missed.request) {
 			return execution.ReaskSupplementFailed, nil
 		}
-		return execution.ReaskSupplementFailed, &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, err: err}
+		return execution.ReaskSupplementFailed, &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime,
+			outputAway: missed.request.OutputMayBeAway, err: err}
 	case result.Supplement.Unsent > 0:
 		// Its stage is the round's own when its events are not acknowledged.
-		return execution.ReaskSupplementFailed, &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, err: inSlotStep(
+		return execution.ReaskSupplementFailed, &missedRoundHeldError{slot: round.Contract.Slot.EvaluationTime, outputAway: true, err: inSlotStep(
 			execution.SlotNotCommittedOutputFailed, fmt.Errorf("the events of %d series were not written", result.Supplement.Unsent))}
 	case result.Supplement.Refused > 0:
 		return execution.ReaskSupplementFailed, nil
+	case ownAnswersOf(inputs).inPart:
+		// The series that came are judged at it, the others are not: it is not
+		// known judged (judgedLate).
+		return execution.ReaskPartial, nil
 	case ownAnswersOf(inputs).without:
 		return reaskedWithoutInput, nil
 	}
@@ -525,6 +604,57 @@ func (room *missedRoom) close() { room.Give(^uint64(0)) }
 type missedDone struct {
 	mu      sync.Mutex
 	byGroup map[execution.QueryGroupIdentity]map[string]map[execution.EvaluationTime]execution.ReaskOutcome
+	// passed is, by Query Group, what its attempts came to at missed rounds
+	// they could not plan, ask for or judge.
+	passed map[execution.QueryGroupIdentity]missedPassed
+}
+
+// missedPassed is the last attempt that ended at such a round (tryAgain), and
+// the last such round an attempt judged its own past, and why. A series with
+// nothing to write then is past it, and is not judged at it by the attempt
+// after: the missed round counts as given up, whatever that one makes of it.
+type missedPassed struct {
+	slot    execution.EvaluationTime
+	attempt uint32
+	last    execution.EvaluationTime
+	why     execution.ReaskOutcome
+}
+
+// tryAgain is whether an attempt ends at a missed round it could not plan, ask
+// for or judge, for a reason the next one need not meet, rather than judge the
+// round past it: the first attempt of a Slot does and, the output away, any but
+// the one after one that did - so that a read that is never answered holds the
+// round for one attempt. The slices of an attempt are told the same.
+func (done *missedDone) tryAgain(request execution.SlotExecutionRequest) bool {
+	if !request.OutputMayBeAway {
+		return request.AttemptNo <= 1
+	}
+	slot := request.Contract.Slot
+	done.mu.Lock()
+	defer done.mu.Unlock()
+	known := done.passed[slot.QueryGroup]
+	if known.slot == slot.EvaluationTime && known.attempt+1 == request.AttemptNo {
+		return false
+	}
+	known.slot, known.attempt = slot.EvaluationTime, request.AttemptNo
+	done.passLocked(slot.QueryGroup, known)
+	return true
+}
+
+// pass keeps that request is judged past the missed round at, given up for why.
+func (done *missedDone) pass(request execution.SlotExecutionRequest, at execution.EvaluationTime, why execution.ReaskOutcome) {
+	done.mu.Lock()
+	defer done.mu.Unlock()
+	known := done.passed[request.Contract.Slot.QueryGroup]
+	known.last, known.why = max(known.last, at), why
+	done.passLocked(request.Contract.Slot.QueryGroup, known)
+}
+
+func (done *missedDone) passLocked(queryGroup execution.QueryGroupIdentity, known missedPassed) {
+	if done.passed == nil {
+		done.passed = map[execution.QueryGroupIdentity]missedPassed{}
+	}
+	done.passed[queryGroup] = known
 }
 
 // of is what is known of each of request's missed rounds in slice, in their
@@ -542,14 +672,22 @@ func (done *missedDone) of(request execution.SlotExecutionRequest, slice string)
 	return outcomes, left
 }
 
-// keepJudged keeps the missed rounds of request slice was judged at.
+// keepJudged keeps the missed rounds of request slice was judged at, and has
+// outcomes say why of each that a round was judged past before it was.
 func (done *missedDone) keepJudged(request execution.SlotExecutionRequest, slice string, outcomes []execution.ReaskOutcome) {
 	done.mu.Lock()
 	defer done.mu.Unlock()
+	queryGroup := request.Contract.Slot.QueryGroup
+	known, passed := done.byGroup[queryGroup][slice], done.passed[queryGroup]
 	for index, missed := range request.Reask.Rounds {
-		if judgedLate(outcomes[index]) {
-			done.keepLocked(request.Contract.Slot.QueryGroup, slice, missed.Contract.Slot.EvaluationTime, outcomes[index])
+		round := missed.Contract.Slot.EvaluationTime
+		if !judgedLate(outcomes[index]) || known[round] != "" {
+			continue
 		}
+		if round <= passed.last {
+			outcomes[index] = passed.why
+		}
+		done.keepLocked(queryGroup, slice, round, outcomes[index])
 	}
 }
 
@@ -619,4 +757,5 @@ func (done *missedDone) forget(queryGroup execution.QueryGroupIdentity) {
 	done.mu.Lock()
 	defer done.mu.Unlock()
 	delete(done.byGroup, queryGroup)
+	delete(done.passed, queryGroup)
 }

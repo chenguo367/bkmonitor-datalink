@@ -105,8 +105,7 @@ func cmdbIndexStateWord(health cmdbcache.Health) string {
 func cmdbTenantReadings(healths []cmdbcache.TenantHealth) []metric.CMDBTenantReading {
 	readings := make([]metric.CMDBTenantReading, 0, len(healths))
 	for _, tenant := range healths {
-		readings = append(readings, metric.CMDBTenantReading{Tenant: tenant.Tenant, State: cmdbIndexStateWord(tenant.Health),
-			Hosts: tenant.Health.Hosts, PublishedAge: tenant.Health.PublishedAge})
+		readings = append(readings, metric.CMDBTenantReading{Tenant: tenant.Tenant, Degraded: tenant.Health.DegradedReason != ""})
 	}
 	return readings
 }

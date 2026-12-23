@@ -113,7 +113,6 @@ var capabilityByReason = map[string]CapabilityClass{
 	"REALTIME_INTERVAL_UNSUPPORTED":  {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_ALGORITHM_UNSUPPORTED": {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_INPUT_HELD":            {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
-	"REALTIME_CLUSTER_UNCONFIGURED":  {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_DECODE_FAILING":        {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_FIELD_UNSUPPORTED":     {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
 	"REALTIME_RULE_REFUSED":          {Area: CapabilitySource, Outcome: CapabilityNotYetSupported},
@@ -186,7 +185,8 @@ var capabilityByReason = map[string]CapabilityClass{
 	"UNIT_PREFIX_OUTSIDE_STEPS_READ_AS_SMALLEST": {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported},
 	"UNIT_PREFIX_IGNORED_NO_UNIT":                {Area: CapabilityConfig, Outcome: CapabilityNotYetSupported},
 
-	"PRIORITY_IGNORED": {IgnoredByDesign: true},
+	"PRIORITY_IGNORED":        {IgnoredByDesign: true},
+	"ACCESS_LOOKBACK_IGNORED": {IgnoredByDesign: true},
 }
 
 // capabilityCostNotes are the reasons noted on a strategy that runs entirely
@@ -196,6 +196,7 @@ var capabilityByReason = map[string]CapabilityClass{
 var capabilityCostNotes = map[string]bool{
 	"NO_DATA_GROUP_BOUND_ABOVE_DEFAULT": true,
 	"RECOVERY_DISABLED_BY_CONFIG":       true,
+	"WHOLE_ANSWERS_ONLY":                true,
 }
 
 // capabilityRejected is the area of the configuration refusals that are

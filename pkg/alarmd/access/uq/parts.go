@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/contract"
@@ -64,15 +65,18 @@ type partsReading struct {
 
 	mu   sync.Mutex
 	cuts map[execution.QueryRevision]*partsCut
+	// seen is the queries that can be read in parts, cut or not.
+	seen map[execution.QueryRevision]*partsSeen
 }
 
-// partListings is the listings of values under way, for the tests to wait for
-// (AwaitPartValuesForTest).
-var partListings sync.WaitGroup
+// partsBeside is what is under way of the queries read in parts beside their
+// rounds, for the tests to wait for (AwaitPartsBesideForTest).
+var partsBeside sync.WaitGroup
 
 // partsCut is the parts one query is read in from its next read on. It is
-// learnt from what the formal read of the query's own points is refused, and
-// kept in memory alone: another process learns it by one refused read.
+// learnt from what the formal read of the query's own points is refused, or
+// waited out in, and handed to the next owner of its Query Groups
+// (HandOverParts): one that is handed none learns it again.
 type partsCut struct {
 	of    execution.HighestInParts
 	parts []queryPart
@@ -86,6 +90,19 @@ type partsCut struct {
 	// listing is set while they are.
 	listing bool
 	used    time.Time
+	// trial is set until a query waited out is known to be too large.
+	trial *partsTrial
+	// slow is the part that alone was waited out in a round that had no time
+	// for enough of the others to say why.
+	slow *queryPart
+	// wholeAt is when the query was last read whole and not answered so. It is
+	// zero on one cut for the first time, whose storage may have been in a state
+	// not to answer it in those rounds alone: it is read whole beside the first
+	// round answered in parts (tryWhole).
+	wholeAt time.Time
+	// stands is set on a cut handed over, which the values listed since do not
+	// replace: they tell a part cut later alone.
+	stands bool
 	// last is how the formal read of each Query Group's round last went.
 	last map[execution.QueryGroupIdentity]PartsReading
 }
@@ -130,13 +147,15 @@ func (reading *partsReading) note(attempt queryIdentity, fact execution.QueryPar
 	}
 }
 
-// WithParts has a query a storage refuses for its samples read in parts from
-// the next time on, where its answer can be made of them (HighestInPartsOf).
+// WithParts has a query a storage refuses for its samples, or does not answer
+// in the time it has, read in parts from the next time on, where its answer can
+// be made of them (HighestInPartsOf).
 // permit is one more query permit when one is free and nobody waits for it,
 // nil for never; observe hears each query read in parts.
 func (client *Client) WithParts(permit func() (PartPermit, bool), observe func(PartsRead)) *Client {
 	if client != nil {
-		client.parts = &partsReading{permit: permit, observe: observe, cuts: map[execution.QueryRevision]*partsCut{}}
+		client.parts = &partsReading{permit: permit, observe: observe, cuts: map[execution.QueryRevision]*partsCut{},
+			seen: map[execution.QueryRevision]*partsSeen{}}
 	}
 	return client
 }
@@ -149,7 +168,7 @@ func (client *Client) InParts(facts execution.QueryPlanFacts) int {
 	}
 	client.parts.mu.Lock()
 	defer client.parts.mu.Unlock()
-	if cut := client.parts.cuts[facts.QueryRevision]; cut != nil {
+	if cut := client.parts.cuts[facts.QueryRevision]; cut != nil && cut.trial == nil {
 		return len(cut.parts)
 	}
 	return 0
@@ -179,11 +198,20 @@ func (client *Client) cutOf(attempt queryIdentity) (partsCut, bool) {
 	client.parts.mu.Lock()
 	defer client.parts.mu.Unlock()
 	cut := client.parts.cuts[attempt.Spec.PlanFacts.QueryRevision]
-	if cut == nil {
+	if cut == nil || cut.trial != nil && (!attempt.Primary || attempt.Spec.LogicalWindow.End <= cut.trial.after) {
 		return partsCut{}, false
 	}
+	if len(cut.of.Dimensions) == 0 {
+		// Handed over, and read here for the first time.
+		of, can := execution.HighestInPartsOf(attempt.Spec.PlanFacts)
+		if !can {
+			return partsCut{}, false
+		}
+		cut.of = of
+		client.listValues(attempt.Spec, cut)
+	}
 	cut.used = client.now()
-	return partsCut{of: cut.of, parts: slices.Clone(cut.parts), most: cut.most}, true
+	return partsCut{of: cut.of, parts: slices.Clone(cut.parts), most: cut.most, trial: cut.trial}, true
 }
 
 // refusedForSamples is whether completion is of a read a storage refused for
@@ -197,98 +225,162 @@ func refusedForSamples(completion execution.ProviderCompletion) bool {
 // learn has the query of attempt, refused whole, read in parts from now on, and
 // says whether it will be. The parts are by digit until the values are listed.
 func (client *Client) learn(attempt queryIdentity) bool {
-	facts := attempt.Spec.PlanFacts
-	if client.parts == nil || !attempt.Primary || !attempt.Slice.IsZero() || !client.partsOfWindow(attempt) || carriesAPMApp(attempt.Spec) {
-		return false
-	}
-	of, can := execution.HighestInPartsOf(facts)
+	of, can := client.partsOf(attempt)
 	if !can {
 		return false
 	}
-	reading, now := client.parts, client.now()
-	reading.mu.Lock()
-	defer reading.mu.Unlock()
-	for revision, cut := range reading.cuts {
-		if now.Sub(cut.used) > partsKeptUnread {
-			delete(reading.cuts, revision)
+	client.parts.mu.Lock()
+	defer client.parts.mu.Unlock()
+	revision := attempt.Spec.PlanFacts.QueryRevision
+	client.parts.see(revision, client.now()).waited = 0
+	if cut := client.parts.cuts[revision]; cut != nil {
+		if cut.trial != nil {
+			cut.trial = nil
 		}
-	}
-	if cut := reading.cuts[facts.QueryRevision]; cut != nil {
 		if _, known := cut.last[attempt.QueryGroup]; !known {
 			cut.last[attempt.QueryGroup] = PartsReading{}
 		}
 		return true
 	}
+	client.cutAnew(attempt, of)
+	return true
+}
+
+// cutAnew cuts attempt's query, and lets go of those nobody reads any more. The
+// reading's lock is held.
+func (client *Client) cutAnew(attempt queryIdentity, of execution.HighestInParts) *partsCut {
+	reading, now := client.parts, client.now()
+	for revision, cut := range reading.cuts {
+		if now.Sub(cut.used) > partsKeptUnread {
+			delete(reading.cuts, revision)
+		}
+	}
+	revision := attempt.Spec.PlanFacts.QueryRevision
 	cut := &partsCut{of: of, parts: queryPart{dimension: of.Dimensions[0]}.cut(nil, partsMost), used: now,
 		last: map[execution.QueryGroupIdentity]PartsReading{attempt.QueryGroup: {}}}
-	reading.cuts[facts.QueryRevision] = cut
+	if reading.see(revision, now).merged {
+		cut.wholeAt = now
+	}
+	reading.cuts[revision] = cut
 	client.listValues(attempt.Spec, cut)
+	return cut
+}
+
+// beside has read run beside the rounds for within at most, on a permit that is
+// free now, and says whether there is one. A query that waits is given it back:
+// ctx ends, and gaveWay says so.
+func (reading *partsReading) beside(within time.Duration, read func(ctx context.Context, gaveWay func() bool)) bool {
+	if reading.permit == nil {
+		return false
+	}
+	permit, free := reading.permit()
+	if !free {
+		return false
+	}
+	partsBeside.Add(1)
+	go func() {
+		defer partsBeside.Done()
+		defer permit.Release()
+		ctx, cancel := context.WithTimeout(context.Background(), within)
+		defer cancel()
+		var gaveWay atomic.Bool
+		go func() {
+			select {
+			case <-permit.Yield():
+				gaveWay.Store(true)
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		read(ctx, gaveWay.Load)
+	}()
 	return true
 }
 
 // listValues lists the values cut is made by, beside the rounds, and has the
 // query cut by them once they are there: whatever it was cut into without them
-// was a guess. The reading's lock is held.
+// was a guess. With no permit free they are listed when a part is next too
+// large (cutLarge). The reading's lock is held.
 func (client *Client) listValues(spec execution.PhysicalQuerySpec, cut *partsCut) {
 	if cut.values != nil || cut.listing {
 		return
 	}
-	cut.listing = true
 	reading := client.parts
-	partListings.Add(1)
-	go func() {
-		defer partListings.Done()
-		ctx, cancel := context.WithTimeout(context.Background(), partValuesWithin)
-		defer cancel()
+	cut.listing = reading.beside(partValuesWithin, func(ctx context.Context, _ func() bool) {
 		values, err := client.DimensionValues(ctx, spec, cut.of.Dimensions, partValuesListed, 0)
 		dimension := partDimension(cut.of.Dimensions, values)
 		reading.mu.Lock()
 		defer reading.mu.Unlock()
 		cut.listing = false
-		if err == nil && len(values[dimension]) > 0 {
-			cut.values, cut.parts, cut.most = values[dimension], queryPart{dimension: dimension}.cut(values[dimension], partsMost), false
+		if cut.stands {
+			dimension = cut.parts[0].dimension
 		}
-	}()
+		if err != nil || len(values[dimension]) == 0 {
+			return
+		}
+		if cut.values = values[dimension]; !cut.stands {
+			cut.parts, cut.most = queryPart{dimension: dimension}.cut(values[dimension], partsMost), false
+		}
+	})
 }
 
-// cutAgain has refused, the parts a round was refused by themselves, read in
-// parts of their own from now on, and says whether any will be: a query is read
-// in partsMost at most, and they share alike what is left of that, the first of
-// them where there are not two for each. Where the values could not be listed
-// they are asked for once more.
-func (client *Client) cutAgain(attempt queryIdentity, refused []queryPart) bool {
-	if !attempt.Primary {
-		return false
+// cutAgain has the parts a round was refused by themselves, and those it was
+// waited out in while the storage answered the others, read in parts of their
+// own from now on, and says whether any will be, and whether one was too large:
+// a query is read in partsMost at most, and they share alike what is left of
+// that, the first of them where there are not two for each. Where the values
+// could not be listed they are asked for once more. The parts it had no time for
+// are read first.
+func (client *Client) cutAgain(run *partsRun) (again, large bool) {
+	if !run.attempt.Primary {
+		return false, false
 	}
 	client.parts.mu.Lock()
 	defer client.parts.mu.Unlock()
-	cut := client.parts.cuts[attempt.Spec.PlanFacts.QueryRevision]
+	cut := client.parts.cuts[run.attempt.Spec.PlanFacts.QueryRevision]
 	if cut == nil {
-		return false
+		return false, false
 	}
+	unread := slices.Concat(run.unread, run.cut.parts[run.next:])
+	parts := cut.tooLarge(run, unread)
+	if len(parts) == 0 {
+		cut.readFirst(unread)
+		return false, false
+	}
+	return client.cutLarge(run.attempt.Spec, cut, parts, len(run.refused) > 0, unread), true
+}
+
+// cutLarge is cutAgain of large, of which the first is refused or waited out.
+// The reading's lock is held.
+func (client *Client) cutLarge(spec execution.PhysicalQuerySpec, cut *partsCut, large []queryPart, refused bool, unread []queryPart) bool {
 	listing := cut.listing
-	client.listValues(attempt.Spec, cut)
-	refused = slices.DeleteFunc(slices.Clone(refused), func(part queryPart) bool { return !slices.ContainsFunc(cut.parts, part.same) })
-	if len(refused) == 0 {
+	client.listValues(spec, cut)
+	large = slices.DeleteFunc(large, func(part queryPart) bool { return !slices.ContainsFunc(cut.parts, part.same) })
+	if len(large) == 0 {
 		// Cut otherwise since: listed, or by another read of the query.
 		return true
 	}
 	left := partsMost - len(cut.parts)
-	refused = refused[:min(len(refused), max(1, left/2))]
+	large = large[:min(len(large), max(1, left/2))]
 	var parts []queryPart
 	for _, part := range cut.parts {
-		if slices.ContainsFunc(refused, part.same) {
-			parts = append(parts, part.cut(cut.values, 1+left/len(refused))...)
+		if slices.ContainsFunc(large, part.same) {
+			parts = append(parts, part.cut(cut.values, 1+left/len(large))...)
 		} else {
 			parts = append(parts, part)
 		}
 	}
 	if len(parts) == len(cut.parts) {
-		cut.most = true
-		cut.parts = slices.Insert(slices.DeleteFunc(cut.parts, refused[0].same), 0, refused[0])
+		if refused {
+			cut.most = true
+			cut.parts = slices.Insert(slices.DeleteFunc(cut.parts, large[0].same), 0, large[0])
+		} else {
+			cut.readFirst(unread)
+		}
 		return listing
 	}
 	cut.parts, cut.most = parts, false
+	cut.readFirst(unread)
 	return true
 }
 
@@ -376,13 +468,17 @@ type partsRun struct {
 	results []string
 	// failed is the part the query is not answered for, the first one, and
 	// ended set once none is read after it. refused are the parts refused for
-	// their samples, which end no other's read: all there are, are cut for the
-	// next round.
-	failed  *partFailure
-	ended   bool
-	refused []queryPart
-	held    uint64
-	running sync.WaitGroup
+	// their samples and waited those waited out, which end no other's read: all
+	// there are, are cut for the next round. unread are those begun with too
+	// little of the round left.
+	// found is how many were answered with series.
+	failed          *partFailure
+	ended           bool
+	found           int
+	refused, waited []queryPart
+	unread          []queryPart
+	held            uint64
+	running         sync.WaitGroup
 }
 
 // partFailure is what became of the part a query was not answered for.
@@ -396,8 +492,8 @@ type partFailure struct {
 // on the one answer they make. A part that is not answered leaves the query
 // without one: the highest of the others are not the highest of all. One not
 // answered for a reason of the moment is read once more, while there is time.
-// Those after one refused for its samples are read all the same, to know which
-// of them are refused too, as long as it can be cut.
+// Those after one refused for its samples or timed out are read all the same, to
+// know which of them are too, as long as a refused one can be cut.
 func (client *Client) executeInParts(callerCtx, ctx context.Context, attempt queryIdentity, cut partsCut, sink execution.ProviderSeriesSink) (execution.ProviderCompletion, error) {
 	partsCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -412,6 +508,8 @@ func (client *Client) executeInParts(callerCtx, ctx context.Context, attempt que
 	run.running.Wait()
 	defer func() { run.release(run.held) }()
 	completion, err := run.answer(ctx, sink)
+	client.settleTrial(run)
+	client.afterParts(run)
 	client.parts.note(attempt, run.fact, client.now(), client.now().Sub(run.started))
 	if client.parts.observe != nil {
 		client.parts.observe(PartsRead{Of: run.fact.Of, Read: run.fact.Read, Again: run.fact.Again, Results: run.results, Most: run.fact.Most})
@@ -433,7 +531,7 @@ func (run *partsRun) lane(ctx context.Context, permit PartPermit) {
 		} else {
 			run.widen(ctx)
 		}
-		index, some := run.take()
+		index, some := run.take(ctx)
 		if !some {
 			run.end()
 			return
@@ -468,10 +566,10 @@ func (run *partsRun) widen(ctx context.Context) {
 	}
 }
 
-func (run *partsRun) take() (int, bool) {
+func (run *partsRun) take(ctx context.Context) (int, bool) {
 	run.mu.Lock()
 	defer run.mu.Unlock()
-	if run.ended || run.next == len(run.cut.parts) {
+	if run.ended || run.next == len(run.cut.parts) || ctx.Err() != nil {
 		return 0, false
 	}
 	run.next++
@@ -485,7 +583,7 @@ func (run *partsRun) end() {
 }
 
 func (run *partsRun) read(ctx context.Context, index int) {
-	part := run.cut.parts[index]
+	part, waited := run.cut.parts[index], false
 	for again := false; ; again = true {
 		started := run.client.now()
 		request := &partRequest{slice: part.slice(), merge: run.cut.of.Reference, queries: run.attempt.Spec.PlanFacts.QueryList, started: run.started, hold: run.hold}
@@ -498,7 +596,8 @@ func (run *partsRun) read(ctx context.Context, index int) {
 			return
 		}
 		run.release(request.held)
-		if run.notAnswered(ctx, part, completion, err, again) {
+		waited = waited || waitedOut(completion, err, run.attempt.Budget, started, started.Add(took))
+		if run.notAnswered(ctx, part, completion, err, again, waited) {
 			return
 		}
 	}
@@ -509,6 +608,9 @@ func (run *partsRun) answered(request *partRequest, completion execution.Provide
 	defer run.mu.Unlock()
 	run.answers, run.held = append(run.answers, request), run.held+request.held
 	run.fact.Read++
+	if len(request.series) > 0 {
+		run.found++
+	}
 	run.results = append(run.results, PartAnswered)
 	run.slowest = max(run.slowest, took)
 	run.stats.Bytes += completion.Stats.Bytes
@@ -519,8 +621,9 @@ func (run *partsRun) answered(request *partRequest, completion execution.Provide
 
 // notAnswered is whether that is what the part comes to, and the query with it;
 // false has the part read again. It ends the reads of the other parts, unless
-// the part is refused for its samples in a round that can cut it.
-func (run *partsRun) notAnswered(ctx context.Context, part queryPart, completion execution.ProviderCompletion, err error, again bool) bool {
+// the part is timed out, or refused for its samples in a round that can cut it.
+// waited is whether a request for it was waited out.
+func (run *partsRun) notAnswered(ctx context.Context, part queryPart, completion execution.ProviderCompletion, err error, again, waited bool) bool {
 	run.mu.Lock()
 	defer run.mu.Unlock()
 	if run.ended {
@@ -541,11 +644,18 @@ func (run *partsRun) notAnswered(ctx context.Context, part queryPart, completion
 		run.failed = &partFailure{part: part, completion: completion, err: err}
 		run.fact.Failed = part.String()
 	}
-	if result == PartRefused {
+	switch {
+	case result == PartRefused:
 		run.refused = append(run.refused, part)
 		if run.attempt.Primary && !run.cut.most {
 			return true
 		}
+	case waited:
+		run.waited = append(run.waited, part)
+		return true
+	case partTimedOut(completion, err):
+		run.unread = append(run.unread, part)
+		return true
 	}
 	run.ended = true
 	run.stop()
@@ -578,17 +688,29 @@ func partResult(completion execution.ProviderCompletion, err error) (result stri
 	return PartFailed, false
 }
 
+// partTimedOut is whether a request ran into the round's deadline.
+func partTimedOut(completion execution.ProviderCompletion, err error) bool {
+	if err != nil {
+		var broken *bodyFailureError
+		return errors.Is(err, context.DeadlineExceeded) || errors.As(err, &broken) && broken.code == contract.ReasonQueryTimeout
+	}
+	return slices.ContainsFunc(completion.RouteFacts.Attempts, func(attempt execution.RouteAttemptFact) bool {
+		return attempt.ReasonCode == execution.ReasonCode(contract.ReasonQueryTimeout)
+	})
+}
+
 // answer is what the query comes to, once no part is being read.
 func (run *partsRun) answer(ctx context.Context, sink execution.ProviderSeriesSink) (execution.ProviderCompletion, error) {
 	client, attempt := run.client, run.attempt
 	if failed := run.failed; failed != nil {
 		completion := failed.completion
+		cut, large := client.cutAgain(run)
+		run.fact.Most = large && !cut
 		if failed.err != nil {
 			return completion, fmt.Errorf("part %s: %w", failed.part, failed.err)
 		}
 		if refusedForSamples(completion) {
-			completion.RouteFacts.Attempts[0].AskedOtherwise = client.cutAgain(attempt, run.refused)
-			run.fact.Most = attempt.Primary && !completion.RouteFacts.Attempts[0].AskedOtherwise
+			completion.RouteFacts.Attempts[0].AskedOtherwise = cut
 		}
 		completion.RouteFacts.Parts = &run.fact
 		completion.Stats.QueryMillis = uint64(client.now().Sub(run.started).Milliseconds())

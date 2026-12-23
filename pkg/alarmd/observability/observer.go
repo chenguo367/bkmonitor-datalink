@@ -2726,12 +2726,13 @@ const (
 	// seeded (016 B16 section 7): an alert open before the index kept it,
 	// no series of it reporting, timed from the round that saw it so.
 	NoDataEndSeeded = "seeded"
-	// NoDataEndSeenSince counts due stale entries whose series' own State
-	// says it reported since the entry's last point: the index had missed
-	// it, or another piece read it. The entry is set right, nothing closed.
+	// NoDataEndSeenSince counts due entries whose series' own State says it
+	// reported since the entry's last point: the index had missed it, a
+	// missed round judged late found it, or another piece read it. The entry
+	// is set right, nothing ended.
 	NoDataEndSeenSince = "seen_since"
-	// NoDataEndStateUnread counts due stale entries held because their
-	// series' State could not be read to ask.
+	// NoDataEndStateUnread counts due entries held because their series'
+	// State could not be read to ask.
 	NoDataEndStateUnread = "state_unread"
 	// NoDataEndAcrossPieces counts due stale entries a piece of a split
 	// strategy holds because another piece may be reading a series of their
@@ -3087,8 +3088,6 @@ type Observation struct {
 	// not go out: the ones the protocol has a message for, less those the
 	// broker acknowledged. An event with no message went nowhere either way.
 	OutputUnwritten int64
-	// OutputRetry is what sends those events again (OutputRetriedBySlot).
-	OutputRetry string
 	// OutputWrite is the sink's own count of the batch on an event_acked
 	// observation: messages handed to the client and events the protocol
 	// had no message for. Nil when the sink did not count -- and left
@@ -3131,10 +3130,6 @@ type Observation struct {
 	SlotStep               string
 	ProgressRefusal        string
 	ProgressCompletionKind string
-	// ProgressMissedFrom is, on what commits Progress - a Slot's completion, an
-	// expired range - the first of the rounds the record then says are to be
-	// asked for again, zero for none.
-	ProgressMissedFrom int64
 	// ProgressCompletionCause says which of the several conditions that all
 	// complete a Slot as UNAVAILABLE actually happened. The kind alone cannot
 	// tell "the data has not landed yet", which clears itself, from "a Plan

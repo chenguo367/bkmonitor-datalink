@@ -168,6 +168,17 @@ var withheldReasonWords = map[string]WithheldReasonWords{
 		What:   "策略的无数据配置把分组上限设在默认值之上。这条策略的无数据记忆在每个状态代次的首次写入是整份写，会让 Redis 阻塞一次：测得 10 万组约 120–180 ms、20 万组约 610 ms、100 万组约 2.9 s（详情里写明设的上限、默认值与这组测量值）；之后每轮只写变化的分组，不受影响——策略在检测，不是被扣住",
 		Next:   "这是策略负责人有意设的就不需要处理；不需要这么多分组时把 max_groups 调到默认值以下或删掉，下一轮刷新这一行消失",
 		Action: ActionNone},
+	// Under CONFIG_NOTED too: the strategy runs, and the one number of it
+	// that sizes a window alarmd does not read is said.
+	"ACCESS_LOOKBACK_IGNORED": {Kind: WithheldStrategyDefinition,
+		What:   "策略配了 Access 回看周期数（access_lookback_periods，详情里写明配的值），alarmd 不用这一项：它不是每轮都往回多读几个周期，而是到点读一次，没读到、读得不全的那几轮之后再补读——策略在检测，不是被扣住",
+		Next:   "不需要处理",
+		Action: ActionNone},
+	// Under CONFIG_NOTED too: the strategy runs as the platform's list has it.
+	"WHOLE_ANSWERS_ONLY": {Kind: WithheldStrategyDefinition,
+		What:   "策略在平台的 SUM 二次确认名单里：存储这一轮只回了部分数据时不检测，等存储答全了再补判，最多补最近两轮；不在名单里的策略用回来的部分照常检测——策略在检测，不是被扣住",
+		Next:   "这是有意配的就不需要处理；要在部分数据时也检测，把策略从平台的 SUM 二次确认名单里去掉",
+		Action: ActionNone},
 	// The detect_interval readings, under CONFIG_NOTED: the Plan runs,
 	// at the step written or at the aggregation interval, and the words say
 	// which and what follows from it.
@@ -243,10 +254,6 @@ var withheldReasonWords = map[string]WithheldReasonWords{
 	"REALTIME_INPUT_HELD": {Kind: WithheldBuildCapability,
 		What:   "有就绪的 worker 还读不了实时输入（没声明 realtime-input.v1，多半是滚动升级时还在跑的旧版本，名单见详情和 fleet 的实时输入门），整个部署的实时项都按轮询读数据，检测照常——策略在检测，只是不是秒级的实时读取。详情写着 no ready worker is known yet 的，是这一刻没有就绪的 worker（重启、整体升级的空档），还没走过实时读取的项先按轮询发布",
 		Next:   "不需要处理；这些 worker 都换成读得了实时输入的版本以后，下一轮自动切换。没有就绪 worker 的，等 worker 就绪后的下一轮自动切换；一直没有就绪的，先查 worker 为什么起不来",
-		Action: ActionNone},
-	"REALTIME_CLUSTER_UNCONFIGURED": {Kind: WithheldDeploymentParameter,
-		What:   "这张表的实时 topic 在一个 Kafka 集群上，有就绪的 worker 部署配置里没有这个集群（集群名和 worker 见详情），读不了它，所以这张表的实时项按轮询读数据，检测照常——策略在检测，只是不是秒级的实时读取",
-		Next:   "不需要改策略；在部署配置的 phase_two.realtime_input.clusters 里加上这个集群，所有 worker 都换成新配置以后，下一轮自动切换成实时读取。滚动更新中途还有旧配置的 worker 时照旧按轮询",
 		Action: ActionNone},
 	"REALTIME_DECODE_FAILING": {Kind: WithheldDeploymentParameter,
 		What:   "有就绪的 worker 读这张表的实时 topic 时，自上次解出一条以来连续解不出消息（至少 3 条，第一条已经过了一个周期，原因和报告的 worker 见详情），并且持续了 10 分钟，这张表的实时项退回轮询读数据，检测照常——策略在检测，只是不是秒级的实时读取；退回之前那 10 分钟的周期改用查询的数据判（decode_failed）",

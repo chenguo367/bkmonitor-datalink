@@ -272,7 +272,13 @@ func TestExpectedDetectionHasAWordForEveryKnownKind(t *testing.T) {
 // The drawer carries words and counts only: no query text, table, plan,
 // revision, query group or replica, and decodes strictly into its type.
 //
-// One exemption, and only one: a paused strategy's request targets name the
+// Two exemptions, and only two. Why a realtime item is read polled carries what
+// alarmd noted of it, which names the table, the Kafka cluster or the workers
+// it is about, or quotes the expression, dimension, field or condition it does
+// not support: that is what tells one item's reason from another's. So the
+// value of detail inside realtime_polled is exempt, and nothing else there.
+//
+// And a paused strategy's request targets name the
 // table, field and space its query asked for, which is what the drawer is
 // for - the fixture's table, system.cpu_summary, is itself on the forbidden
 // list below. So the values of table_id, field_name and space_uid inside
@@ -291,7 +297,9 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	index := buildBoard("c1", time.Unix(10_000, 0), "digest-1", universe, func(id string) DiagnosisRow { return rows[id] }, nil, due, census, nil,
 		pauseReading{coverage: InstanceCoverage{Counted: 2, Expected: 2}})
 	actual, _ := index.view("1", DiagnosisSummaryFreshFor)
-	view := ComposeStrategyView(actual, viewStanding())
+	standing := viewStanding()
+	standing.Dispositions = append(standing.Dispositions, StrategyDisposition{Disposition: dispositionConfigNoted, Reason: "REALTIME_CHANNEL_ABSENT", Detail: "system.cpu_summary"})
+	view := ComposeStrategyView(actual, standing)
 	encoded, err := json.Marshal(view)
 	if err != nil {
 		t.Fatal(err)
@@ -313,12 +321,22 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	if err := json.Unmarshal(encoded, &tree); err != nil {
 		t.Fatal(err)
 	}
-	exempted := 0
+	exempted, details := 0, 0
 	var redact func(node any) any
 	redact = func(node any) any {
 		switch value := node.(type) {
 		case map[string]any:
 			for key, child := range value {
+				if key == "realtime_polled" {
+					polled, _ := child.([]any)
+					for _, raw := range polled {
+						item, _ := raw.(map[string]any)
+						if item["detail"] == "system.cpu_summary" {
+							details++
+						}
+						delete(item, "detail")
+					}
+				}
 				if key != "request_targets" {
 					value[key] = redact(child)
 					continue
@@ -369,6 +387,9 @@ func TestStrategyViewCarriesNoDeveloperCoordinates(t *testing.T) {
 	redacted, err := json.Marshal(redact(tree))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if details != 1 {
+		t.Fatalf("%d polled reasons carry their detail, want the one", details)
 	}
 	if exempted != 2 {
 		t.Fatalf("exempted %d request targets, want the row's and the object's", exempted)

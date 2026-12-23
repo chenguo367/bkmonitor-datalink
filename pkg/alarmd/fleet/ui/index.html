@@ -907,7 +907,7 @@ var DEGRADATION = {
   ACTIVE_COPY_UNSUPPORTED: 'linkd 回答不支持检索（501/404/405）：期间本副本的活动告警副本不刷新，恢复门只放行本副本自己发过异常的告警（其余计入 link_unsupported 并暂缓），按退避（1 分钟起、最长 10 分钟）重试，检索恢复即解除',
   PLATFORM_SETTINGS_STALE: '平台设置的副本超过设计允许的时间没拿到平台的发布，检测在用可能已变的设置',
   OUTPUT_NOT_READY: '副本连不上告警输出：进程活着但不就绪，不接检测任务，由其余副本顶着——少一个副本的容量',
-  OUTPUT_UNWRITTEN: '有告警写不出去，已经 3 分钟以上：检测照常，但告警到不了下游。原因、多少条在等着写、已经丢了多少条、是哪些策略、从什么时候开始见说明。等着写的，输出及时恢复会照原样补发；轮次已经过去的那几条就丢了，之后仍然异常的会由后面的轮次重新发出，期间出现又恢复的不会再发。按说明里的原文修 Kafka（broker 没起来、账号没有权限、topic 不存在、磁盘满、版本太低）或兼容输出用的 Redis；原因是 unknown 的不是 Kafka 答的，按原文判断。能写出去后自行消失',
+  OUTPUT_UNWRITTEN: '有告警写不出去，已经 3 分钟以上：检测照常，但告警到不了下游。原因、是哪些策略、从什么时候开始见说明。输出恢复后会补上：整个输出都断开的，最近 10 分钟左右的都补，按触发窗口最多 5 到 10 轮；账号没有权限、兼容输出的 Redis 出错这两种只补当前这一轮。更早的不会再补：仍然异常的会重新发出，期间出现又恢复的不会再发；有几轮没补上，恢复后看指标 alarmd_missed_rounds_total 里 outcome 不是 reasked 的。按说明里的原文修 Kafka（broker 没起来、账号没有权限、topic 不存在、磁盘满、版本太低）或兼容输出用的 Redis；原因是 unknown 的不是 Kafka 答的，按原文判断。能写出去后自行消失',
   OUTPUT_BROKER_TOO_OLD: 'Kafka 版本太低，要升到 0.11 或更高：标准告警要在消息头里带租户，这个版本的 Kafka 没有消息头，按标准格式发的策略一条告警也写不出去；按兼容格式发的不受影响。是哪些 broker、多少条策略见说明；升级后不用重启 alarmd，它每 30 秒重新问一遍版本，能写了自行消失',
   VIEW_PUBLISH_FAILING: 'leader 超过一分钟发不出视图：已有视图的副本照常检测，这期间重启的副本没有视图、什么都不执行；原因见说明',
   VIEW_STREAM_NO_SESSIONS: 'leader 超过一分钟有待连的副本却没有一个连上视图流：视图谁都收不到，重启的副本会拿不到视图',
@@ -2057,8 +2057,8 @@ function actionSentence(todo, pending, governance, t) {
 function groupKeyLabel(report, key, group) {
   if (DEGRADATION[key]) {
     var failure = group && group.text ? '——最近一次失败' + (group.stage ? '于 ' + group.stage : '') + '：' + group.text : '';
-    // Every replica writes the events of its own objects, so each one's count
-    // is said: the first one's alone would be read as the deployment's.
+    // Every replica writes the events of its own objects, so what each cannot
+    // write is said: the first one's alone would be read as the deployment's.
     if (key === 'OUTPUT_UNWRITTEN' && group && group.degradations) {
       failure = '——' + group.degradations.map(function (d) { return '副本 ' + shortReplica(d.replica) + '：' + d.text; }).join('；');
     }

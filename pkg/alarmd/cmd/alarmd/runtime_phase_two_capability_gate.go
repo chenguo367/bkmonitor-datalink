@@ -159,8 +159,8 @@ func (gate *readyWorkersGate) realtimeInput(ctx context.Context) controlplane.Re
 	reports := map[controlplane.RealtimeTopicKey][]controlplane.RealtimeDecodeReport{}
 	for _, worker := range workers {
 		for _, failing := range worker.RealtimeDecodeFailing {
-			if len(worker.RealtimeClusters) > 0 && gate.clock().Sub(failing.Since) < controlplane.RealtimeDecodeHoldAfter {
-				// It judges these periods on the query service meanwhile; a worker from before that judges none.
+			if gate.clock().Sub(failing.Since) < controlplane.RealtimeDecodeHoldAfter {
+				// It judges these periods on the query service meanwhile.
 				continue
 			}
 			key := controlplane.RealtimeTopicKey{Cluster: failing.Cluster, Topic: failing.Topic}
@@ -184,15 +184,6 @@ func (gate *readyWorkersGate) realtimeInput(ctx context.Context) controlplane.Re
 	if len(fields) > 0 {
 		admission.MetricFields = fields
 	}
-	for _, worker := range workers {
-		if len(worker.RealtimeClusters) > 0 {
-			admission.Clusters = append(admission.Clusters, controlplane.RealtimeClustersReport{Worker: worker.WorkerID,
-				Clusters: slices.Sorted(slices.Values(worker.RealtimeClusters))})
-		}
-	}
-	slices.SortFunc(admission.Clusters, func(left, right controlplane.RealtimeClustersReport) int {
-		return strings.Compare(left.Worker, right.Worker)
-	})
 	held, begun := gate.decodeHolds.Decide(gate.clock(), reports)
 	if len(held) > 0 {
 		admission.DecodeFailing = held

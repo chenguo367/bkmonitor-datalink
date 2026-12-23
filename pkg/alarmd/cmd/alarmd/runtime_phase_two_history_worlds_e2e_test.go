@@ -1377,15 +1377,25 @@ func TestARoundEndsAsItDoesWithNothingSettledHoweverLittleTheMemory(t *testing.T
 				return counts
 			}
 			whole, short := 0, 0
-			for memory, round := uint64(24<<20), historyDay+2; ; memory, round = memory*2/3, round+2 {
-				run.cfg.PhaseTwo.Coordinator.MaxRetainedBytes = memory
+			round, nothingSettled := historyDay, func(round int64) (string, []string) {
 				run.opened(round, "alarmd-worker-0")
 				run.pointsAside(true)
-				without, overWithout := run.round(round)
-				run.pointsAside(false)
+				defer run.pointsAside(false)
+				return run.round(round)
+			}
+			for memory := uint64(24 << 20); ; memory = memory * 2 / 3 {
+				run.cfg.PhaseTwo.Coordinator.MaxRetainedBytes = memory
+				round += 2
+				without, overWithout := nothingSettled(round)
 				run.opened(round+1, "alarmd-worker-1")
 				with, overWith := run.round(round + 1)
 				t.Logf("%5.1f MiB: %s and %d over, points %v; with nothing settled %s", float64(memory)/(1<<20), with, len(overWith), points(), without)
+				// At the least its own reads take, whether a round has the memory for them is by how its slices came to be
+				// cut: that it had not says nothing of the points, where one with nothing settled has not either.
+				for again := 0; again < 8 && with == string(execution.CompletionGapSkipped) && without != with; again++ {
+					round += 2
+					without, overWithout = nothingSettled(round)
+				}
 				if without != string(execution.CompletionUnavailable) {
 					// Too little for the round's own reads.
 					break

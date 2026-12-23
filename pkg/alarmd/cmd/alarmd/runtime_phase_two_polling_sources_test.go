@@ -160,7 +160,7 @@ func TestProductionPollingSources(t *testing.T) {
 				}
 				written := events.snapshot()
 				want := 4
-				if second != "normal" {
+				if second == "unavailable" {
 					want = 2
 				}
 				mu.Lock()

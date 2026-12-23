@@ -714,6 +714,12 @@ type EvaluationPlanV2 struct {
 	// configs the platform's own comparison could not read, whose events
 	// then carry none.
 	StrategyFacts *StrategyFactsV2 `json:"strategy_facts,omitempty"`
+	// WholeAnswersOnly says the strategy is judged only on what its storage
+	// answers whole: one the platform has on its list of sums to check twice,
+	// whose value read off a part of the answer is taken for a missing point.
+	// Any other Plan is judged on the part. Omitted when false, so every
+	// other Plan keeps its bytes and its revision.
+	WholeAnswersOnly bool `json:"whole_answers_only,omitempty"`
 }
 
 // PublishesCompatibleProtocol reports whether this Plan's events go out as the

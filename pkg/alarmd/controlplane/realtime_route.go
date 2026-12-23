@@ -57,11 +57,6 @@ const (
 	// input (RealtimeInputAdmission), or, for a host basic table, its source;
 	// named in the note's detail.
 	ReasonRealtimeInputHeld = "REALTIME_INPUT_HELD"
-	// ReasonRealtimeClusterUnconfigured: the channel's topic is on a Kafka
-	// cluster a ready worker naming its clusters is not configured with
-	// (RealtimeInputAdmission.Clusters): it would hold no reader for the
-	// item. Named in the note's detail with the cluster and the workers.
-	ReasonRealtimeClusterUnconfigured = "REALTIME_CLUSTER_UNCONFIGURED"
 	// ReasonRealtimeDecodeFailing: a ready worker reading the channel's topic
 	// has failed to decode every message of it since one last decoded, past
 	// the bounds (realtimeinput.DecodeFailing), and the topic is held to
@@ -93,7 +88,7 @@ const (
 func RealtimePolledReasons() []string {
 	return []string{ReasonRealtimeChannelAbsent, ReasonRealtimeConditionUnsupported, ReasonRealtimeConditionInvalid,
 		ReasonRealtimeShapeUnsupported, ReasonRealtimeIntervalUnsupported, ReasonRealtimeAlgorithmUnsupported,
-		ReasonRealtimeInputHeld, ReasonRealtimeClusterUnconfigured, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported,
+		ReasonRealtimeInputHeld, ReasonRealtimeDecodeFailing, ReasonRealtimeFieldUnsupported,
 		ReasonRealtimeRuleRefused, ReasonRealtimeChannelPending, ReasonRealtimeChannelMissing, ReasonRealtimeSpaceRouteUnread, ReasonRealtimeSpaceTableAbsent,
 		ReasonRealtimeSpaceFilterUnsupported, ReasonRealtimeSpaceTablesUndecided}
 }
@@ -131,16 +126,6 @@ type RealtimeInputAdmission struct {
 	// reporting it read as a metric, by cluster and topic, a report a worker
 	// (ownership.WorkerRegistration.RealtimeMetricFields).
 	MetricFields map[RealtimeTopicKey][]RealtimeMetricFieldsReport
-	// Clusters are the Kafka clusters each ready worker that names them is
-	// configured with, by worker (ownership.WorkerRegistration.RealtimeClusters).
-	Clusters []RealtimeClustersReport
-}
-
-// RealtimeClustersReport is the Kafka clusters a worker reads realtime input
-// from, sorted.
-type RealtimeClustersReport struct {
-	Worker   string
-	Clusters []string
 }
 
 // RealtimeMetricFieldsReport is the fields of a host basic topic a worker
@@ -161,28 +146,9 @@ func (admission RealtimeInputAdmission) key() string {
 		failing = append(failing, key.Cluster+"/"+key.Topic+"="+realtimeDecodeFailingDetail(hold))
 	}
 	sort.Strings(failing)
-	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s:clusters:%s", admission.Admitted, admission.Known,
+	return fmt.Sprintf("realtime:%t:%t:%s:basereport:%t:%s:decode:%s:fields:%s", admission.Admitted, admission.Known,
 		strings.Join(unaware, ","), admission.BasereportAdmitted, strings.Join(basereport, ","), strings.Join(failing, ";"),
-		admission.metricFieldsKey(), admission.clustersKey())
-}
-
-// clustersKey is what the round decides by the clusters reported: those any worker names, and each worker that does not
-// name them all with what it does. A worker that names all is in no decision and no note, and not in the key: one
-// replaced by its like builds no round anew.
-func (admission RealtimeInputAdmission) clustersKey() string {
-	var named []string
-	for _, report := range admission.Clusters {
-		named = append(named, report.Clusters...)
-	}
-	sort.Strings(named)
-	named = slices.Compact(named)
-	key := strings.Join(named, ",")
-	for _, report := range admission.Clusters {
-		if !slices.Equal(report.Clusters, named) {
-			key += ";" + report.Worker + "=" + strings.Join(report.Clusters, ",")
-		}
-	}
-	return key
+		admission.metricFieldsKey())
 }
 
 // metricFieldsKey is the digest of the metric fields reported, every topic's in order: the fields of a topic may be
@@ -544,14 +510,6 @@ func (input RealtimeInput) route(identity SourceIdentity, candidate *realtimeCan
 	case channel.SourceKind == contract.RealtimeSourceBasereport && input.Admission.Known && !input.Admission.BasereportAdmitted:
 		return realtimeRoute{reason: ReasonRealtimeInputHeld, detail: realtimeBasereportHeldDetail(input.Admission)}, nil
 	}
-	if lacking := realtimeClusterLacking(input.Admission.Clusters, channel.KafkaCluster); len(lacking) > 0 {
-		on := "workers: " + strings.Join(lacking, ",")
-		if len(lacking) == len(input.Admission.Clusters) {
-			on = "any worker that names its clusters"
-		}
-		return realtimeRoute{reason: ReasonRealtimeClusterUnconfigured, detail: dispositionDetail(fmt.Sprintf(
-			"kafka cluster %s is not configured on %s", channel.KafkaCluster, on))}, nil
-	}
 	if hold, failing := input.Admission.DecodeFailing[RealtimeTopicKey{Cluster: channel.KafkaCluster, Topic: channel.Topic}]; failing &&
 		channel.Topic != "" {
 		return realtimeRoute{reason: ReasonRealtimeDecodeFailing, detail: realtimeDecodeFailingDetail(hold)}, nil
@@ -611,20 +569,6 @@ func realtimeFieldLacking(reports []RealtimeMetricFieldsReport, field string) []
 	var lacking []string
 	for _, report := range reports {
 		if _, found := slices.BinarySearch(report.Fields, field); !found {
-			lacking = append(lacking, report.Worker)
-		}
-	}
-	return lacking
-}
-
-// realtimeClusterLacking is the workers of reports not configured with cluster, a channel naming none lacking nothing.
-func realtimeClusterLacking(reports []RealtimeClustersReport, cluster string) []string {
-	if cluster == "" {
-		return nil
-	}
-	var lacking []string
-	for _, report := range reports {
-		if _, found := slices.BinarySearch(report.Clusters, cluster); !found {
 			lacking = append(lacking, report.Worker)
 		}
 	}

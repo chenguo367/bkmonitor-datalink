@@ -148,12 +148,14 @@ func (watch *noDataEndWatch) lose(key execution.NoDataEndKey) {
 	delete(watch.last, key)
 }
 
-// holdSeenSince asks, of each alert a round is about to close for its series' absence, the State of those series: the
+// holdSeenSince asks, of each alert a round is about to end for its series' absence, the State of those series: the
 // record of each series' own rounds, one key whichever piece of the strategy reads it, written beside the index and
-// not after it. An alert one of whose series has a record later than its entries, and not gone through the tolerance
-// from there, is not closed and its entries are set right; one whose State cannot be read is not closed either. It
-// counts the entries it held of each kind. A series with no State has none later: what the index holds stands. A
-// seeded entry names no series and has none to ask.
+// not after it - and by a missed round judged late, after a round read in slices loaded the index
+// (keepSupplementedEnds). An alert one of whose series has a record later than its entries, and not gone through the
+// tolerance from there, is not ended and its entries are set right; one whose State cannot be read is not ended
+// either. An end on no data is of its series' own Level, and timed from its last real point there. It counts the
+// entries it held of each kind. A series with no State has none later: what the index holds stands. A seeded entry
+// names no series and has none to ask.
 func (coordinator *SlotExecutionCoordinator) holdSeenSince(ctx context.Context, request execution.SlotExecutionRequest, judgedAt int64,
 	due execution.DuePlan, decision *noDataEndDecision) (seenSince, unread int) {
 	stale := func(entry execution.NoDataEndEntry) bool {
@@ -162,7 +164,7 @@ func (coordinator *SlotExecutionCoordinator) holdSeenSince(ctx context.Context, 
 	alerts := map[execution.SeriesIdentityDigest]string{}
 	for series, entries := range decision.ends {
 		for _, entry := range entries {
-			if stale(entry) && series != seedSeries(entry.Fingerprint) {
+			if series != seedSeries(entry.Fingerprint) {
 				alerts[series] = entry.Fingerprint
 			}
 		}
@@ -171,20 +173,23 @@ func (coordinator *SlotExecutionCoordinator) holdSeenSince(ctx context.Context, 
 	if len(alerts) == 0 || coordinator.ports.State == nil {
 		return 0, 0
 	}
-	last, read := coordinator.lastRecords(ctx, request, due, alerts)
+	last := coordinator.lastRecords(ctx, request, due, alerts)
 	latest, dark := map[string]int64{}, map[string]bool{}
 	for series, fingerprint := range alerts {
-		latest[fingerprint] = max(latest[fingerprint], last[series])
-		dark[fingerprint] = dark[fingerprint] || !read[series]
+		seen, read := last[series]
+		latest[fingerprint] = max(latest[fingerprint], seen.record)
+		dark[fingerprint] = dark[fingerprint] || !read
 	}
 	for series, entries := range decision.ends {
 		kept := entries[:0:0]
 		for _, entry := range entries {
-			seen := latest[entry.Fingerprint]
+			seen, unseen := latest[entry.Fingerprint], dark[entry.Fingerprint]
+			if !stale(entry) {
+				own, read := last[series]
+				seen, unseen = own.realPoints[entry.LevelID], !read
+			}
 			switch {
-			case !stale(entry):
-				kept = append(kept, entry)
-			case dark[entry.Fingerprint]:
+			case unseen:
 				unread++
 			case seen > entry.LastRealPoint:
 				entry.LastRealPoint = seen
@@ -207,15 +212,22 @@ func (coordinator *SlotExecutionCoordinator) holdSeenSince(ctx context.Context, 
 	return seenSince, unread
 }
 
-// lastRecords is the source time of each series' last record as its State holds it, zero for a series with none, and
-// which of them were read. Read from the store and not from what this process last wrote (StatePreflightItem.Sharded),
-// and remembered for no apply (StatePreflightRequest.Unwitnessed).
+// lastSeen is what a series' State says of when it last came: the source time of the last record it was written of, and
+// of each Level's last real point.
+type lastSeen struct {
+	record     int64
+	realPoints map[uint32]int64
+}
+
+// lastRecords is what each series' State says of when it last came, nothing for a series with none; a series whose
+// State was not read is not in it. Read from the store and not from what this process last wrote
+// (StatePreflightItem.Sharded), and remembered for no apply (StatePreflightRequest.Unwitnessed).
 func (coordinator *SlotExecutionCoordinator) lastRecords(ctx context.Context, request execution.SlotExecutionRequest, due execution.DuePlan,
-	of map[execution.SeriesIdentityDigest]string) (last map[execution.SeriesIdentityDigest]int64, read map[execution.SeriesIdentityDigest]bool) {
-	last, read = make(map[execution.SeriesIdentityDigest]int64, len(of)), make(map[execution.SeriesIdentityDigest]bool, len(of))
+	of map[execution.SeriesIdentityDigest]string) map[execution.SeriesIdentityDigest]lastSeen {
+	last := make(map[execution.SeriesIdentityDigest]lastSeen, len(of))
 	version, err := execution.BuildApplyVersion(request.Contract, due.StateApplyEpoch)
 	if err != nil {
-		return last, read
+		return last
 	}
 	digests := make([]execution.SeriesIdentityDigest, 0, len(of))
 	for digest := range of {
@@ -240,13 +252,17 @@ func (coordinator *SlotExecutionCoordinator) lastRecords(ctx context.Context, re
 			digest := view.Identity.SeriesIdentityDigest
 			switch view.Status {
 			case execution.StateMissingWarming:
-				read[digest] = true
+				last[digest] = lastSeen{}
 			case execution.StateFoundReady, execution.StateFoundWarming, execution.StateFoundGapped:
-				read[digest], last[digest] = true, lastRecordOf(view)
+				seen := lastSeen{record: lastRecordOf(view), realPoints: make(map[uint32]int64, len(view.Levels))}
+				for _, level := range view.Levels {
+					seen.realPoints[level.LevelID] = level.LastRealPointTime
+				}
+				last[digest] = seen
 			}
 		}
 	}
-	return last, read
+	return last
 }
 
 // lastRecordOf is the source time of the last record a State was written of.

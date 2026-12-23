@@ -382,6 +382,18 @@ const ReasonNoDataTriggerBeyondHorizon = "NO_DATA_TRIGGER_BEYOND_HORIZON"
 // by raising the bound.
 const ReasonNoDataGroupBoundAboveDefault = "NO_DATA_GROUP_BOUND_ABOVE_DEFAULT"
 
+// ReasonAccessLookbackIgnored names a Plan whose item sets how many periods
+// back the platform's access reads again (access_lookback_periods). The Plan
+// runs without it: a round is read once its data is due and asked for again
+// when it was not answered or was answered short, so there is no window of
+// past periods read every round for the number to size.
+const ReasonAccessLookbackIgnored = "ACCESS_LOOKBACK_IGNORED"
+
+// ReasonWholeAnswersOnly names a Plan judged only on rounds its storage
+// answered whole (contract.EvaluationPlanV2.WholeAnswersOnly), as its
+// strategy asks; every other Plan is judged on the part that came.
+const ReasonWholeAnswersOnly = "WHOLE_ANSWERS_ONLY"
+
 // ReasonRecoveryConfigDefaulted names a Level whose recovery takes the
 // platform's default of 5 windows because the backend cannot read a recovery
 // window for it - its own, or another level's, since one unreadable detect
@@ -1956,7 +1968,19 @@ type legacyStrategy struct {
 	Labels                []string        `json:"labels"`
 	Items                 []legacyItem    `json:"items"`
 	Detects               []legacyDetect  `json:"detects"`
+	// DoubleCheckSum says the strategy is on the platform's list of sums to
+	// check twice (DOUBLE_CHECK_SUM_STRATEGY_IDS), which the writer puts on
+	// those strategies alone: such a one is judged only on whole answers.
+	// Absent, or anything but true, is a strategy that is not on it. Raw and
+	// omitted when absent, for the same reason as legacyItem.DetectInterval.
+	DoubleCheckSum json.RawMessage `json:"double_check_sum,omitempty"`
 }
+
+// wholeAnswersOnly is what the document says of legacyStrategy.DoubleCheckSum.
+func (source legacyStrategy) wholeAnswersOnly() bool {
+	return strings.TrimSpace(string(source.DoubleCheckSum)) == "true"
+}
+
 type legacyItem struct {
 	TimeDelay int64 `json:"time_delay"`
 	// DetectInterval is the item's detection step in seconds, absent for
@@ -2004,6 +2028,22 @@ type legacyItem struct {
 	// one with everything at zero"; the two mean different things and the
 	// second is a malformed entry rather than a disabled item.
 	NoDataConfig json.RawMessage `json:"no_data_config"`
+	// AccessLookbackPeriods is read to be named (ReasonAccessLookbackIgnored)
+	// and for nothing else. Raw and omitted when absent, for the same reason
+	// as DetectInterval.
+	AccessLookbackPeriods json.RawMessage `json:"access_lookback_periods,omitempty"`
+}
+
+// accessLookbackIgnored is the note for an item that sets
+// access_lookback_periods, nil for one that does not or sets it to null.
+func (item legacyItem) accessLookbackIgnored(sourceID string) *ObjectDisposition {
+	written := strings.TrimSpace(string(item.AccessLookbackPeriods))
+	if written == "" || written == "null" {
+		return nil
+	}
+	return &ObjectDisposition{SourceID: sourceID, Scope: "PLAN", Disposition: DispositionConfigNoted,
+		Reason: ReasonAccessLookbackIgnored, FieldPath: "items[0].access_lookback_periods",
+		Detail: dispositionDetail("access_lookback_periods=" + written)}
 }
 
 // legacyTarget is the item's target as the strategy cache stores it: the
@@ -3022,6 +3062,7 @@ func compilePlan(
 	plan.EffectiveTimeSnapshot = append(json.RawMessage(nil), source.EffectiveTimeSnapshot...)
 	plan.TargetPlan = targetPlan
 	plan.GlobalBusiness = identity.GlobalBusiness
+	plan.WholeAnswersOnly = source.wholeAnswersOnly()
 	// A no-data configuration this build cannot compile suspends no-data
 	// detection for this Plan and nothing else.
 	//
@@ -3058,6 +3099,13 @@ func compilePlan(
 	}
 	if note := noDataGroupBoundAboveDefault(sourceID, plan.NoData); note != nil {
 		dispositions = append(dispositions, *note)
+	}
+	if note := item.accessLookbackIgnored(sourceID); note != nil {
+		dispositions = append(dispositions, *note)
+	}
+	if plan.WholeAnswersOnly {
+		dispositions = append(dispositions, ObjectDisposition{SourceID: sourceID, Scope: "PLAN", Disposition: DispositionConfigNoted,
+			Reason: ReasonWholeAnswersOnly, FieldPath: "double_check_sum"})
 	}
 	if ref.SnapshotRevision > 0 {
 		plan.OutputIdentity = &contract.MonitorOutputIdentity{DynamicDimensions: dataset.DynamicDimensions, DimensionFields: append([]string{}, dataset.IdentityFields...)}

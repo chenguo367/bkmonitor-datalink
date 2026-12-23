@@ -154,12 +154,6 @@ type WorkerRegistration struct {
 	// left out (RealtimeMetricFieldsOmittedReasons), is not listed; absent from a binary that does not report: either
 	// way the Leader holds no strategy for it.
 	RealtimeMetricFields []RealtimeMetricFields `json:"realtime_metric_fields,omitempty"`
-	// RealtimeClusters names the Kafka clusters this worker is configured to read realtime input from, in order - the
-	// names alone. A Leader polls an item whose channel is on a cluster some ready worker does not name (016 B17
-	// section 2.1): that worker would hold no reader for it. Naming them, a worker also judges a period its channel
-	// did not carry on the query service. Absent from a binary that does not report, whose items the Leader leaves as
-	// they are, and from a worker that reads no realtime input.
-	RealtimeClusters []string `json:"realtime_clusters,omitempty"`
 }
 
 // RealtimeMetricFields is the fields of a host basic topic's rows a strategy's metric may be read from, sorted.

@@ -231,12 +231,21 @@ type SlotExecutionRequest struct {
 	// read: it is read whole, one request a query, never in the slices its
 	// memory holds.
 	QueryCooldownProbe bool
-	// QueryFailed is a non-identity scheduler fact, like ShareExceeded: an
+	// AskAgain is a non-identity scheduler fact, like ShareExceeded: an
 	// attempt at this Slot ended for a reason a later read may answer
-	// (TransientFailure). A Slot given up after it is a round to ask for
-	// again (MissedRounds).
-	QueryFailed bool
-	Operation   Operation
+	// (TransientFailure), or with its events not written, the output away
+	// (SlotExecutionResult.OutputAway), or this Slot was due while one before
+	// it was held so. Given up, it is a round to ask for again
+	// (MissedRounds).
+	AskAgain bool
+	// OutputMayBeAway is another: an attempt at this Slot or at one before it
+	// ended with its events not written, the output away, and no Slot
+	// completed by its query since - or none did at all on this process, which
+	// then does not know. The round is not judged past a missed one for a
+	// reason the next attempt need not meet: the missed round's events are
+	// not written either, and those of a series that is past it never are.
+	OutputMayBeAway bool
+	Operation       Operation
 	// ReplayDistance and ReplayAgeMillis are a replay's distance and its age
 	// past its deadline as the scheduler judged them (SlotRecoveryFacts),
 	// non-identity facts like ReplayExpired, zero for any other operation. A
@@ -712,6 +721,10 @@ type NamedInputBinding struct {
 	// binding that is not unavailable, and on one from a producer that does
 	// not say, whose reason is taken as it is.
 	UnavailableAttribution UnavailableAttribution
+	// AnsweredInPart says the storage answered this primary only in part and
+	// the Plan judges the part (JudgedInPart): FULL and available to what
+	// reads it, PARTIAL to what says how the round was answered.
+	AnsweredInPart bool
 }
 
 type InputProvenance struct {
@@ -3766,7 +3779,11 @@ func derivePrimaryInputFact(input InternalExecution, plan *PlanIdentity) (Primar
 		}
 		found = true
 		anyData = anyData || binding.DataState == DataStateData
-		switch binding.Completeness {
+		completeness := binding.Completeness
+		if binding.AnsweredInPart {
+			completeness = CompletenessPartial
+		}
+		switch completeness {
 		case CompletenessUnavailable:
 			fact.Completeness = CompletenessUnavailable
 		case CompletenessPartial:
@@ -4869,10 +4886,6 @@ func validCompletionKind(kind CompletionKind) bool {
 type ProgressCommitResult struct {
 	Status     ProgressCommitStatus
 	ReasonCode ReasonCode
-	// MissedFrom is the first of the missed rounds the record holds once
-	// committed (MissedRounds.From), zero for none: that round and those after
-	// it are to be asked for again.
-	MissedFrom EvaluationTime
 	// Conflict is which fact refused a commit, set only when Status is
 	// ProgressConflict: an expired range in flight, the record's cursor not
 	// at the commit's Slot, no record for a Slot that began, or the record
@@ -4999,6 +5012,10 @@ type SlotExecutionResult struct {
 	Result         Result
 	ReasonCode     ReasonCode
 	SourceRetry    bool
+	// OutputAway is, for an attempt to be made again, that events of it were
+	// not written and the output as a whole is why, not one topic or one
+	// format of it - whatever ReasonCode says, the first Plan's that waits.
+	OutputAway bool
 	// QueryFreeCause is the cause of a query-free finalization this call
 	// wrote down -- GAP_SKIPPED or SNAPSHOT_UNAVAILABLE, one Slot or a range
 	// -- and empty on every other result, a range an earlier attempt already
@@ -5409,6 +5426,10 @@ type SlotBudgetUsage struct {
 // activation changed under it both name a missing primary input by it.
 func PrimaryBindingAttribution(bindings []NamedInputBinding, completeness Completeness) (ReasonCode, CompletionScope) {
 	for _, binding := range bindings {
+		if binding.Role == InputRolePrimary && binding.AnsweredInPart && completeness == CompletenessPartial {
+			return ReasonAnsweredInPart, CompletionScope{Plan: binding.Consumer.Plan, HasPlan: true,
+				LevelID: binding.Consumer.LevelID, HasLevel: binding.Consumer.HasLevel, PhysicalQuery: binding.Provenance.PhysicalQuery}
+		}
 		if binding.Role == InputRolePrimary && binding.Completeness == completeness {
 			return AttributedReason(binding.ReasonCode, binding.UnavailableAttribution), CompletionScope{Plan: binding.Consumer.Plan, HasPlan: true,
 				LevelID: binding.Consumer.LevelID, HasLevel: binding.Consumer.HasLevel, PhysicalQuery: binding.Provenance.PhysicalQuery}

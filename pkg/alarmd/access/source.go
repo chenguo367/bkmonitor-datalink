@@ -604,6 +604,9 @@ func (source *Source) Execute(ctx context.Context, request execution.QueryExecut
 			// clock of the Source's, which the dispatch loop owns.
 			results[index].clock = &execution.PhysicalQueryClock{BudgetMillis: budgetMillis,
 				ElapsedMillis: int64(completion.Stats.QueryMillis), ReadyAtUnixMilli: query.ReadyAtUnixMilli}
+			if parts := completion.RouteFacts.Parts; parts != nil {
+				results[index].clock.Parts = parts.Of
+			}
 			if err != nil {
 				err = fmt.Errorf("alarmd access: execute physical query: %w", err)
 			} else if !trustedProviderCompletion(query.Spec.Digest, completion) {

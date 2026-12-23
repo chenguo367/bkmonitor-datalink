@@ -131,6 +131,33 @@ func (*deferredPlanEventError) OutputDeferralReason() string {
 	return contract.ReasonOutputLeaseExpiring
 }
 
+// kindPlanEventError is a write that failed for a dependency, as the sink says
+// of which kind.
+type kindPlanEventError struct {
+	retryablePlanEventError
+	kind string
+}
+
+func (err *kindPlanEventError) OutputFailureKind() string { return err.kind }
+
+// A Plan's events not written leave the Slot to be tried again, and say the
+// output is away unless it is one topic, or the store of the compatible
+// format's snapshots, that failed: the healthy sibling's events were written.
+func TestASlotSaysTheOutputIsAwayUnlessOneTopicOrTheSnapshotStoreFailed(t *testing.T) {
+	for kind, away := range map[string]bool{
+		observability.OutputFailureAckUnknown: true, observability.OutputFailureSinkNotOpen: true, observability.OutputFailureUnknown: true,
+		observability.OutputFailureBrokerRefused: false, observability.OutputFailureSnapshotStore: false,
+	} {
+		fixture := newPlanIsolationFixture(t, &kindPlanEventError{retryablePlanEventError{errors.New("not written")}, kind})
+		result, err := fixture.coordinator.finalizePrepared(
+			context.Background(), fixture.request, fixture.header, fixture.bindings, fixture.loaded, fixture.evaluated,
+		)
+		if err != nil || result.Completed || result.Result != observability.ResultRetrying || result.OutputAway != away {
+			t.Errorf("%s: finalizePrepared() result=%+v error=%v, want a retrying Slot, the output away %t", kind, result, err, away)
+		}
+	}
+}
+
 // A batch the sink held back for the lease is a Plan that waits: its State
 // is not applied and Progress does not move, like an unknown
 // acknowledgement, but under its own name -- no broker was asked -- and the
@@ -141,8 +168,8 @@ func TestFinalizePreparedKeepsAPlanWhoseOutputWasHeldForTheLeaseWaitingByName(t 
 		context.Background(), fixture.request, fixture.header, fixture.bindings, fixture.loaded, fixture.evaluated,
 	)
 	if err != nil || result.Completed || result.Result != observability.ResultRetrying ||
-		result.ReasonCode != execution.ReasonCode(contract.ReasonOutputLeaseExpiring) {
-		t.Fatalf("finalizePrepared() result=%+v error=%v, want a retrying Slot named %s", result, err, contract.ReasonOutputLeaseExpiring)
+		result.ReasonCode != execution.ReasonCode(contract.ReasonOutputLeaseExpiring) || !result.OutputAway {
+		t.Fatalf("finalizePrepared() result=%+v error=%v, want a retrying Slot named %s, the output away", result, err, contract.ReasonOutputLeaseExpiring)
 	}
 	if result.ReasonCode == execution.ReasonCode(contract.ReasonOutputACKUnknown) {
 		t.Fatal("a batch that was never sent was reported as an unknown acknowledgement")

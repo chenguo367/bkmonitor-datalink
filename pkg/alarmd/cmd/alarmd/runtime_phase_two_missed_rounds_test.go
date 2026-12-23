@@ -43,14 +43,23 @@ type outageUQ struct {
 	server *httptest.Server
 	down   atomic.Bool
 	origin atomic.Int64
-	// refused says which queries are refused while it is up: 400, as the
-	// storage refuses one that reads too many samples.
+	// refused says which queries are refused while it is up, for the samples
+	// they read (sampleLimitAnswer).
 	refused atomic.Pointer[func(outageQuery) bool]
-	values  map[string]func(slot int64) float64
+	// part is what the storage has of a query it answers in part, nil of one
+	// it answers whole: of the value of a host at a Slot, what it says it is,
+	// and whether it says anything.
+	part atomic.Pointer[func(outageQuery) partOfAnswer]
+	// unanswered says which queries are answered 504 while it is up.
+	unanswered atomic.Pointer[func(outageQuery) bool]
+	values     map[string]func(slot int64) float64
 
 	mu    sync.Mutex
 	asked []outageQuery
 }
+
+// partOfAnswer is what an answer in part says of a host's value at a Slot.
+type partOfAnswer func(host string, slot int64, value float64) (float64, bool)
 
 // outageQuery is one query that arrived: the first and last Slot whose
 // minutes it asked for, and whether the service was down.
@@ -86,26 +95,39 @@ func startOutageUQ(t *testing.T, values map[string]func(slot int64) float64) *ou
 		query := outageQuery{first: slotOf(first), last: slotOf((end - 1) / 60 * 60), down: down}
 		uq.asked = append(uq.asked, query)
 		uq.mu.Unlock()
-		if down {
+		if unanswered := uq.unanswered.Load(); down || unanswered != nil && (*unanswered)(query) {
 			writer.WriteHeader(http.StatusGatewayTimeout)
 			return
 		}
 		if refused := uq.refused.Load(); refused != nil && (*refused)(query) {
-			http.Error(writer, `{"error":"the query processes more than the maximum allowed samples"}`, http.StatusBadRequest)
+			http.Error(writer, sampleLimitAnswer, http.StatusBadRequest)
 			return
+		}
+		var part partOfAnswer
+		if of := uq.part.Load(); of != nil {
+			part = (*of)(query)
 		}
 		series := make([]string, 0, len(hosts))
 		for _, host := range hosts {
 			var points []string
 			for minute := first; minute < end; minute += 60 {
-				points = append(points, fmt.Sprintf("[%d,%v]", minute*1000, values[host](slotOf(minute))))
+				value, kept := values[host](slotOf(minute)), true
+				if part != nil {
+					value, kept = part(host, slotOf(minute), value)
+				}
+				if kept {
+					points = append(points, fmt.Sprintf("[%d,%v]", minute*1000, value))
+				}
+			}
+			if len(points) == 0 {
+				continue
 			}
 			series = append(series, `{"name":"_result0","columns":["_time","_result"],"types":["int64","float64"],"group_keys":["host"],"group_values":["`+
 				host+`"],"values":[`+strings.Join(points, ",")+`]}`)
 		}
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = writer.Write([]byte(`{"series":[` + strings.Join(series, ",") +
-			`],"status":null,"trace_id":"outage","is_partial":false,"result_table_id":["system.cpu"]}`))
+			`],"status":null,"trace_id":"outage","is_partial":` + strconv.FormatBool(part != nil) + `,"result_table_id":["system.cpu"]}`))
 	}))
 	t.Cleanup(uq.server.Close)
 	return uq
@@ -207,6 +229,8 @@ type outageRun struct {
 	recovers bool
 	// refused says which queries the service refuses, up.
 	refused func(outageQuery) bool
+	// unanswered says which queries the service does not answer in time, up.
+	unanswered func(outageQuery) bool
 	// ended is shown the worker that ran the last Slot.
 	ended func(holder *workerOfTwo)
 	// refuse is what the sink says of each batch, a Slot's, from the round
@@ -224,6 +248,13 @@ type outageRun struct {
 	// movedOn moves the Query Group once an attempt of that round returned
 	// what it is true for: begun on one worker, it is resumed on the other.
 	movedOn func(execution.SlotExecutionResult, error) bool
+	// movedAt moves the Query Group to the other worker before the minute of
+	// that Slot, and restartedAt restarts the one that holds it.
+	movedAt, restartedAt int64
+	// part is what the storage answers in part (outageUQ.part), and edit
+	// changes a strategy of the case before it is stored.
+	part func(outageQuery) partOfAnswer
+	edit func(id int64, strategy map[string]any)
 }
 
 // notJudgedYet is what the error of an attempt held for a lost round says.
@@ -285,7 +316,12 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 				client.Set(ctx, "alarm-config.strategy_1002", revised, 0)
 			}
 			strategies := map[int64][]byte{
-				1001: sharedGroupStrategy(t, 1001, 1725000000, recovers),
+				1001: sharedGroupStrategy(t, 1001, 1725000000, func(strategy map[string]any) {
+					recovers(strategy)
+					if run.edit != nil {
+						run.edit(1001, strategy)
+					}
+				}),
 				// Fires on what the outage's rounds, and the ones after,
 				// had together; its window is how many rounds are judged
 				// late at most.
@@ -295,6 +331,9 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 					}
 					if run.recovers {
 						strategy["strategy_revision"] = 7
+					}
+					if run.edit != nil {
+						run.edit(1003, strategy)
 					}
 				}),
 			}
@@ -313,6 +352,12 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 	if run.refused != nil {
 		uq.refused.Store(&run.refused)
 	}
+	if run.unanswered != nil {
+		uq.unanswered.Store(&run.unanswered)
+	}
+	if run.part != nil {
+		uq.part.Store(&run.part)
+	}
 	group, holder := fixture.queryGroup, fixture.a
 	workers := []*workerOfTwo{fixture.a, fixture.b}
 	slotAt := func(slot int64) execution.EvaluationTime { return execution.EvaluationTime(fixture.base + slot*60) }
@@ -321,16 +366,39 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 		fixture.reconcile(why, func() bool { return to.holds()[group] && settledRunner(t, to.bundle, group) != nil })
 		holder = to
 	}
-	if run.restarted {
+	if run.restarted || run.restartedAt > 0 {
 		move(fixture.b, "the move before the case")
 	}
 	if ended := fixture.runMinute(holder, group, slotAt(1)); ended != fullEnding {
 		t.Fatalf("Slot 1 ended %q, want FULL_COMPLETED", ended)
 	}
+	restart := func(why string) {
+		if err := fixture.b.bundle.Shutdown(context.Background()); err != nil {
+			t.Fatalf("shutdown of worker-b: %v", err)
+		}
+		fixture.b = fixture.openWorker("worker-b")
+		workers = append(workers, fixture.b)
+		move(fixture.b, why)
+	}
 	minute := int64(0)
 	for slot := outageFirst; slot <= run.end; slot++ {
 		minute = slot
 		uq.down.Store(slot <= run.last)
+		if slot == run.movedAt || slot == run.restartedAt {
+			held := holder
+			if slot == run.movedAt {
+				other := fixture.a
+				if holder == fixture.a {
+					other = fixture.b
+				}
+				move(other, "the move at the case's Slot")
+			} else {
+				restart("the restart at the case's Slot")
+			}
+			holder.events.mu.Lock()
+			holder.events.refuse = held.events.refuse
+			holder.events.mu.Unlock()
+		}
 		if slot == run.last+1 {
 			holder.events.mu.Lock()
 			if run.refuse != nil || run.takes > 0 || run.asked != nil {
@@ -361,12 +429,7 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 			case run.moved:
 				move(fixture.b, "the move in the outage")
 			case run.restarted:
-				if err := fixture.b.bundle.Shutdown(context.Background()); err != nil {
-					t.Fatalf("shutdown of worker-b: %v", err)
-				}
-				fixture.b = fixture.openWorker("worker-b")
-				workers = append(workers, fixture.b)
-				move(fixture.b, "the restart in the outage")
+				restart("the restart in the outage")
 			case run.movedOn != nil:
 				if ended, stopped := fixture.runMinuteUntil(holder, group, slotAt(slot), run.movedOn); !stopped {
 					t.Fatalf("Slot %d ended %q, want an attempt of it to fail as the case has it: the case tests nothing", slot, ended)
@@ -374,7 +437,7 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 				move(fixture.b, "the move of the round begun")
 			}
 		}
-		if ended := fixture.runMinute(holder, group, slotAt(slot)); run.last == 0 && ended != fullEnding {
+		if ended := fixture.runMinute(holder, group, slotAt(slot)); run.last == 0 && run.part == nil && ended != fullEnding {
 			t.Fatalf("Slot %d ended %q without an outage, want FULL_COMPLETED", slot, ended)
 		}
 	}
@@ -398,7 +461,25 @@ func (run outageRun) run(t *testing.T, burst func(int64) float64) ([]string, []o
 			}
 		}
 	}
+	noAlertEndedByAnEarlierRound(t, fixture.base, events)
 	return saidEvents(t, fixture.base, events), uq.queries()
+}
+
+// noAlertEndedByAnEarlierRound holds of events in the order they were written:
+// once an alert is told of a round, no round before it tells the alert's end,
+// which a reader of the events takes for the end of the alert it has open.
+func noAlertEndedByAnEarlierRound(t *testing.T, base int64, events []contract.TriggerEventV1) {
+	t.Helper()
+	open := map[string]int64{}
+	for _, event := range events {
+		alert, slot := fmt.Sprintf("strategy %s series %s", event.PlanRef.StrategyID, event.RecordRef.Dimensions), (event.EvaluationTime-base)/60
+		if last, alerted := open[alert]; alerted && slot < last && event.EventKind == contract.TriggerEventRecovery {
+			t.Errorf("%s: %s of Slot %d was written after the alert of Slot %d", alert, event.EventKind, slot, last)
+		}
+		if event.EventKind == contract.TriggerEventAbnormal {
+			open[alert] = max(open[alert], slot)
+		}
+	}
 }
 
 // A query service down for three rounds in a row puts the Query Group in the
@@ -470,6 +551,52 @@ func TestTheRoundsOfAnOutageAreJudgedOnceByTheRoundThatEndsIt(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The storage takes no query over the range of all the rounds lost, only over
+// one of theirs: refused for the three, they are asked for again as the newest
+// alone, which is judged. The two before it are given up, counted and said why,
+// and the rounds after are judged as ever.
+func TestTheLostRoundsTheStorageRefusesTogetherAreAskedForInFewer(t *testing.T) {
+	const last, end = int64(4), int64(8)
+	burst := abnormalAt(outageFirst, last, last+2)
+	whole, _ := outageRun{end: end}.run(t, burst)
+	want := withoutSlots(whole, map[int64]int{outageFirst: 1})
+	if len(want) == len(whole) {
+		t.Fatalf("no alert at Slot %d without an outage: the case tests nothing:\n%s", outageFirst, strings.Join(whole, "\n"))
+	}
+	var failures []string
+	got, queries := outageRun{last: last, end: end, refused: func(query outageQuery) bool { return query.first != query.last }, ended: func(holder *workerOfTwo) {
+		for outcome, rounds := range map[execution.ReaskOutcome]float64{execution.ReaskAskFailed: 2, execution.ReaskReasked: 1} {
+			if got := counterValue(t, holder.recorder, "alarmd_missed_rounds_total", map[string]string{"outcome": string(outcome)}); got != rounds {
+				t.Errorf("%v lost rounds are counted %s, want %v", got, outcome, rounds)
+			}
+		}
+		for _, observation := range holder.observed() {
+			if read := observation.MissedRoundsRead; read != nil {
+				failures = append(failures, fmt.Sprintf("%v %s", read.Outcomes, read.Failure))
+			}
+		}
+	}}.run(t, burst)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the events after the outage:\n%s\nwant those without one, less Slot %d's:\n%s", strings.Join(got, "\n"), outageFirst, strings.Join(want, "\n"))
+	}
+	if !reflect.DeepEqual(failures, []string{"[reasked:1 ask_failed:2] sample_limit"}) {
+		t.Errorf("the read of the lost rounds says %q", failures)
+	}
+	together := 0
+	for index, query := range queries {
+		if query.first == query.last {
+			continue
+		}
+		together++
+		if next := queries[index+1]; next.first != query.last || next.last != query.last {
+			t.Errorf("refused for the Slots %d to %d, the service is asked for %d to %d next, want the newest alone", query.first, query.last, next.first, next.last)
+		}
+	}
+	if together != 1 {
+		t.Errorf("%d queries of more than one Slot, want the one refused; %+v", together, queries)
 	}
 }
 
@@ -597,6 +724,9 @@ func TestTheLostRoundsWaitForTheirEventsToBeWritten(t *testing.T) {
 			// What it waits for is the sink, as when its own events are.
 			if step := worker.SlotStepOf(err); step != execution.SlotNotCommittedOutputFailed {
 				t.Errorf("the held round failed in the step %q, want %q", step, execution.SlotNotCommittedOutputFailed)
+			}
+			if !execution.OutputAway(err) {
+				t.Errorf("the held round does not say the output is away: %v", err)
 			}
 			return true
 		}

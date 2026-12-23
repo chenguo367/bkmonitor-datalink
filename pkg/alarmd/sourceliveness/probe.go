@@ -81,7 +81,7 @@ const (
 	// status is not an empty source.
 	ReasonStatus Reason = "status"
 	// ReasonPartial: some of the routes failed (QUERY_TS_PARTIAL, or the
-	// storage's is_partial).
+	// storage's is_partial), and those that answered had no data.
 	ReasonPartial Reason = "partial"
 	// ReasonTimeout: no answer in time: the probe ran out of its own bound,
 	// or had not come back when the round asked. The probe runs beside the
@@ -355,10 +355,13 @@ type Answer struct {
 	Points int
 }
 
-// Classify is a probe's verdict on its answer. A status, a partial answer, a
-// failure or a timeout is unknown, whatever came with it; data is alive; an
-// empty answer without a status is unknown too in this version
-// (empty_without_status).
+// Classify is a probe's verdict on its answer. A status, a failure or a timeout
+// is unknown, whatever came with it; data is alive; an empty answer without a
+// status is unknown too in this version (empty_without_status).
+//
+// Data in a partial answer is alive too: the source has data, which is all the
+// probe asks. A storage that never answers whole would otherwise never let an
+// alert end.
 func Classify(answer Answer) Verdict {
 	switch {
 	case answer.Timeout:
@@ -366,6 +369,9 @@ func Classify(answer Answer) Verdict {
 	case answer.Err != nil:
 		return Verdict{Result: ResultUnknown, Reason: ReasonError}
 	case answer.Partial || strings.HasSuffix(answer.Status, "_PARTIAL"):
+		if answer.Points > 0 {
+			return Verdict{Result: ResultAlive}
+		}
 		return Verdict{Result: ResultUnknown, Reason: ReasonPartial}
 	case answer.Status != "":
 		return Verdict{Result: ResultUnknown, Reason: ReasonStatus}

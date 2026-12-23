@@ -69,7 +69,7 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		return rangeConflict(execution.ConflictSlotInFlight), nil
 	}
 	if current.UnfinishedRange == nil && current.NextSlot >= p.Next {
-		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, AlreadyCommitted: true, MissedFrom: current.Missed.Start()}, nil
+		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, AlreadyCommitted: true}, nil
 	}
 	switch {
 	case current.NextSlot != p.First.Contract.Slot.EvaluationTime:
@@ -122,7 +122,7 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		current.NextSlot, current.LastCompletionKind = p.Next, gap.Kind
 		current.CurrentOrRecentGap, current.UnfinishedRange = gap, nil
 		current.Missed, current.LastReask = held.missed.Joined(uint64(p.Count)), held.last
-		if held.missed == nil && request.QueryFailed {
+		if held.missed == nil && request.AskAgain {
 			current.Missed = &execution.MissedRounds{From: p.First.Contract.Slot.EvaluationTime, Rounds: uint64(p.Count)}
 		}
 	} else {
@@ -157,7 +157,7 @@ func (store *Store) changeRangeOn(ctx context.Context, request execution.Expired
 		if !remembered && roundsBefore(ctx, store.options.Slots, current, p) && store.options.MissedRecordLost != nil {
 			store.options.MissedRecordLost()
 		}
-		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted, MissedFrom: current.Missed.Start()}, nil
+		return execution.ExpiredRangeResult{Status: execution.ProgressCommitted}, nil
 	case ownership.FencedCASConflict:
 		return rangeConflict(execution.SkipRefusalCASConflict), nil
 	case ownership.FencedCASStaleOwner:

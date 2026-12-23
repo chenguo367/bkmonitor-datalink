@@ -24,8 +24,8 @@ const (
 	RealtimeDecodeHoldMost  = 4 * time.Hour
 )
 
-// RealtimeDecodeHoldAfter is how long a topic has failed to decode before a report of it by a worker that judges its
-// periods on the query service meanwhile holds it (016 B17): a hold rewrites the topic's Query Groups, and rewrites
+// RealtimeDecodeHoldAfter is how long a topic has failed to decode before a worker's report of it holds it (016 B17):
+// its periods are judged on the query service meanwhile, and a hold rewrites the topic's Query Groups, and rewrites
 // them again as it ends, which a few bad messages are not worth.
 const RealtimeDecodeHoldAfter = 10 * time.Minute
 

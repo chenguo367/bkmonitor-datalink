@@ -36,7 +36,9 @@ func ReaskRounds(window uint32) int {
 // are asked for (MissedRoundReader).
 type Reask struct {
 	// First and Last are the earliest and the latest missed round, and Total
-	// how many there are: Rounds and GivenUp add up to it.
+	// how many there are: Rounds and GivenUp add up to it. Last is First when
+	// the latest is not known: none of them is of the Segment the round runs
+	// in, or they could not be planned (NotPlanned).
 	First, Last EvaluationTime
 	Total       uint64
 	// Rounds is the ones to ask for, oldest first, each a supplement of

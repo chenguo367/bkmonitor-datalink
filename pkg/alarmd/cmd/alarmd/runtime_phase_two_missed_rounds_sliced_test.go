@@ -60,12 +60,14 @@ const (
 
 // runSlicedOutage runs the Slots 0 to end of a Query Group read in slices,
 // one series of ten over its threshold throughout, the service down for the
-// Slots first to last.
+// Slots first to last - or, with inPart, answering the first slice read for them
+// in part, with nothing in it, and, with othersDown, only that one. Up, it refuses the queries of more than
+// atOnce Slots for the samples they read, none for zero.
 //
 // It is evaluated every minute, and every ten under the race detector: whether
 // the lost rounds fit in what is left of a round is told by what its slices
 // took, which there is more than a minute leaves.
-func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
+func runSlicedOutage(t *testing.T, first, last, end, atOnce int64, inPart, othersDown bool) slicedOutage {
 	t.Helper()
 	period := int64(60)
 	if racedetector.Enabled {
@@ -97,6 +99,7 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	var run slicedOutage
 	var ended = map[int64]string{}
 	var down atomic.Bool
+	firstSlice, newest := "", int64(-1)
 	// The slices are cut by the last character of a series' name: the ones
 	// over the threshold end in each.
 	answers := windowMeasureAnswers{series: slicedOutageSeries, step: period, value: func(index int, at int64) string { return windowMeasureValue(index/10, at) }}
@@ -115,17 +118,45 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 		slotOf := func(point int64) int64 { return (point + period - base) / period }
 		asked := outageQuery{first: slotOf((start + period - 1) / period * period),
 			last: slotOf((askedWindowEnd(until, false) - 1) / period * period), down: down.Load()}
-		if asked.first != asked.last {
-			mu.Lock()
+		// A slice is known by its query less the time it asks for.
+		var shape map[string]any
+		_ = json.Unmarshal(body, &shape)
+		delete(shape, "start_time")
+		delete(shape, "end_time")
+		slice, _ := json.Marshal(shape)
+		mu.Lock()
+		if newest = max(newest, asked.last); asked.first != asked.last || inPart && asked.last < newest {
 			run.late = append(run.late, asked)
-			mu.Unlock()
 		}
+		short := inPart && newest >= first && newest <= last
+		if short && firstSlice == "" {
+			firstSlice = string(slice)
+		}
+		part := short && string(slice) == firstSlice
+		asked.down = asked.down || short && !part && othersDown
+		mu.Unlock()
 		if asked.down {
 			writer.WriteHeader(http.StatusGatewayTimeout)
 			return
 		}
+		if atOnce > 0 && asked.last-asked.first >= atOnce {
+			http.Error(writer, sampleLimitAnswer, http.StatusBadRequest)
+			return
+		}
 		request.Body = io.NopCloser(bytes.NewReader(body))
-		answers.ServeHTTP(writer, request)
+		if !part {
+			answers.ServeHTTP(writer, request)
+			return
+		}
+		nothing, held := answers, httptest.NewRecorder()
+		nothing.series, nothing.format = 0, windowMeasureUQFormatJSON
+		nothing.ServeHTTP(held, request)
+		whole := held.Body.String()
+		if strings.Count(whole, `"is_partial":false`) != 1 {
+			t.Errorf("the answer does not say once that it is whole")
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(writer, strings.Replace(whole, `"is_partial":false`, `"is_partial":true`, 1))
 	}))
 	defer server.Close()
 
@@ -183,7 +214,7 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 		return ended[slot]
 	}
 	for slot := int64(0); slot <= end; slot++ {
-		down.Store(slot >= first && slot <= last)
+		down.Store(!inPart && slot >= first && slot <= last)
 		runner := settledRunner(t, bundle, groups[0])
 		at, next := firstRoundAtMillis(cfg, groups[0], base+slot*period, period), firstRoundAtMillis(cfg, groups[0], base+(slot+1)*period, period)
 		for at = max(at, clock.Load()); at < next; at = max(clock.Load()+1000, runner.NextReadyAt().UnixMilli()+1) {
@@ -213,17 +244,11 @@ func runSlicedOutage(t *testing.T, first, last, end int64) slicedOutage {
 	return run
 }
 
-// A Query Group read in slices asks for the rounds an outage lost slice by
-// slice, and judges them before the round in each: its alerts are those
-// without an outage, each once, the lost rounds' own among them.
-func TestTheRoundsOfAnOutageAreJudgedOnceInSlices(t *testing.T) {
-	// Two rounds lost: a third would put the Query Group in the cooldown,
-	// and the round that ends it be a probe.
-	const first, last, end = int64(5), int64(6), int64(8)
-	// Five points of five over the threshold alert: the series over it from
-	// Slot 0 on do at every Slot from the fifth.
-	const alerting, eachSlot = int64(4), slicedOutageSeries / 10
-	run := runSlicedOutage(t, first, last, end)
+// alertedOnce holds the run to have been read in slices, and its alerts to be
+// one of each of the eachSlot series over the threshold at every Slot from
+// alerting to end.
+func (run slicedOutage) alertedOnce(t *testing.T, alerting, end int64, eachSlot int) {
+	t.Helper()
 	if run.slices < 2 {
 		t.Fatalf("the Query Group was read in %d slices: the case tests nothing", run.slices)
 	}
@@ -242,6 +267,41 @@ func TestTheRoundsOfAnOutageAreJudgedOnceInSlices(t *testing.T) {
 	if !reflect.DeepEqual(written, want) {
 		t.Errorf("the series alerted for, by Slot, are %v; want %v", written, want)
 	}
+}
+
+// A Query Group one slice of which is answered in part, with nothing in it, the
+// others whole or not at all: what was not judged in the round is judged in the
+// one after, which asks for it again. Each alert is written once.
+func TestASliceAnsweredInPartIsAskedForAgain(t *testing.T) {
+	const part, end = int64(5), int64(8)
+	for name, othersDown := range map[string]bool{"the others whole": false, "the others not answered": true} {
+		t.Run(name, func(t *testing.T) {
+			run := runSlicedOutage(t, part, part, end, 0, true, othersDown)
+			run.alertedOnce(t, 4, end, slicedOutageSeries/10)
+			if len(run.late) == 0 {
+				t.Error("no slice asked for the round again")
+			}
+			for _, query := range run.late {
+				if query.first != part || query.last != part {
+					t.Errorf("a query for the Slots %d to %d, want only the round answered in part asked for again", query.first, query.last)
+				}
+			}
+		})
+	}
+}
+
+// A Query Group read in slices asks for the rounds an outage lost slice by
+// slice, and judges them before the round in each: its alerts are those
+// without an outage, each once, the lost rounds' own among them.
+func TestTheRoundsOfAnOutageAreJudgedOnceInSlices(t *testing.T) {
+	// Two rounds lost: a third would put the Query Group in the cooldown,
+	// and the round that ends it be a probe.
+	const first, last, end = int64(5), int64(6), int64(8)
+	// Five points of five over the threshold alert: the series over it from
+	// Slot 0 on do at every Slot from the fifth.
+	const alerting, eachSlot = int64(4), slicedOutageSeries / 10
+	run := runSlicedOutage(t, first, last, end, 0, false, false)
+	run.alertedOnce(t, alerting, end, eachSlot)
 	for _, query := range run.late {
 		if query.down || query.first != first || query.last != last {
 			t.Errorf("a query for the Slots %d to %d, service down %t, want the lost rounds', once it answers", query.first, query.last, query.down)
@@ -256,5 +316,42 @@ func TestTheRoundsOfAnOutageAreJudgedOnceInSlices(t *testing.T) {
 	if len(run.late) < 2 || reasked != len(run.late) || len(run.reads) != len(run.late) {
 		t.Errorf("%d queries for the lost rounds, %d missed reads, %d of them judged every one: want one a slice, all judged; %+v",
 			len(run.late), len(run.reads), reasked, run.reads)
+	}
+}
+
+// The storage refuses the two lost rounds of a slice together, and takes the
+// newest alone. What the first slice was refused the others are not asked again
+// for: each asks for the newest at once, and says why the other is given up.
+func TestTheLostRoundsRefusedInOneSliceAreAskedForInFewerInTheOthers(t *testing.T) {
+	const first, last, end = int64(5), int64(6), int64(11)
+	run := runSlicedOutage(t, first, last, end, 1, false, false)
+	if run.slices < 2 {
+		t.Fatalf("the Query Group was read in %d slices: the case tests nothing", run.slices)
+	}
+	if len(run.late) != 1 || run.late[0].first != first || run.late[0].last != last {
+		t.Errorf("queries of more than one Slot: %+v, want one, of the first slice", run.late)
+	}
+	want := []string{fmt.Sprintf("%s:1", execution.ReaskReasked), fmt.Sprintf("%s:1", execution.ReaskAskFailed)}
+	for _, read := range run.reads {
+		if !reflect.DeepEqual(read.Outcomes, want) || read.Failure != "sample_limit" {
+			t.Errorf("a slice's lost rounds came to %v, failure %q, want %v for sample_limit", read.Outcomes, read.Failure, want)
+		}
+	}
+	if len(run.reads) != run.slices {
+		t.Errorf("%d reads of the lost rounds, want one of each of %d slices", len(run.reads), run.slices)
+	}
+	// Five points of five over the threshold alert. Slot 5 was not judged:
+	// the five from the one after it on do again, the last lost round's the
+	// first of them.
+	written := map[string]int{}
+	for alert, count := range run.alerts {
+		written[alert[0]] += count
+	}
+	alerts := map[string]int{}
+	for _, slot := range []int64{first - 1, last + 4, end} {
+		alerts[fmt.Sprintf("%d %s", slot, contract.TriggerEventAbnormal)] = slicedOutageSeries / 10
+	}
+	if !reflect.DeepEqual(written, alerts) {
+		t.Errorf("the series alerted for, by Slot, are %v; want %v", written, alerts)
 	}
 }

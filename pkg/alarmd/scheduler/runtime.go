@@ -620,6 +620,17 @@ type Runner struct {
 	flights    *FlightCoordinator
 	now        func() time.Time
 	attempt    *recoveryAttempt
+	// outputAwaySince is the first Slot whose events could not be written for
+	// the output being away, zero once one completed by its query.
+	outputAwaySince execution.FrozenExecutionContractRef
+	// completedHere is whether a Slot completed by its query under this
+	// Runner: until one did, whether the output was away before it is not
+	// known here.
+	completedHere bool
+	// heldUntil is when the last Slot with an attempt that asks for it again
+	// (recoveryAttempt.askAgain) was done with, zero for none: the Slots due
+	// by then waited behind it (asksAgain).
+	heldUntil time.Time
 	// shareRefusal counts the deterministic share refusals of the Slot this
 	// Runner is retrying (share_refusal.go): in memory, beside attempt.
 	shareRefusal   *shareRefusalState
@@ -1154,8 +1165,9 @@ func (runner *Runner) runOneTracked(
 		// expired replay or range is finalized query-free by its own rule.
 		ShareExceeded:     runner.shareExceeded(slot) && slot.Recovery.Disposition != ReplayExpired && slot.ExpiredRange == nil,
 		QueryCooldownHeld: runner.queryCooldownHolds(), QueryCooldownProbe: runner.queryCooldownProbes(),
-		QueryFailed: runner.attempt != nil && runner.attempt.contract == slot.Contract && runner.attempt.queryFailed,
-		Operation:   operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
+		AskAgain:        runner.asksAgain(slot),
+		OutputMayBeAway: !runner.completedHere || runner.outputAwaySince != (execution.FrozenExecutionContractRef{}),
+		Operation:       operation, AttemptNo: runner.attemptNo(slot), OwnerFence: fence, ExpectedNextSlot: slot.ExpectedNextSlot,
 		ContentScope: slot.Dispatch.ContentScope, SegmentSkip: slot.Dispatch.SegmentSkip, SegmentSkipNoData: slot.Dispatch.SegmentSkipNoData,
 		SourcesConsumed: slot.SourcesConsumed,
 	}

@@ -34,12 +34,25 @@ func TestARefusedHighestsSentenceSaysHowItIsReadInParts(t *testing.T) {
 		"its history":      {Of: 11, ReadAt: &at, TookSeconds: 14},
 	})
 	for index, want := range []string{
-		"从下一轮起把它拆成 11 份读，读到就自动恢复检测", "从下一轮起把它拆成 21 份读，读到就自动恢复检测",
+		"从下一轮起把它拆成 11 份读，读到就自动恢复检测", "拆成 21 份读，上一轮有一份（channel ^.*[3]$）没读到，下一轮接着读",
 		"拆成 40 份读，其中一份（channel ^.*[3][3]$）仍然超过上限，不能再拆，没有在检测", "单次查询样本上限是否设得过低", "单次查询样本上限是否设得过低",
 	} {
 		sentence, facts, given := factSentence(CheckPlanUnevaluable, rows[index], at)
 		if !given || !strings.HasSuffix(sentence, want) || facts.QueryParts != rows[index].QueryParts {
 			t.Errorf("%s: %q, %+v; want it to end %q", rows[index].QueryGroup, sentence, facts, want)
+		}
+	}
+	waited := []Anomaly{{QueryGroup: "waited out twice"}, {QueryGroup: "a part not read"}, {QueryGroup: "read since"}, {QueryGroup: "not in parts"}}
+	AttachQueryParts(waited, map[string]QueryPartsFacts{
+		"waited out twice": {Of: 11},
+		"a part not read":  {Of: 21, ReadAt: &at, NotRead: "channel ^.*[3]$"},
+		"read since":       {Of: 11, ReadAt: &at},
+	})
+	for index, want := range []string{"先不用改策略：alarmd 从下一轮起把它拆成 11 份读，读到就自动恢复检测",
+		"拆成 21 份读，上一轮有一份（channel ^.*[3]$）没读到，下一轮接着读", "", ""} {
+		sentence, facts, given := factSentence(CheckBackendNotAnswering, waited[index], at)
+		if given != (want != "") || !strings.HasSuffix(sentence, want) || given && facts.QueryParts != waited[index].QueryParts {
+			t.Errorf("%s: %q, %+v; want it to end %q", waited[index].QueryGroup, sentence, facts, want)
 		}
 	}
 	if rows[4].QueryParts != nil {

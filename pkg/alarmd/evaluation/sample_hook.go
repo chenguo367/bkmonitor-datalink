@@ -46,7 +46,7 @@ func (e *Evaluator) reserveSeriesSample(ctx context.Context, header execution.In
 					l.InputCompletion = "UNAVAILABLE"
 					break
 				}
-				if binding.Completeness != execution.CompletenessFull {
+				if binding.ShortOfWhole() {
 					l.InputCompletion = "PARTIAL"
 				}
 			}

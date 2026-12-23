@@ -79,6 +79,10 @@ type MissedReadRequest struct {
 	Slice InputSlice
 	// Rounds is the missed rounds, oldest first.
 	Rounds []FrozenExecutionContractRef
+	// AtMost is how many of them, the newest, are asked for: the storage
+	// refused the query of another slice for more (MissedRead.AtMost). Zero
+	// for all.
+	AtMost int
 	// PrimaryMillis is how long the round's own primary query took,
 	// AnsweredMillis how long the slowest of its queries answered did, and
 	// PrimarySeries and AnsweredSeries the most series its primary and one of
@@ -124,8 +128,13 @@ type MissedRead struct {
 	Took    time.Duration
 	// Failure is what a query failed for, empty when none did, and TraceID
 	// the trace a query was sent under, for the provider's own record of it.
+	// Rounds not asked for (MissedReadRequest.AtMost) have what failed for
+	// them in the other slice.
 	Failure string
 	TraceID string
+	// AtMost is half the fewest rounds the storage refused the primary's query
+	// for, for the samples it reads, and one at least; zero for none refused.
+	AtMost int
 	// LeftOut is why an input other than the primary was not asked for or not
 	// kept, for some round or for all: one of the MissedInput words, or of
 	// the outcomes of rounds no one query is sent for; empty for none.

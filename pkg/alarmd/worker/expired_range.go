@@ -10,22 +10,14 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/observability"
 )
 
-type rangeCommittedKey struct{}
-
-// rangeCommitted is what the commit of an expired range leaves for its line:
-// how many Slots it committed, none when an attempt before had, and the first
-// of the missed rounds the record then holds.
-type rangeCommitted struct {
-	slots      uint32
-	missedFrom execution.EvaluationTime
-}
+type rangeCommittedCountKey struct{}
 
 func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Context, request execution.SlotExecutionRequest) (result execution.SlotExecutionResult, err error) {
-	var committed rangeCommitted
+	var committed uint32
 	// The finalization's cause, once built, for the range's line: the
 	// commit writes no completion line that would carry it.
 	var cause execution.CompletionCause
-	ctx = context.WithValue(ctx, rangeCommittedKey{}, &committed)
+	ctx = context.WithValue(ctx, rangeCommittedCountKey{}, &committed)
 	defer func() {
 		outcome := "retrying"
 		if err != nil {
@@ -38,8 +30,8 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 		func() {
 			defer func() { _ = recover() }()
 			p := request.ExpiredRange
-			coordinator.ports.Observer.Observe(ctx, observability.Observation{Component: observability.ComponentScheduler, Stage: observability.StageExpiredRangeReturned, Result: observability.ResultSuccess, ProgressMissedFrom: int64(committed.missedFrom), ExpiredRange: &observability.ExpiredRangeFacts{
-				Result: outcome, CommittedSlots: committed.slots, ReasonCode: observability.ReasonCode(p.CompletionReason()),
+			coordinator.ports.Observer.Observe(ctx, observability.Observation{Component: observability.ComponentScheduler, Stage: observability.StageExpiredRangeReturned, Result: observability.ResultSuccess, ExpiredRange: &observability.ExpiredRangeFacts{
+				Result: outcome, CommittedSlots: committed, ReasonCode: observability.ReasonCode(p.CompletionReason()),
 				FirstSlot: int64(p.First.Contract.Slot.EvaluationTime), LastSlot: int64(p.Last.Contract.Slot.EvaluationTime), Slots: p.Count,
 				Kind: string(p.CompletionKind()), Cause: string(cause), Strategies: rangeStrategies(p.First.DuePlanTargets)}})
 		}()
@@ -91,7 +83,7 @@ func (coordinator *SlotExecutionCoordinator) executeExpiredRange(ctx context.Con
 
 func expiredRangeRequest(request execution.SlotExecutionRequest) execution.ExpiredRangeRequest {
 	return execution.ExpiredRangeRequest{OwnerFence: request.OwnerFence, Projection: *request.ExpiredRange,
-		ContentScope: request.ContentScope, QueryFailed: request.QueryFailed}
+		ContentScope: request.ContentScope, AskAgain: request.AskAgain}
 }
 
 // rangeStrategies is the strategies of a range's due Plans, once each, in
@@ -131,8 +123,8 @@ func (coordinator *SlotExecutionCoordinator) commitExpiredRange(ctx context.Cont
 	}
 	completed := expiredRangeCompletedFor(request)
 	if !result.AlreadyCommitted {
-		if committed, ok := ctx.Value(rangeCommittedKey{}).(*rangeCommitted); ok {
-			*committed = rangeCommitted{slots: request.ExpiredRange.Count, missedFrom: result.MissedFrom}
+		if count, ok := ctx.Value(rangeCommittedCountKey{}).(*uint32); ok {
+			*count = request.ExpiredRange.Count
 		}
 		completed.QueryFreeCause = queryFreeCause(attribution.Cause)
 		completed.CompletionCause = attribution.SlotCause()

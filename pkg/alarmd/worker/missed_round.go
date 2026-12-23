@@ -64,7 +64,9 @@ func roundFailureFrom(ctx context.Context) *roundFailure {
 func noteRoundFailure(ctx context.Context, query queryAvailabilityEvidence) {
 	if failure := roundFailureFrom(ctx); failure != nil {
 		failure.missed, failure.partJudged = query.roundMissed(), query.primaryDelivered || query.primaryNotUnavailable
-		failure.short, failure.unanswered = query.short, query.unanswered
+		// One answered in part is one answered short: judged on what came, and
+		// asked for again by the round after it for what did not.
+		failure.short, failure.unanswered = query.short || query.inPart, query.unanswered
 		if query.unanswered {
 			// Judged on what it was delivered, and on nothing where that was none.
 			failure.missed, failure.partJudged = true, query.primaryDelivered
@@ -83,7 +85,7 @@ func missedRoundsMove(ctx context.Context, request execution.SlotExecutionReques
 	switch {
 	case completion.Primary == nil:
 		evidence := completion.Evidence
-		move.Transient, move.PartJudged = request.QueryFailed, evidence != nil && evidence.Kind != execution.EvidenceNoneFound
+		move.Transient, move.PartJudged = request.AskAgain, evidence != nil && evidence.Kind != execution.EvidenceNoneFound
 	case failure != nil:
 		move.Transient, move.PartJudged = failure.missed, failure.partJudged
 		move.Short, move.Unanswered = failure.short && !failure.unanswered, failure.unanswered
@@ -121,16 +123,25 @@ func accountMissedRounds(move *execution.MissedRoundsMove, request execution.Slo
 	if reask.NotPlanned != "" {
 		counts[execution.ReaskPlanFailed] += reask.Total
 	}
-	without := uint64(0)
-	for index := range reask.Rounds {
+	without, last := uint64(0), max(reask.Last, reask.First)
+	for index, missed := range reask.Rounds {
 		outcome := failure.outcomeOf(index)
+		if move.Short && index == len(reask.Rounds)-1 && !judgedLate(outcome) {
+			// Asked for once more, and accounted for then.
+			move.ShortBefore = missed.Contract.Slot.EvaluationTime
+			last = reask.GivenUpLast
+			if index > 0 {
+				last = reask.Rounds[index-1].Contract.Slot.EvaluationTime
+			}
+			continue
+		}
 		if outcome == reaskedWithoutInput {
 			outcome = execution.ReaskReasked
 			without++
 		}
 		counts[outcome]++
 	}
-	if move.Summary = execution.NewReaskSummary(reask.First, max(reask.Last, reask.First), counts); move.Summary != nil {
+	if move.Summary = execution.NewReaskSummary(reask.First, max(last, reask.First), counts); move.Summary != nil {
 		move.Summary.WithoutInput, move.Summary.LateMillis = without, failure.lateMillis()
 	}
 }

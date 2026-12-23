@@ -11,7 +11,6 @@ package fleet
 
 import (
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -60,6 +59,14 @@ type StrategyViewActual struct {
 	// first paused first; Coverage how many instances the computation read.
 	QueryPauseObjects []QueryPauseObject `json:"query_pause_objects,omitempty"`
 	Coverage          InstanceCoverage   `json:"coverage"`
+	// MissedRounds is the rounds its objects missed as their query failed, the
+	// objects they are the same of counted together (strategyMissedRoundsOf);
+	// MissedRoundsObjects how many objects missed any, more than those listed
+	// when the list was cut; MissedRoundsUnread that some object's record was
+	// not read, and what it missed is not among them.
+	MissedRounds        []StrategyMissedRounds `json:"missed_rounds,omitempty"`
+	MissedRoundsObjects int                    `json:"missed_rounds_objects,omitempty"`
+	MissedRoundsUnread  bool                   `json:"missed_rounds_unread,omitempty"`
 }
 
 // boardViewFacts is what the drawer reads of a strategy beyond its row.
@@ -530,56 +537,18 @@ type ActualDetection struct {
 	// RealtimeByQuery is why its realtime objects are judged on the query
 	// service at present, the longest first; absent with none.
 	RealtimeByQuery []RealtimeByQuery `json:"realtime_by_query,omitempty"`
-}
-
-// RealtimeByQuery is realtime objects of a strategy judged on the query
-// service for one reason their channel is not read: Reason in words in Word,
-// how many, and since when the first of them has been.
-type RealtimeByQuery struct {
-	Reason  string    `json:"reason"`
-	Word    string    `json:"word"`
-	Objects int       `json:"objects"`
-	Since   time.Time `json:"since"`
-}
-
-// realtimeByQueryOf groups the standing's Plans judged off their channels by
-// why, each Query Group once.
-func realtimeByQueryOf(standing *StrategyStanding) []RealtimeByQuery {
-	if standing == nil {
-		return nil
-	}
-	byReason, counted := map[string]*RealtimeByQuery{}, map[string]bool{}
-	for _, plan := range standing.Plans {
-		off := plan.RealtimeOffChannel
-		if off == nil || off.Unknown || counted[plan.QueryGroup] {
-			continue
-		}
-		counted[plan.QueryGroup] = true
-		since := time.Unix(off.SinceUnix, 0).UTC()
-		group := byReason[off.Reason]
-		if group == nil {
-			group = &RealtimeByQuery{Reason: off.Reason, Word: "实时项这会儿改用查询判：" + RealtimeOffChannelWord(off.Reason), Since: since}
-			byReason[off.Reason] = group
-		}
-		group.Objects++
-		if since.Before(group.Since) {
-			group.Since = since
-		}
-	}
-	groups := make([]RealtimeByQuery, 0, len(byReason))
-	for _, group := range byReason {
-		groups = append(groups, *group)
-	}
-	sort.Slice(groups, func(left, right int) bool {
-		if !groups[left].Since.Equal(groups[right].Since) {
-			return groups[left].Since.Before(groups[right].Since)
-		}
-		return groups[left].Reason < groups[right].Reason
-	})
-	if len(groups) == 0 {
-		return nil
-	}
-	return groups
+	// RealtimePolled is why its realtime items are read polled rather than
+	// from their topics, each reason once in the order the round gave them,
+	// whatever check decides the strategy's line; absent with none.
+	RealtimePolled []RealtimePolled `json:"realtime_polled,omitempty"`
+	// MissedRounds is the rounds its objects missed as their query failed, the
+	// objects they are the same of counted together (strategyMissedRoundsOf);
+	// MissedRoundsObjects how many objects missed any, more than those listed
+	// when the list was cut; MissedRoundsUnread that some object's record was
+	// not read, and what it missed is not among them.
+	MissedRounds        []StrategyMissedRounds `json:"missed_rounds,omitempty"`
+	MissedRoundsObjects int                    `json:"missed_rounds_objects,omitempty"`
+	MissedRoundsUnread  bool                   `json:"missed_rounds_unread,omitempty"`
 }
 
 // StrategyView is the drawer: conclusion, what it should detect, what it
@@ -607,6 +576,7 @@ func ComposeStrategyView(actual StrategyViewActual, standing *StrategyStanding) 
 		Expected: ExpectedOf(standing),
 		Actual: ActualDetection{Punctuality: actual.Row.Punctuality, PunctualityWord: PunctualityWords[actual.Row.Punctuality],
 			Objects: actual.Objects, LateWaits: actual.LateWaits, QueryPauseObjects: actual.QueryPauseObjects,
-			RealtimeByQuery: realtimeByQueryOf(standing)},
+			RealtimeByQuery: realtimeByQueryOf(standing), RealtimePolled: realtimePolledOf(standing),
+			MissedRounds: actual.MissedRounds, MissedRoundsObjects: actual.MissedRoundsObjects, MissedRoundsUnread: actual.MissedRoundsUnread},
 		StoreOutages: actual.StoreOutages, Check: actual.Check, KBAnchor: actual.Row.KBAnchor, Coverage: actual.Coverage}
 }

@@ -1061,10 +1061,8 @@ type Tracker struct {
 	mu     sync.Mutex
 	groups map[string]*queryGroupState
 	// outputWrittenAt is when the broker last acknowledged a write of each
-	// wire format, any object's; outputLost the events lost to an output that
-	// could not be written, by cause (output_unwritten.go).
+	// wire format, any object's (output_unwritten.go).
 	outputWrittenAt map[string]time.Time
-	outputLost      map[string]uint64
 	// publishesStandard is PublishesStandard's.
 	publishesStandard atomic.Bool
 	// rejections are the latest refusal of each Query Group with the words
@@ -1131,7 +1129,6 @@ func NewTracker(next observability.Observer, replica string, now func() time.Tim
 		startedAt:            now(),
 		groups:               make(map[string]*queryGroupState),
 		outputWrittenAt:      make(map[string]time.Time),
-		outputLost:           make(map[string]uint64),
 		rejections:           make(map[string]KeptRejection),
 	}
 }
@@ -1425,9 +1422,9 @@ func (tracker *Tracker) Observe(ctx context.Context, observation observability.O
 		state.noteShareRefusedUsage(shareSkip.Share, shareSkip.LastSlot, at)
 		return
 	}
-	tracker.noteUnwrittenRound(state, observation, trace.EvaluationTime)
+	state.noteUnwrittenRound(observation, at)
 	if outputACKed {
-		tracker.noteOutputWritten(state, observation, trace, at)
+		tracker.noteOutputWritten(state, observation, at)
 	}
 	// The round's events went to the sink: for an object whose own failure
 	// was the client refusing to send, this is the failed stage passing.

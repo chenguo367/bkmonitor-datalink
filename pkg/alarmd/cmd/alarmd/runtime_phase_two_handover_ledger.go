@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	accessuq "github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/access/uq"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/activecopy"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/execution"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/alarmd/lookback"
@@ -29,7 +30,9 @@ import (
 // Query Group's lookback, its Slots on their reread ladder and its
 // series_late state (lookback.Handover) - without it each of those Slots'
 // late series is never supplemented, and the Query Group read directed again
-// only once a plan or its own samples say so.
+// only once a plan or its own samples say so. And the parts its queries are read
+// in (access/uq.PartsHandover), which the next owner would else learn by a
+// round refused or two waited out.
 //
 // It also carries the recovery gate's record of the open alerts
 // (activecopy.Own), on a deployment without the link, which is kept in Redis
@@ -77,6 +80,8 @@ type handoverLedgerValue struct {
 	// there takes none from here.
 	OwnKept  bool               `json:"own_kept,omitempty"`
 	Lookback *lookback.Handover `json:"lookback,omitempty"`
+	// QueryParts is none where no query of the Query Group is read in parts.
+	QueryParts []accessuq.PartsHandover `json:"query_parts,omitempty"`
 }
 
 type productionHandoverLedger struct {
@@ -85,10 +90,12 @@ type productionHandoverLedger struct {
 	// copy; lookback the late-data lookback, nil where none runs.
 	own      *activecopy.Own
 	lookback *lookback.Engine
-	now      func() time.Time
-	record   func(result string, exported, imported int)
-	mu       sync.Mutex
-	groups   map[execution.QueryGroupIdentity]*handoverLedgerGroup
+	// parts is the client that reads the Query Groups' queries.
+	parts  *accessuq.Client
+	now    func() time.Time
+	record func(result string, exported, imported int)
+	mu     sync.Mutex
+	groups map[execution.QueryGroupIdentity]*handoverLedgerGroup
 	// pending is each Query Group's lookback as it was forgotten on its way
 	// out (holdLookback), until its ledger is written.
 	pending map[execution.QueryGroupIdentity]*lookback.Handover
@@ -254,6 +261,7 @@ func (ledger *productionHandoverLedger) take(qg execution.QueryGroupIdentity, ep
 		imported = ledger.own.Import(string(qg), decoded.Own)
 	}
 	ledger.lookback.Restore(qg, decoded.Lookback)
+	ledger.parts.TakeOverParts(qg, decoded.QueryParts)
 	ledger.mu.Lock()
 	if group := ledger.groups[qg]; group != nil {
 		for _, record := range decoded.Own {
@@ -294,12 +302,13 @@ func (ledger *productionHandoverLedger) handOver(ctx context.Context, qg executi
 	if lease.Fence.OwnerEpoch == 0 {
 		return
 	}
-	if len(records) == 0 && handover == nil {
+	parts := ledger.parts.HandOverParts(qg)
+	if len(records) == 0 && handover == nil && len(parts) == 0 {
 		ledger.record(observability.HandoverLedgerEmpty, 0, 0)
 		return
 	}
 	raw, err := json.Marshal(handoverLedgerValue{Version: handoverLedgerVersion, OwnerEpoch: lease.Fence.OwnerEpoch,
-		WrittenAtMs: ledger.now().UnixMilli(), Own: records, OwnKept: kept, Lookback: handover})
+		WrittenAtMs: ledger.now().UnixMilli(), Own: records, OwnKept: kept, Lookback: handover, QueryParts: parts})
 	if err == nil {
 		err = ledger.store.FencedHashUpdate(ctx, ownership.FencedHashRequest{Fence: lease.Fence, Namespace: handoverLedgerNamespace,
 			Set: map[string][]byte{handoverLedgerField: raw}, TTL: handoverLedgerLife})

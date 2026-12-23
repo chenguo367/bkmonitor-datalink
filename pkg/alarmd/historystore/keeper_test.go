@@ -173,6 +173,7 @@ type worker struct {
 	measured bool
 	arriving bool // when it was measured, the data was arriving still
 	room     bool
+	roomAt   func(time.Time) bool // room, when it is not nil
 	// asked is the room asked for last, firstAsked before any point was kept:
 	// windows settled side by side ask for theirs at once.
 	mu         sync.Mutex
@@ -194,6 +195,9 @@ func newWorkerOf(t *testing.T, store *Store, storage *storage) *worker {
 			defer held.mu.Unlock()
 			if held.asked = bytes; held.firstAsked == 0 {
 				held.firstAsked = bytes
+			}
+			if held.roomAt != nil {
+				return held.roomAt(storage.clock()), nil
 			}
 			return held.room, nil
 		}})
@@ -528,8 +532,8 @@ func TestRoomIsAskedForWhatAQueryWillComeToHold(t *testing.T) {
 		t.Fatalf("with ten times the series, room was asked for %d bytes, want thirty for three days", held.asked)
 	}
 	settled, _ := held.Stats()
-	if settled[SettleOverBudget] < 5 {
-		t.Fatalf("settled = %v, want the windows of thirty series kept out", settled)
+	if settled[SettleStopped] < 5 || settled[SettleOverBudget] != 0 {
+		t.Fatalf("settled = %v, want the windows of thirty series kept out, of a query that had room", settled)
 	}
 
 	held.room = true
@@ -537,6 +541,55 @@ func TestRoomIsAskedForWhatAQueryWillComeToHold(t *testing.T) {
 	held.slots(t, start, 10*24*60+1, 10*24*60+21)
 	if !near(held.asked, 3, 1) {
 		t.Fatalf("holding all it compares with, room was asked for %d bytes, want the day being written", held.asked)
+	}
+}
+
+// The Redis is used by every process, and says what is used when it is asked:
+// a query asks each hour, whether it was told there is room or none, and at no
+// window between. So with a use about the share, its answer another each time,
+// points begin and stop being kept no more than once an hour, and what is not
+// kept is counted apart from a query that never had room.
+func TestRoomIsAskedForEveryHour(t *testing.T) {
+	const day = 24 * 60
+	store, _ := newTestStore(t)
+	held := newWorkerOf(t, store, &storage{readable: 25 * time.Minute, series: 3})
+	start := startOfTest()
+	var asks []time.Time
+	held.roomAt = func(at time.Time) bool {
+		asks = append(asks, at)
+		return len(asks)%2 == 0
+	}
+	kept, changes, before, neverHad := false, 0, uint64(0), uint64(0)
+	for minute := 1; minute <= day; minute++ {
+		held.slots(t, start, minute, minute+1)
+		settled, _ := held.Stats()
+		if len(asks) < 2 {
+			neverHad = settled[SettleOverBudget]
+		}
+		if minute < 60 && settled[SettleOK]+settled[SettleBackfilled]+settled[SettleStopped] != 0 {
+			t.Fatalf("minute %d: %v, want nothing kept, nor counted stopped, before there was room", minute, settled)
+		}
+		if now := settled[SettleOK]; minute > 12 && (now != before) != kept {
+			kept, changes = !kept, changes+1
+		} else if minute > 12 && minute%60 == 45 && settled[SettleOK]+settled[SettleOverBudget]+settled[SettleStopped] == 0 {
+			t.Fatalf("minute %d: no window is settled at all", minute)
+		}
+		before = settled[SettleOK]
+	}
+	if len(asks) < 20 || len(asks) > 24 {
+		t.Errorf("room was asked for %d times in a day, want once an hour", len(asks))
+	}
+	for index := range asks[1:] {
+		if waited := asks[index+1].Sub(asks[index]); waited < time.Hour {
+			t.Errorf("room was asked for again %v later, want an hour", waited)
+		}
+	}
+	if changes < 20 || changes > 24 {
+		t.Errorf("the points stopped or began to be kept %d times in a day, want once an hour: the case tests nothing, or it is not bounded", changes)
+	}
+	settled, _ := held.Stats()
+	if neverHad < 50 || settled[SettleOverBudget] != neverHad || settled[SettleStopped] < 600 {
+		t.Errorf("settled = %v, want over budget the %d windows before there first was room, and stopped the hours after one of room", settled, neverHad)
 	}
 }
 

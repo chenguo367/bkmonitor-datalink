@@ -113,9 +113,9 @@ type SupplementFacts struct {
 	// Refused is the withheld pairs whose output or State was refused: what
 	// was decided of them did not land. Not an outcome.
 	Refused int `json:"refused,omitempty"`
-	// Unsent is the refused pairs whose events the sink did not acknowledge,
-	// or was not asked to take yet: sent again they may land, as a Slot's
-	// own are. Not an outcome.
+	// Unsent is the refused pairs whose events were not written for the
+	// output being away as a whole (SlotExecutionResult.OutputAway): sent
+	// again they may land, as a Slot's own are. Not an outcome.
 	Unsent int `json:"unsent,omitempty"`
 }
 

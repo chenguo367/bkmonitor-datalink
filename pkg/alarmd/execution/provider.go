@@ -411,6 +411,13 @@ type AttemptTiming struct {
 	LocalMillis     int64
 }
 
+// SentLate is whether the attempt waited on the backend for no longer than
+// alarmd spent before sending it and on what had arrived: one that ran out its
+// deadline then says nothing of the backend.
+func (timing AttemptTiming) SentLate() bool {
+	return timing.ElapsedMillis-timing.LocalMillis <= timing.StartLateMillis+timing.LocalMillis
+}
+
 const (
 	RouteDetailKindHTTPStatus = "http_status"
 	RouteDetailKindTransport  = "transport"
