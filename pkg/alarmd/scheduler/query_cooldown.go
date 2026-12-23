@@ -202,6 +202,10 @@ func (runner *Runner) restoreQueryCooldown(ctx context.Context, fence execution.
 	memory.exitedAt, memory.exitReason, memory.reentries = record.ExitedAt, record.ExitReason, record.Reentries
 	memory.lastProbe = record.LastProbe
 	memory.runRevision, memory.runTimes, memory.ceiling = record.RunQueryRevision, record.RunTimesMillis, record.CeilingMillis
+	if !isBackendCut(memory.ceiling, memory.runTimes) {
+		// Kept by a version that read an error or an outage as a cut.
+		memory.ceiling = 0
+	}
 	memory.probes, memory.answeredInRow = record.Probes, record.AnsweredInRow
 	if record.Until.IsZero() {
 		return
